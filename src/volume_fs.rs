@@ -54,42 +54,8 @@ impl OpenMode {
 /// Opens the regular file at `relative` below `root`, refusing symlinks.
 /// `root` itself is chosen by the daemon and therefore trusted.
 pub fn open(root: &Path, relative: &Path, mode: OpenMode) -> io::Result<File> {
-    let mut names = Vec::new();
-
-    for component in relative.components() {
-        match component {
-            Component::Normal(name) => names.push(c_string(name.as_bytes())?),
-            Component::CurDir => {}
-            _ => return Err(invalid_input("path must stay within the server volume")),
-        }
-    }
-
-    let file_name = names
-        .pop()
-        .ok_or_else(|| invalid_input("path does not name a file"))?;
-
-    let root = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
-        .open(root)?;
-    let mut directory = OwnedFd::from(root);
-
-    for name in names {
-        if mode.create_parents {
-            // SAFETY: `directory` is an open descriptor and `name` is NUL terminated.
-            let created = unsafe { libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), 0o755) };
-
-            if created != 0 {
-                let error = io::Error::last_os_error();
-
-                if error.kind() != io::ErrorKind::AlreadyExists {
-                    return Err(error);
-                }
-            }
-        }
-
-        directory = open_at(&directory, &name, libc::O_RDONLY | libc::O_DIRECTORY)?;
-    }
+    let (parents, file_name) = split_relative_file(relative)?;
+    let directory = walk_parent_dirs(root, &parents, mode.create_parents)?;
 
     let writable = mode.write || mode.append;
     let mut flags = match (mode.read, writable) {
@@ -118,6 +84,99 @@ pub fn open(root: &Path, relative: &Path, mode: OpenMode) -> io::Result<File> {
     }
 
     Ok(file)
+}
+
+/// Removes `relative` below `root` if and only if it is a symbolic link.
+/// Missing paths and non-symlink entries are left untouched, and symlinked
+/// parent directories are refused.
+pub fn remove_symlink_if_present(root: &Path, relative: &Path) -> io::Result<()> {
+    let (parents, file_name) = split_relative_file(relative)?;
+    let directory = match walk_parent_dirs(root, &parents, false) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `directory` is an open descriptor, `file_name` is NUL terminated, and `stat` is valid.
+    let rc = unsafe {
+        libc::fstatat(
+            directory.as_raw_fd(),
+            file_name.as_ptr(),
+            &mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+
+    if rc != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        return Err(error);
+    }
+
+    if (stat.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+        // SAFETY: `directory` is an open descriptor and `file_name` is NUL terminated.
+        let unlinked = unsafe { libc::unlinkat(directory.as_raw_fd(), file_name.as_ptr(), 0) };
+        if unlinked != 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::NotFound {
+                return Err(error);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn split_relative_file(relative: &Path) -> io::Result<(Vec<CString>, CString)> {
+    if relative.as_os_str().as_bytes().ends_with(b"/") {
+        return Err(invalid_input("path does not name a file"));
+    }
+
+    let mut names = Vec::new();
+
+    for component in relative.components() {
+        match component {
+            Component::Normal(name) => names.push(c_string(name.as_bytes())?),
+            Component::CurDir => {}
+            _ => return Err(invalid_input("path must stay within the server volume")),
+        }
+    }
+
+    let file_name = names
+        .pop()
+        .ok_or_else(|| invalid_input("path does not name a file"))?;
+
+    Ok((names, file_name))
+}
+
+fn walk_parent_dirs(root: &Path, parents: &[CString], create_parents: bool) -> io::Result<OwnedFd> {
+    let root = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(root)?;
+    let mut directory = OwnedFd::from(root);
+
+    for name in parents {
+        if create_parents {
+            // SAFETY: `directory` is an open descriptor and `name` is NUL terminated.
+            let created = unsafe { libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), 0o755) };
+
+            if created != 0 {
+                let error = io::Error::last_os_error();
+
+                if error.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(error);
+                }
+            }
+        }
+
+        directory = open_at(&directory, name, libc::O_RDONLY | libc::O_DIRECTORY)?;
+    }
+
+    Ok(directory)
 }
 
 fn open_at(directory: &OwnedFd, name: &CString, flags: libc::c_int) -> io::Result<OwnedFd> {
@@ -223,5 +282,42 @@ mod tests {
 
         open(volume.path(), Path::new("../file"), OpenMode::overwrite())
             .expect_err("traversal must be refused");
+    }
+
+    #[test]
+    fn refuses_trailing_slash_paths() {
+        let volume = tempdir().unwrap();
+
+        open(volume.path(), Path::new("config/"), OpenMode::overwrite())
+            .expect_err("trailing slash must be refused");
+
+        assert!(!volume.path().join("config").exists());
+    }
+
+    #[test]
+    fn remove_symlink_if_present_unlinks_symlink_only() {
+        let volume = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let target = outside.path().join("secret");
+        std::fs::write(&target, "secret").unwrap();
+        symlink(&target, volume.path().join("install.log")).unwrap();
+        std::fs::write(volume.path().join("regular.txt"), "keep").unwrap();
+
+        remove_symlink_if_present(volume.path(), Path::new("install.log")).unwrap();
+        remove_symlink_if_present(volume.path(), Path::new("regular.txt")).unwrap();
+        remove_symlink_if_present(volume.path(), Path::new("missing/file.txt")).unwrap();
+
+        assert!(
+            volume
+                .path()
+                .join("install.log")
+                .symlink_metadata()
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "secret");
+        assert_eq!(
+            std::fs::read_to_string(volume.path().join("regular.txt")).unwrap(),
+            "keep"
+        );
     }
 }

@@ -16,7 +16,7 @@ use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::config::{DaemonConfig, managed_server_volume_path, safe_join_relative};
+use crate::config::{DaemonConfig, managed_server_volume_path};
 use crate::docker::{DockerOutput, docker_command, running_runtime_containers};
 use crate::server_registry::{ManagedServerCargo, ManagedServerRecord, ServerRegistry};
 use crate::volume_fs::{self, OpenMode};
@@ -989,7 +989,6 @@ fn apply_line_replacements(
     relative_path: &str,
     replacements: &BTreeMap<String, String>,
 ) -> Result<()> {
-    let path = safe_join_relative(volume_path, relative_path)?;
     let Some(existing) = read_volume_file(volume_path, relative_path)? else {
         return Ok(());
     };
@@ -1011,7 +1010,7 @@ fn apply_line_replacements(
         })
         .collect();
 
-    write_volume_file(volume_path, &path, relative_path, &(lines.join("\n") + "\n"))
+    write_volume_file(volume_path, relative_path, &(lines.join("\n") + "\n"))
 }
 
 fn apply_properties_replacements(
@@ -1019,7 +1018,6 @@ fn apply_properties_replacements(
     relative_path: &str,
     replacements: &BTreeMap<String, String>,
 ) -> Result<()> {
-    let path = safe_join_relative(volume_path, relative_path)?;
     let existing = read_volume_file(volume_path, relative_path)?.unwrap_or_default();
     let mut lines: Vec<String> = if existing.is_empty() {
         Vec::new()
@@ -1050,17 +1048,29 @@ fn apply_properties_replacements(
         }
     }
 
-    write_volume_file(volume_path, &path, relative_path, &(lines.join("\n") + "\n"))
+    write_volume_file(volume_path, relative_path, &(lines.join("\n") + "\n"))
+}
+
+fn validate_config_relative_path(relative_path: &str) -> Result<()> {
+    if relative_path.trim().is_empty() {
+        bail!("path cannot be empty");
+    }
+
+    Ok(())
 }
 
 /// Reads a text file of a server volume, `None` when it does not exist.
 fn read_volume_file(volume_path: &Path, relative_path: &str) -> Result<Option<String>> {
+    validate_config_relative_path(relative_path)?;
+
     let mut file = match volume_fs::open(volume_path, Path::new(relative_path), OpenMode::read()) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(error)
-                .with_context(|| format!("failed to read {relative_path} (symlinks are refused)"));
+            let detail = error.to_string();
+            return Err(error).with_context(|| {
+                format!("failed to read {relative_path} (symlinks are refused): {detail}")
+            });
         }
     };
 
@@ -1071,20 +1081,25 @@ fn read_volume_file(volume_path: &Path, relative_path: &str) -> Result<Option<St
     Ok(Some(contents))
 }
 
-fn write_volume_file(
-    volume_path: &Path,
-    path: &Path,
-    relative_path: &str,
-    contents: &str,
-) -> Result<()> {
+fn write_volume_file(volume_path: &Path, relative_path: &str, contents: &str) -> Result<()> {
+    validate_config_relative_path(relative_path)?;
+
     let mode = OpenMode {
         create_parents: true,
         ..OpenMode::overwrite()
     };
 
-    volume_fs::open(volume_path, Path::new(relative_path), mode)
+    match volume_fs::open(volume_path, Path::new(relative_path), mode)
         .and_then(|mut file| file.write_all(contents.as_bytes()))
-        .with_context(|| format!("failed to write {} (symlinks are refused)", path.display()))
+    {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let detail = error.to_string();
+            Err(error).with_context(|| {
+                format!("failed to write {relative_path} (symlinks are refused): {detail}")
+            })
+        }
+    }
 }
 
 fn interpolate_config_value(value: &str, server: &ManagedServerRecord) -> String {
@@ -1165,12 +1180,7 @@ fn cargo_has_feature(cargo: &ManagedServerCargo, feature: &str) -> bool {
 }
 
 fn write_eula_file(volume_path: &Path) -> Result<()> {
-    write_volume_file(
-        volume_path,
-        &volume_path.join("eula.txt"),
-        "eula.txt",
-        "eula=true\n",
-    )
+    write_volume_file(volume_path, "eula.txt", "eula=true\n")
 }
 
 fn default_environment(cargo: &ManagedServerCargo) -> BTreeMap<String, String> {
@@ -1299,18 +1309,11 @@ fn normalize_shell_script(script: &str) -> String {
 }
 
 fn reset_install_log(volume_path: &Path) -> Result<()> {
-    let path = volume_path.join(INSTALL_LOG);
-
     // A link left behind by the server is removed, never followed.
-    if path
-        .symlink_metadata()
-        .is_ok_and(|metadata| metadata.file_type().is_symlink())
-    {
-        std::fs::remove_file(&path)
-            .with_context(|| format!("failed to remove {}", path.display()))?;
-    }
+    volume_fs::remove_symlink_if_present(volume_path, Path::new(INSTALL_LOG))
+        .with_context(|| format!("failed to remove symlink {INSTALL_LOG}"))?;
 
-    write_volume_file(volume_path, &path, INSTALL_LOG, "")
+    write_volume_file(volume_path, INSTALL_LOG, "")
 }
 
 fn append_install_log(volume_path: &Path, source: &str, message: &str) -> Result<()> {
@@ -1401,9 +1404,16 @@ fn directory_size(path: &Path) -> Result<u64> {
         std::fs::read_dir(path).with_context(|| format!("failed to read {}", path.display()))?
     {
         let entry = entry?;
-        let metadata = entry.metadata()?;
+        let entry_path = entry.path();
+        let metadata = std::fs::symlink_metadata(&entry_path)
+            .with_context(|| format!("failed to read metadata for {}", entry_path.display()))?;
+
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+
         if metadata.is_dir() {
-            total += directory_size(&entry.path())?;
+            total += directory_size(&entry_path)?;
         } else {
             total += metadata.len();
         }
@@ -1557,7 +1567,7 @@ async fn fix_volume_permissions(volume_path: &Path) {
     let path = volume_path.to_string_lossy().to_string();
 
     let _ = tokio::process::Command::new("chown")
-        .args(["-R", CONTAINER_USER, &path])
+        .args(["-Rh", CONTAINER_USER, &path])
         .output()
         .await;
 
@@ -2040,6 +2050,106 @@ mod tests {
         reset_install_log(volume.path()).unwrap();
 
         assert_eq!(std::fs::read_to_string(target).unwrap(), "host");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn config_file_actions_and_eula_reject_nested_dangling_and_relative_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let volume = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let registry = ServerRegistry::new(volume.path().join("skyportd.db"));
+        registry.initialize().unwrap();
+
+        let outside_dir = outside.path().join("etc");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_prop = outside_dir.join("server.properties");
+        let outside_cfg = outside_dir.join("config.yml");
+        std::fs::write(&outside_prop, "motd=host\n").unwrap();
+        std::fs::write(&outside_cfg, "host: original\n").unwrap();
+
+        // Symlinked directory inside the volume pointing outside.
+        symlink(&outside_dir, volume.path().join("configs")).unwrap();
+
+        let mut server = sample_server();
+        server.cargo.config_files = r#"{
+            "configs/server.properties":{"parser":"properties","find":{"motd":"owned"}},
+            "configs/config.yml":{"parser":"file","find":{"host:":"host: owned"}}
+        }"#
+        .to_string();
+
+        apply_config_file_actions(&registry, &server, volume.path())
+            .await
+            .expect_err("symlinked parent dir must be rejected");
+        assert_eq!(std::fs::read_to_string(&outside_prop).unwrap(), "motd=host\n");
+        assert_eq!(
+            std::fs::read_to_string(&outside_cfg).unwrap(),
+            "host: original\n"
+        );
+
+        // Dangling symlink for eula.txt and config file must not create targets.
+        let dangling_eula = outside.path().join("created-eula");
+        let dangling_prop = outside.path().join("created-prop");
+        symlink(&dangling_eula, volume.path().join("eula.txt")).unwrap();
+        symlink(&dangling_prop, volume.path().join("new.properties")).unwrap();
+
+        super::write_eula_file(volume.path()).expect_err("dangling eula symlink");
+        server.cargo.config_files =
+            r#"{"new.properties":{"parser":"properties","find":{"motd":"owned"}}}"#.to_string();
+        apply_config_file_actions(&registry, &server, volume.path())
+            .await
+            .expect_err("dangling config symlink");
+
+        assert!(!dangling_eula.exists());
+        assert!(!dangling_prop.exists());
+
+        // Relative symlink traversal must also be refused.
+        std::fs::remove_file(volume.path().join("eula.txt")).unwrap();
+        symlink("../outside-relative", volume.path().join("eula.txt")).unwrap();
+        super::write_eula_file(volume.path()).expect_err("relative symlink");
+    }
+
+    #[tokio::test]
+    async fn config_file_actions_reject_empty_whitespace_and_trailing_slash_paths() {
+        let volume = tempdir().unwrap();
+        let registry = ServerRegistry::new(volume.path().join("skyportd.db"));
+        registry.initialize().unwrap();
+
+        for bad_path in ["", "   ", "/etc/passwd", "configs/"] {
+            let mut server = sample_server();
+            server.cargo.config_files = serde_json::json!({
+                bad_path: {
+                    "parser": "properties",
+                    "find": { "motd": "Hello" }
+                }
+            })
+            .to_string();
+
+            apply_config_file_actions(&registry, &server, volume.path())
+                .await
+                .expect_err("invalid relative path must be rejected");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_size_ignores_symlinks_to_outside_paths() {
+        use std::os::unix::fs::symlink;
+
+        let volume = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        std::fs::write(outside.path().join("big.bin"), vec![b'a'; 4096]).unwrap();
+        std::fs::write(volume.path().join("local.txt"), b"hello").unwrap();
+        symlink(outside.path(), volume.path().join("escape_dir")).unwrap();
+        symlink(
+            outside.path().join("big.bin"),
+            volume.path().join("escape_file"),
+        )
+        .unwrap();
+
+        let size = super::directory_size(volume.path()).unwrap();
+        assert_eq!(size, 5);
     }
 
     fn sample_server() -> ManagedServerRecord {

@@ -2240,10 +2240,16 @@ fn directory_size(path: &StdPath) -> Result<u64> {
         std::fs::read_dir(path).with_context(|| format!("failed to read {}", path.display()))?
     {
         let entry = entry?;
-        let metadata = entry.metadata()?;
+        let entry_path = entry.path();
+        let metadata = std::fs::symlink_metadata(&entry_path)
+            .with_context(|| format!("failed to read metadata for {}", entry_path.display()))?;
+
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
 
         if metadata.is_dir() {
-            total += directory_size(&entry.path())?;
+            total += directory_size(&entry_path)?;
         } else {
             total += metadata.len();
         }

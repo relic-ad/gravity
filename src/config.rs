@@ -344,6 +344,13 @@ pub fn managed_server_volume_path(server_id: u64) -> Result<PathBuf> {
     Ok(project_root()?.join("volumes").join(server_id.to_string()))
 }
 
+/// Lexically joins `relative` onto `base`, rejecting empty paths, `..`, and
+/// rooted or prefixed paths.
+///
+/// This is a lexical check only and does **not** resolve or refuse symlinks on
+/// disk; never read or write the returned path directly as root inside a
+/// server volume. Use [`crate::volume_fs::open`] (`openat` + `O_NOFOLLOW`) for
+/// all server volume file I/O.
 pub fn safe_join_relative(base: &Path, relative: &str) -> Result<PathBuf> {
     let relative_path = Path::new(relative);
 

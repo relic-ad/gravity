@@ -17,6 +17,7 @@ Rust node daemon for Skyport. Manages Docker containers, console/stats WebSocket
 
 The detailed rules live in `.agents/rules/`. Read the relevant file before acting:
 
+- **Heartbeat & System Telemetry** - [.agents/rules/heartbeat-telemetry.md](.agents/rules/heartbeat-telemetry.md) - Cached non-PII host/Docker metrics on `HeartbeatRequest` and short Docker probe timeouts
 - **Protocol Versioning** - [.agents/rules/protocol-versioning.md](.agents/rules/protocol-versioning.md) - Integer `PROTOCOL_VERSION` contract, decoupled `Cargo.toml` releases, and wire compatibility checks
 - **Repo Boundaries** - [.agents/rules/repo-boundaries.md](.agents/rules/repo-boundaries.md) - Strict separation between `skyportd` and `skyportsh/installer`
 - **Volume Filesystem Security** - [.agents/rules/volume-filesystem-security.md](.agents/rules/volume-filesystem-security.md) - Symlink-safe fd-relative volume I/O and containment rules

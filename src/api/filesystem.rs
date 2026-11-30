@@ -429,11 +429,27 @@ pub(super) fn prepare_upload_target(
     let directory_path = resolve_destination_directory(&volume_path, requested_path)?;
     let file_path = directory_path.join(validate_entry_name(name)?);
 
-    if file_path.exists() {
-        bail!("A file with that name already exists.");
-    }
+    ensure_upload_target_replaceable(&file_path)?;
 
     Ok(file_path)
+}
+
+/// Uploads replace an existing regular file (re-uploading an edited config or
+/// plugin is the common case) but never a directory or a symlink.
+pub(super) fn ensure_upload_target_replaceable(path: &StdPath) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            bail!("A symlink with that name already exists and cannot be replaced.")
+        }
+        Ok(metadata) if metadata.is_dir() => {
+            bail!("A directory with that name already exists.")
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            Err(error).with_context(|| format!("failed to read metadata for {}", path.display()))
+        }
+    }
 }
 
 pub(super) fn resolve_destination_directory(

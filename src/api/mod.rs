@@ -1213,11 +1213,15 @@ async fn upload_server_file(
 
     let result = stream_body_to_file(body, &temp_path, MAX_UPLOAD_BYTES).await;
 
+    // Re-check after streaming in case the target changed meanwhile; rename
+    // then atomically replaces an existing regular file.
     let result = match result {
-        Ok(()) if final_path.exists() => Err(anyhow::anyhow!("A file with that name already exists.")),
-        Ok(()) => tokio::fs::rename(&temp_path, &final_path)
-            .await
-            .with_context(|| format!("failed to write {}", final_path.display())),
+        Ok(()) => match ensure_upload_target_replaceable(&final_path) {
+            Ok(()) => tokio::fs::rename(&temp_path, &final_path)
+                .await
+                .with_context(|| format!("failed to write {}", final_path.display())),
+            Err(error) => Err(error),
+        },
         Err(error) => Err(error),
     };
 
@@ -2526,6 +2530,31 @@ mod tests {
 
         assert!(stream_body_to_file(body, &path, 1024).await.is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "x");
+    }
+
+    #[test]
+    fn upload_target_allows_replacing_regular_files_only() {
+        let directory = tempdir().unwrap();
+
+        let missing = directory.path().join("new.yml");
+        assert!(ensure_upload_target_replaceable(&missing).is_ok());
+
+        let existing = directory.path().join("config.yml");
+        std::fs::write(&existing, "old").unwrap();
+        assert!(ensure_upload_target_replaceable(&existing).is_ok());
+
+        let folder = directory.path().join("plugins");
+        std::fs::create_dir(&folder).unwrap();
+        let error = ensure_upload_target_replaceable(&folder).unwrap_err();
+        assert!(error.to_string().contains("directory"));
+
+        #[cfg(unix)]
+        {
+            let link = directory.path().join("link.yml");
+            std::os::unix::fs::symlink(&existing, &link).unwrap();
+            let error = ensure_upload_target_replaceable(&link).unwrap_err();
+            assert!(error.to_string().contains("symlink"));
+        }
     }
 
     /// Needs a running docker daemon: `cargo test -- --ignored`.

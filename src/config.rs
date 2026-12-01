@@ -498,6 +498,7 @@ pub fn managed_server_volume_path(server_id: u64) -> Result<PathBuf> {
 /// disk; never read or write the returned path directly as root inside a
 /// server volume. Use [`crate::volume_fs::open`] (`openat` + `O_NOFOLLOW`) for
 /// all server volume file I/O.
+#[allow(dead_code)] // kept for callers that need a lexical-only join
 pub fn safe_join_relative(base: &Path, relative: &str) -> Result<PathBuf> {
     let relative_path = Path::new(relative);
 

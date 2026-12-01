@@ -78,6 +78,7 @@ pub struct EntryStat {
     pub kind: EntryKind,
     pub size: u64,
     pub mode: u32,
+    pub mtime: i64,
     pub dev: u64,
     pub ino: u64,
 }
@@ -100,6 +101,7 @@ impl EntryStat {
             kind,
             size: stat.st_size.max(0) as u64,
             mode: stat.st_mode as u32,
+            mtime: stat.st_mtime as i64,
             dev: stat.st_dev as u64,
             ino: stat.st_ino as u64,
         }

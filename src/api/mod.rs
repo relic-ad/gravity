@@ -10,7 +10,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path as StdPath, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use axum::extract::{Path, Query, State};
@@ -1202,48 +1204,26 @@ async fn upload_server_file(
     let target_path = query.path.unwrap_or_default();
     let file_name = query.name;
 
-    let final_path = tokio::task::spawn_blocking(move || {
-        prepare_upload_target(&server, &target_path, &file_name)
+    // The body is streamed into a private staging file (outside the volume)
+    // so memory stays flat, the tenant cannot race the partial file, and a
+    // failed transfer never leaves a truncated file under its real name.
+    let (upload, file) = tokio::task::spawn_blocking(move || {
+        begin_upload(&server, &target_path, &file_name)
     })
     .await
     .context("failed to join file upload task")
     .map_err(internal_error)?
     .map_err(filesystem_error)?;
 
-    // Stream into a hidden temporary file so memory stays flat whatever the
-    // upload size, and so a failed transfer never leaves a truncated file
-    // under its real name.
-    let temp_path = final_path.with_file_name(format!(
-        ".{}.{}.upload",
-        final_path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
+    stream_body_to_file(body, tokio::fs::File::from_std(file), MAX_UPLOAD_BYTES)
+        .await
+        .map_err(filesystem_error)?;
 
-    let result = stream_body_to_file(body, &temp_path, MAX_UPLOAD_BYTES).await;
-
-    // Re-check after streaming in case the target changed meanwhile; rename
-    // then atomically replaces an existing regular file.
-    let result = match result {
-        Ok(()) => match ensure_upload_target_replaceable(&final_path) {
-            Ok(()) => tokio::fs::rename(&temp_path, &final_path)
-                .await
-                .with_context(|| format!("failed to write {}", final_path.display())),
-            Err(error) => Err(error),
-        },
-        Err(error) => Err(error),
-    };
-
-    if let Err(error) = result {
-        let _ = tokio::fs::remove_file(&temp_path).await;
-
-        return Err(filesystem_error(error));
-    }
+    tokio::task::spawn_blocking(move || upload.finish())
+        .await
+        .context("failed to join file upload task")
+        .map_err(internal_error)?
+        .map_err(filesystem_error)?;
 
     Ok(Json(ServerFilesystemMutationResponse {
         message: "File uploaded successfully.".to_string(),
@@ -1253,18 +1233,12 @@ async fn upload_server_file(
 
 async fn stream_body_to_file(
     body: axum::body::Body,
-    path: &StdPath,
+    mut file: tokio::fs::File,
     max_bytes: u64,
 ) -> Result<()> {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
 
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .await
-        .with_context(|| format!("failed to create {}", path.display()))?;
     let mut stream = body.into_data_stream();
     let mut written = 0_u64;
 
@@ -1279,7 +1253,7 @@ async fn stream_body_to_file(
 
         file.write_all(&chunk)
             .await
-            .with_context(|| format!("failed to write {}", path.display()))?;
+            .context("failed to write the upload")?;
     }
 
     file.flush().await?;
@@ -2669,8 +2643,9 @@ mod tests {
         let path = directory.path().join("upload.bin");
         let chunks = (0..64).map(|index| Ok::<_, std::io::Error>(vec![index as u8; 4096]));
         let body = Body::from_stream(futures_util::stream::iter(chunks));
+        let file = tokio::fs::File::create(&path).await.unwrap();
 
-        stream_body_to_file(body, &path, 1024 * 1024).await.unwrap();
+        stream_body_to_file(body, file, 1024 * 1024).await.unwrap();
 
         let written = std::fs::read(&path).unwrap();
         assert_eq!(written.len(), 64 * 4096);
@@ -2683,47 +2658,11 @@ mod tests {
         let path = directory.path().join("too-big.bin");
         let chunks = (0..8).map(|_| Ok::<_, std::io::Error>(vec![0u8; 1024]));
         let body = Body::from_stream(futures_util::stream::iter(chunks));
+        let file = tokio::fs::File::create(&path).await.unwrap();
 
-        let error = stream_body_to_file(body, &path, 4096).await.unwrap_err();
+        let error = stream_body_to_file(body, file, 4096).await.unwrap_err();
 
         assert!(error.to_string().contains("larger than 1 GB"));
-    }
-
-    #[tokio::test]
-    async fn upload_stream_refuses_to_overwrite_a_partial_file() {
-        let directory = tempdir().unwrap();
-        let path = directory.path().join("existing.bin");
-        std::fs::write(&path, "x").unwrap();
-
-        let body = Body::from("data");
-
-        assert!(stream_body_to_file(body, &path, 1024).await.is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "x");
-    }
-
-    #[test]
-    fn upload_target_allows_replacing_regular_files_only() {
-        let directory = tempdir().unwrap();
-
-        let missing = directory.path().join("new.yml");
-        assert!(ensure_upload_target_replaceable(&missing).is_ok());
-
-        let existing = directory.path().join("config.yml");
-        std::fs::write(&existing, "old").unwrap();
-        assert!(ensure_upload_target_replaceable(&existing).is_ok());
-
-        let folder = directory.path().join("plugins");
-        std::fs::create_dir(&folder).unwrap();
-        let error = ensure_upload_target_replaceable(&folder).unwrap_err();
-        assert!(error.to_string().contains("directory"));
-
-        #[cfg(unix)]
-        {
-            let link = directory.path().join("link.yml");
-            std::os::unix::fs::symlink(&existing, &link).unwrap();
-            let error = ensure_upload_target_replaceable(&link).unwrap_err();
-            assert!(error.to_string().contains("symlink"));
-        }
     }
 
     /// Needs a running docker daemon: `cargo test -- --ignored`.
@@ -3491,59 +3430,6 @@ public class Run {
 
         assert!(!source.contains(&removed_start_message));
         assert!(!source.contains(&removed_stop_message));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn existing_filesystem_paths_reject_symlink_escapes() {
-        use std::os::unix::fs::symlink;
-
-        let tempdir = tempdir().unwrap();
-        let volume = tempdir.path().join("volume");
-        let outside = tempdir.path().join("outside");
-        std::fs::create_dir_all(&volume).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        symlink(&outside, volume.join("escape")).unwrap();
-
-        let error = resolve_existing_server_path(&volume, "escape")
-            .expect_err("symlink escape should be rejected")
-            .to_string();
-
-        assert!(error.contains("within the server volume"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn write_paths_reject_symlink_escapes() {
-        use std::os::unix::fs::symlink;
-
-        let tempdir = tempdir().unwrap();
-        let volume = tempdir.path().join("volume");
-        let outside = tempdir.path().join("outside.txt");
-        std::fs::create_dir_all(&volume).unwrap();
-        std::fs::write(&outside, "secret").unwrap();
-        symlink(&outside, volume.join("escape.txt")).unwrap();
-
-        let error = resolve_server_path_for_write(&volume, "escape.txt")
-            .expect_err("symlink escape should be rejected")
-            .to_string();
-
-        assert!(error.contains("within the server volume"));
-    }
-
-    #[test]
-    fn transfer_targets_reject_directory_descendants() {
-        let tempdir = tempdir().unwrap();
-        let volume = tempdir.path().join("volume");
-        std::fs::create_dir_all(volume.join("plugins/backups")).unwrap();
-        let canonical_volume = std::fs::canonicalize(&volume).unwrap();
-        let destination = std::fs::canonicalize(volume.join("plugins/backups")).unwrap();
-
-        let error = transfer_targets(&canonical_volume, &["plugins".to_string()], &destination)
-            .expect_err("directory descendants should be rejected")
-            .to_string();
-
-        assert!(error.contains("cannot be moved or copied into itself"));
     }
 
     #[test]

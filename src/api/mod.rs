@@ -1797,6 +1797,11 @@ pub(super) async fn current_resource_snapshot(server: &ManagedServerRecord) -> R
     })
 }
 
+/// Gracefully stops a server, as a panel stop request would.
+pub async fn request_server_stop(registry: &ServerRegistry, server: &ManagedServerRecord) -> Result<()> {
+    apply_power_signal(registry, server, PowerSignal::Stop).await
+}
+
 pub(super) async fn apply_power_signal(
     registry: &ServerRegistry,
     server: &ManagedServerRecord,
@@ -2336,6 +2341,7 @@ mod tests {
             },
             runtime: crate::config::RuntimeSection { worker_threads: 1 },
             node: None,
+            docker: Default::default(),
         }
     }
 

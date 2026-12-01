@@ -194,7 +194,16 @@ level = "info"      # or "debug"; format is "pretty" or "json"
 
 [runtime]
 worker_threads = 0  # 0 = number of CPUs
+
+[docker]
+container_log_driver = "json-file"  # "" keeps Docker's default driver and options
+container_log_max_size = "10m"      # per log file (json-file and local drivers)
+container_log_max_file = 3          # rotated files kept per container
 ```
+
+Runtime containers get bounded, rotated logs so a noisy server cannot fill the Docker data
+directory. Running servers are also checked against their disk limit every two minutes and are
+stopped (their files are kept) when they exceed it.
 
 The node section (API port, SFTP port, TLS certificate and key) is provided by the panel during
 enrollment. The SFTP server defaults to port 2022.

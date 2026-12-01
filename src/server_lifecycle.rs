@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::bounded_lines::BoundedLines;
-use crate::config::{DaemonConfig, managed_server_volume_path};
+use crate::config::{DaemonConfig, DockerSection, managed_server_volume_path};
 use crate::docker::{DockerOutput, docker_command, running_runtime_containers};
 use crate::server_registry::{ManagedServerCargo, ManagedServerRecord, ServerRegistry};
 use crate::volume_fs::{self, OpenMode};
@@ -26,6 +26,8 @@ const CONTAINER_USER: &str = "1000:1000";
 const CONTAINER_PIDS_LIMIT: u32 = 4096;
 const MIN_INSTALL_MEMORY_MIB: u64 = 2048;
 const INSTALL_LOG: &str = "install.log";
+/// How often running servers are checked against their disk limit.
+const DISK_USAGE_CHECK_INTERVAL: Duration = Duration::from_secs(120);
 /// Largest volume file the config parser will load and rewrite.
 const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -102,6 +104,9 @@ impl ServerLifecycleService {
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         // Servers with a reconciliation currently in flight.
         let active = Arc::new(Mutex::new(HashSet::<u64>::new()));
+        let mut disk_interval = time::interval(DISK_USAGE_CHECK_INTERVAL);
+        disk_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let disk_check_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         info!("server lifecycle service started");
 
@@ -110,6 +115,23 @@ impl ServerLifecycleService {
                 _ = self.cancellation.cancelled() => {
                     info!("server lifecycle service stopping");
                     break;
+                }
+                _ = disk_interval.tick() => {
+                    let Some(node_id) = self.config_rx.borrow().panel.node_id else {
+                        continue;
+                    };
+
+                    // One sweep at a time: scanning large volumes can be slow.
+                    if disk_check_running.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                        continue;
+                    }
+
+                    let registry = self.server_registry.clone();
+                    let running = Arc::clone(&disk_check_running);
+                    tokio::spawn(async move {
+                        enforce_disk_limits(&registry, node_id).await;
+                        running.store(false, std::sync::atomic::Ordering::Release);
+                    });
                 }
                 _ = interval.tick() => {
                     let config = self.config_rx.borrow().clone();
@@ -597,7 +619,7 @@ async fn start_runtime_container(
     )?;
 
     let mut command = docker_command();
-    command.args(runtime_container_run_args(server, &volume_path, &image));
+    command.args(runtime_container_run_args(server, &volume_path, &image, &config.docker));
 
     let output = command
         .docker_output()
@@ -618,7 +640,7 @@ async fn start_runtime_container(
             time::sleep(Duration::from_secs(2)).await;
 
             let mut retry_command = docker_command();
-            retry_command.args(runtime_container_run_args(server, &volume_path, &image));
+            retry_command.args(runtime_container_run_args(server, &volume_path, &image, &config.docker));
             let retry_output = retry_command
                 .docker_output()
                 .await
@@ -1256,6 +1278,7 @@ fn runtime_container_run_args(
     server: &ManagedServerRecord,
     volume_path: &Path,
     image: &str,
+    docker: &DockerSection,
 ) -> Vec<String> {
     let mut args = vec![
         "run".to_string(),
@@ -1281,6 +1304,9 @@ fn runtime_container_run_args(
         "--memory".to_string(),
         format!("{}m", server.limits.memory_mib),
     ];
+
+    // Unbounded container logs would fill the Docker data directory.
+    args.extend(docker.container_log_args());
 
     // Docker publishes TCP only unless told otherwise, and many games use UDP.
     for allocation in server.effective_allocations() {
@@ -1408,6 +1434,58 @@ async fn notify_panel_runtime_update(
 
 fn resolve_volume_path(_config: &DaemonConfig, server: &ManagedServerRecord) -> Result<PathBuf> {
     managed_server_volume_path(server.id)
+}
+
+/// Whether `used_bytes` exceeds a disk limit of `disk_limit_mib` (0 means no
+/// limit for the runtime check).
+fn exceeds_disk_limit(used_bytes: u64, disk_limit_mib: u64) -> bool {
+    disk_limit_mib > 0 && used_bytes / (1024 * 1024) > disk_limit_mib
+}
+
+/// Stops (never deletes data of) running servers whose volume grew past
+/// their disk limit while running. Boot already refuses to start them.
+async fn enforce_disk_limits(registry: &ServerRegistry, node_id: u64) {
+    let servers = match registry.list_servers_for_node(node_id) {
+        Ok(servers) => servers,
+        Err(error) => {
+            warn!(error = %error, "failed to list servers for the disk usage check");
+            return;
+        }
+    };
+
+    for server in servers {
+        if !matches!(server.status.as_str(), "running" | "starting") || server.limits.disk_mib == 0 {
+            continue;
+        }
+
+        let Ok(volume_path) = managed_server_volume_path(server.id) else {
+            continue;
+        };
+        let used_bytes = match tokio::task::spawn_blocking(move || directory_size(&volume_path)).await {
+            Ok(Ok(used_bytes)) => used_bytes,
+            Ok(Err(error)) => {
+                warn!(server_id = server.id, error = %error, "failed to measure server disk usage");
+                continue;
+            }
+            Err(_) => continue,
+        };
+
+        if !exceeds_disk_limit(used_bytes, server.limits.disk_mib) {
+            continue;
+        }
+
+        let message = format!(
+            "Server volume exceeds its disk limit (used {} MiB, limit {} MiB). Stopping the server; free up space before starting it again.",
+            used_bytes / (1024 * 1024),
+            server.limits.disk_mib,
+        );
+        warn!(server_id = server.id, used_bytes, limit_mib = server.limits.disk_mib, "server exceeded its disk limit, stopping it");
+        let _ = registry.append_console_message(server.id, "system", &message);
+
+        if let Err(error) = crate::api::request_server_stop(registry, &server).await {
+            warn!(server_id = server.id, error = %error, "failed to stop server over its disk limit");
+        }
+    }
 }
 
 fn ensure_disk_limit(path: &Path, disk_limit_mib: u64) -> Result<()> {
@@ -2042,6 +2120,7 @@ mod tests {
             &sample_server(),
             Path::new("/tmp/server"),
             "ghcr.io/example/runtime:latest",
+            &crate::config::DockerSection::default(),
         );
         let image = args
             .iter()
@@ -2065,6 +2144,7 @@ mod tests {
             &server,
             Path::new("/tmp/server"),
             "ghcr.io/example/runtime:latest",
+            &crate::config::DockerSection::default(),
         );
 
         assert!(args.iter().any(|arg| arg == "-i"));
@@ -2078,7 +2158,7 @@ mod tests {
     #[test]
     fn runtime_container_publishes_tcp_and_udp_with_restrictions() {
         let server = sample_server();
-        let args = runtime_container_run_args(&server, Path::new("/tmp/server"), "image");
+        let args = runtime_container_run_args(&server, Path::new("/tmp/server"), "image", &crate::config::DockerSection::default());
         let port = server.allocation.port;
         let address = format!("{}:{port}:{port}", server.allocation.bind_ip);
 
@@ -2109,7 +2189,7 @@ mod tests {
             },
         ];
 
-        let args = runtime_container_run_args(&server, Path::new("/tmp/server"), "image");
+        let args = runtime_container_run_args(&server, Path::new("/tmp/server"), "image", &crate::config::DockerSection::default());
 
         for expected in [
             "0.0.0.0:25565:25565/tcp",
@@ -2358,6 +2438,7 @@ mod tests {
             },
             runtime: crate::config::RuntimeSection { worker_threads: 1 },
             node: None,
+            docker: Default::default(),
         };
         let mut server = sample_server();
         server.last_error = Some("Server exited before startup completed.".to_string());
@@ -2375,6 +2456,32 @@ mod tests {
         assert_eq!(reconciliation_failure_status("offline"), "offline");
         assert_eq!(reconciliation_failure_status("starting"), "offline");
         assert_eq!(reconciliation_failure_status("running"), "offline");
+    }
+
+    #[test]
+    fn runtime_disk_limit_check_treats_zero_as_unlimited() {
+        const MIB: u64 = 1024 * 1024;
+
+        assert!(!super::exceeds_disk_limit(100 * MIB, 100));
+        assert!(!super::exceeds_disk_limit(100 * MIB + MIB - 1, 100));
+        assert!(super::exceeds_disk_limit(101 * MIB, 100));
+        assert!(!super::exceeds_disk_limit(u64::MAX, 0));
+    }
+
+    #[test]
+    fn runtime_container_logs_are_rotated() {
+        let args = runtime_container_run_args(
+            &sample_server(),
+            Path::new("/tmp/server"),
+            "image",
+            &crate::config::DockerSection::default(),
+        );
+        let image = args.iter().position(|arg| arg == "image").unwrap();
+        let max_size = args.iter().position(|arg| arg == "--log-opt=max-size=10m").expect("max-size");
+
+        assert!(max_size < image);
+        assert!(args.contains(&"--log-driver=json-file".to_string()));
+        assert!(args.contains(&"--log-opt=max-file=3".to_string()));
     }
 
     #[test]
@@ -2559,6 +2666,7 @@ mod tests {
             },
             runtime: RuntimeSection { worker_threads: 0 },
             node: None,
+            docker: Default::default(),
         };
         let (_config_tx, config_rx) = watch::channel(config);
         let cancellation = CancellationToken::new();
@@ -2656,6 +2764,7 @@ mod tests {
             },
             runtime: RuntimeSection { worker_threads: 0 },
             node: None,
+            docker: Default::default(),
         };
         let (_config_tx, config_rx) = watch::channel(config);
         let cancellation = CancellationToken::new();

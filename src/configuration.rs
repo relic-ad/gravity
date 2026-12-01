@@ -602,6 +602,7 @@ mod tests {
             },
             runtime: RuntimeSection { worker_threads: 0 },
             node: None,
+            docker: Default::default(),
         }
     }
 

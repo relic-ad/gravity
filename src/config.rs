@@ -13,6 +13,59 @@ pub struct DaemonConfig {
     pub logging: LoggingSection,
     pub runtime: RuntimeSection,
     pub node: Option<NodeSection>,
+    #[serde(default)]
+    pub docker: DockerSection,
+}
+
+/// Node-operator settings for the containers the daemon creates.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DockerSection {
+    /// Log driver of runtime containers. Empty keeps Docker's default driver
+    /// and options.
+    pub container_log_driver: String,
+    /// `max-size` of a container log file (`json-file` and `local` drivers).
+    pub container_log_max_size: String,
+    /// `max-file`: number of rotated log files kept per container.
+    pub container_log_max_file: u32,
+}
+
+impl Default for DockerSection {
+    fn default() -> Self {
+        Self {
+            container_log_driver: "json-file".to_string(),
+            container_log_max_size: "10m".to_string(),
+            container_log_max_file: 3,
+        }
+    }
+}
+
+impl DockerSection {
+    /// `docker run` flags that bound the size of a container's logs.
+    pub fn container_log_args(&self) -> Vec<String> {
+        let driver = self.container_log_driver.trim();
+
+        if driver.is_empty() {
+            return Vec::new();
+        }
+
+        let mut args = vec![format!("--log-driver={driver}")];
+
+        // Only these drivers store logs on the node and accept rotation options.
+        if matches!(driver, "json-file" | "local") {
+            let max_size = self.container_log_max_size.trim();
+
+            if !max_size.is_empty() {
+                args.push(format!("--log-opt=max-size={max_size}"));
+            }
+
+            if self.container_log_max_file > 0 {
+                args.push(format!("--log-opt=max-file={}", self.container_log_max_file));
+            }
+        }
+
+        args
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -566,6 +619,31 @@ mod tests {
         assert_eq!(config.logging.level, "info");
         assert_eq!(config.runtime.worker_threads, 0);
         assert!(config.node.is_none());
+        assert_eq!(config.docker, DockerSection::default());
+    }
+
+    #[test]
+    fn container_logs_are_rotated_by_default() {
+        assert_eq!(
+            DockerSection::default().container_log_args(),
+            vec![
+                "--log-driver=json-file".to_string(),
+                "--log-opt=max-size=10m".to_string(),
+                "--log-opt=max-file=3".to_string(),
+            ]
+        );
+
+        let journald = DockerSection {
+            container_log_driver: "journald".to_string(),
+            ..DockerSection::default()
+        };
+        assert_eq!(journald.container_log_args(), vec!["--log-driver=journald".to_string()]);
+
+        let docker_default = DockerSection {
+            container_log_driver: String::new(),
+            ..DockerSection::default()
+        };
+        assert!(docker_default.container_log_args().is_empty());
     }
 
     #[test]

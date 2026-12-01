@@ -10,6 +10,7 @@ use anyhow::{bail, Context, Result};
 use super::{
     resolve_volume_path, DirectoryListingPayload, FileContentsPayload, FilesystemEntryPayload,
 };
+use crate::denylist::Denylist;
 use crate::server_registry::ManagedServerRecord;
 use crate::volume_fs::{self, Dir, EntryKind, EntryStat, OpenMode, StagingDir};
 
@@ -20,11 +21,28 @@ use crate::volume_fs::{self, Dir, EntryKind, EntryStat, OpenMode, StagingDir};
 pub(super) struct Volume {
     pub(super) path: PathBuf,
     pub(super) root: Dir,
+    /// The cargo's `file_denylist`: matching paths cannot be read, written,
+    /// renamed, moved, copied, deleted, or included in archives.
+    pub(super) denylist: Denylist,
+}
+
+pub(super) const DENYLIST_MESSAGE: &str =
+    "This file is protected by the server's denylist and cannot be accessed or modified";
+
+/// Joins a volume-relative directory and an entry name.
+fn join_relative(directory: &str, name: &str) -> String {
+    if directory.is_empty() {
+        name.to_string()
+    } else {
+        format!("{directory}/{name}")
+    }
 }
 
 impl Volume {
     pub(super) fn for_server(server: &ManagedServerRecord) -> Result<Volume> {
-        Volume::open(&ensure_server_volume(server)?)
+        let mut volume = Volume::open(&ensure_server_volume(server)?)?;
+        volume.denylist = Denylist::new(&server.cargo.file_denylist);
+        Ok(volume)
     }
 
     pub(super) fn open(path: &StdPath) -> Result<Volume> {
@@ -34,7 +52,23 @@ impl Volume {
         Ok(Volume {
             path: path.to_path_buf(),
             root,
+            denylist: Denylist::default(),
         })
+    }
+
+    fn ensure_allowed(&self, path: &str, is_dir: bool) -> Result<()> {
+        if self.denylist.is_denied(path, is_dir) {
+            bail!("{DENYLIST_MESSAGE}: {path}");
+        }
+        Ok(())
+    }
+
+    /// Refuses when `name` (labelled `path`) or anything below it is denied.
+    fn ensure_tree_allowed(&self, parent: &Dir, name: &OsStr, path: &str) -> Result<()> {
+        if let Some(denied) = self.denylist.first_denied_in_tree(parent, name, path)? {
+            bail!("{DENYLIST_MESSAGE}: {denied}");
+        }
+        Ok(())
     }
 
     /// Opens an existing directory, refusing symlinks on every component.
@@ -118,6 +152,7 @@ pub(super) fn read_text_file_in(volume: &Volume, requested_path: &str) -> Result
         bail!("The requested path is not a file.");
     }
 
+    volume.ensure_allowed(&normalized_path, false)?;
     let (parent, name) = volume.parent_of(&normalized_path)?;
     let file = parent
         .open_file(&name, OpenMode::read())
@@ -171,6 +206,7 @@ pub(super) fn write_text_file_in(volume: &Volume, requested_path: &str, contents
         bail!("The requested path is not a file.");
     }
 
+    volume.ensure_allowed(&normalized_path, false)?;
     let (parent, name) = volume.parent_of(&normalized_path)?;
 
     if parent
@@ -197,8 +233,10 @@ pub(super) fn create_file(
 }
 
 pub(super) fn create_file_in(volume: &Volume, requested_path: &str, name: &str) -> Result<()> {
-    let directory = volume.directory(&normalize_relative_path(requested_path)?)?;
+    let directory_path = normalize_relative_path(requested_path)?;
+    let directory = volume.directory(&directory_path)?;
     let name = validate_entry_name(name)?;
+    volume.ensure_allowed(&join_relative(&directory_path, name), false)?;
 
     match directory.open_file(
         OsStr::new(name),
@@ -225,8 +263,10 @@ pub(super) fn create_directory(
 }
 
 pub(super) fn create_directory_in(volume: &Volume, requested_path: &str, name: &str) -> Result<()> {
-    let directory = volume.directory(&normalize_relative_path(requested_path)?)?;
+    let directory_path = normalize_relative_path(requested_path)?;
+    let directory = volume.directory(&directory_path)?;
     let name = validate_entry_name(name)?;
+    volume.ensure_allowed(&join_relative(&directory_path, name), true)?;
 
     match directory.create_dir(OsStr::new(name), 0o755) {
         Ok(()) => Ok(()),
@@ -254,6 +294,7 @@ pub(super) fn delete_files_in(volume: &Volume, paths: &[String]) -> Result<()> {
         }
 
         let (parent, name, _) = volume.existing_entry(&normalized_path)?;
+        volume.ensure_tree_allowed(&parent, &name, &normalized_path)?;
 
         parent
             .remove_tree(&name)
@@ -283,7 +324,14 @@ pub(super) fn rename_filesystem_entry_in(
     }
 
     let (parent, source_name, _) = volume.existing_entry(&normalized_path)?;
-    let target_name = OsStr::new(validate_entry_name(name)?);
+    let target_name = validate_entry_name(name)?;
+    let target_path = join_relative(
+        &parent_relative_path(&normalized_path).unwrap_or_default(),
+        target_name,
+    );
+    volume.ensure_tree_allowed(&parent, &source_name, &normalized_path)?;
+    volume.ensure_tree_allowed(&parent, &source_name, &target_path)?;
+    let target_name = OsStr::new(target_name);
 
     match parent.rename(&source_name, &parent, target_name, false) {
         Ok(()) => Ok(()),
@@ -383,6 +431,9 @@ pub(super) fn update_file_permissions_in(
             bail!("The server root permissions cannot be changed here.");
         }
 
+        let (_, _, stat) = volume.existing_entry(&normalized_path)?;
+        volume.ensure_allowed(&normalized_path, stat.kind == EntryKind::Dir)?;
+
         volume_fs::set_attributes(
             &volume.path,
             StdPath::new(&normalized_path),
@@ -416,6 +467,13 @@ pub(super) fn create_archive_in(
     let destination = open_destination_directory(root, requested_path)?;
     let archive_name = OsString::from(archive_file_name(name)?);
     let sources = archive_source_paths(paths)?;
+    volume.ensure_allowed(
+        &join_relative(
+            &normalize_relative_path(requested_path)?,
+            &archive_name.to_string_lossy(),
+        ),
+        false,
+    )?;
 
     let file = match destination.open_file(
         &archive_name,
@@ -432,7 +490,7 @@ pub(super) fn create_archive_in(
         Err(error) => return Err(error).context("failed to create the archive"),
     };
 
-    let result = write_zip_archive(root, &sources, file);
+    let result = write_zip_archive(root, &sources, file, &volume.denylist);
 
     if result.is_err() {
         let _ = destination.remove_file(&archive_name);
@@ -445,7 +503,12 @@ pub(super) fn create_archive_in(
 /// with descriptors opened `O_NOFOLLOW`, so symlinks are skipped (never
 /// followed) and a directory swapped for a link mid-walk aborts the archive
 /// instead of pulling in host files.
-fn write_zip_archive(root: &Dir, sources: &[String], file: fs::File) -> Result<()> {
+fn write_zip_archive(
+    root: &Dir,
+    sources: &[String],
+    file: fs::File,
+    denylist: &Denylist,
+) -> Result<()> {
     let archive_stat = volume_fs::fd_stat(&file).context("failed to inspect the archive")?;
     let mut writer = zip::ZipWriter::new(file);
 
@@ -453,7 +516,12 @@ fn write_zip_archive(root: &Dir, sources: &[String], file: fs::File) -> Result<(
         let (parent, name) = root
             .parent_of(StdPath::new(source))
             .with_context(|| format!("failed to open {source}"))?;
-        add_archive_entry(&mut writer, &parent, &name, source, &archive_stat, 0)?;
+        let mut walk = ArchiveWalk {
+            writer: &mut writer,
+            archive_stat: &archive_stat,
+            denylist,
+        };
+        add_archive_entry(&mut walk, &parent, &name, source, 0)?;
     }
 
     writer.finish().context("failed to finish the archive")?;
@@ -461,12 +529,17 @@ fn write_zip_archive(root: &Dir, sources: &[String], file: fs::File) -> Result<(
     Ok(())
 }
 
+struct ArchiveWalk<'a> {
+    writer: &'a mut zip::ZipWriter<fs::File>,
+    archive_stat: &'a EntryStat,
+    denylist: &'a Denylist,
+}
+
 fn add_archive_entry(
-    writer: &mut zip::ZipWriter<fs::File>,
+    walk: &mut ArchiveWalk<'_>,
     parent: &Dir,
     name: &OsStr,
     archive_path: &str,
-    archive_stat: &volume_fs::EntryStat,
     depth: usize,
 ) -> Result<()> {
     use zip::write::SimpleFileOptions;
@@ -479,6 +552,12 @@ fn add_archive_entry(
         Some(stat) => stat,
         None => return Ok(()),
     };
+
+    // Denied entries (and everything below a denied directory) are left out.
+    if walk.denylist.is_denied(archive_path, stat.kind == EntryKind::Dir) {
+        return Ok(());
+    }
+
     let options = SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
         .unix_permissions(stat.mode & 0o777);
@@ -488,7 +567,7 @@ fn add_archive_entry(
             let directory = parent
                 .open_dir(name)
                 .with_context(|| format!("failed to open {archive_path}"))?;
-            writer
+            walk.writer
                 .add_directory(format!("{archive_path}/"), options)
                 .context("failed to write the archive")?;
 
@@ -499,7 +578,7 @@ fn add_archive_entry(
 
             for (child, _) in entries {
                 let child_path = format!("{archive_path}/{}", child.to_string_lossy());
-                add_archive_entry(writer, &directory, &child, &child_path, archive_stat, depth + 1)?;
+                add_archive_entry(walk, &directory, &child, &child_path, depth + 1)?;
             }
         }
         EntryKind::File => {
@@ -514,17 +593,17 @@ fn add_archive_entry(
             };
             let file_stat = volume_fs::fd_stat(&file)?;
 
-            if file_stat.same_inode(archive_stat) {
+            if file_stat.same_inode(walk.archive_stat) {
                 return Ok(());
             }
 
-            writer
+            walk.writer
                 .start_file(
                     archive_path,
                     options.large_file(file_stat.size >= u64::from(u32::MAX)),
                 )
                 .context("failed to write the archive")?;
-            std::io::copy(&mut file, writer)
+            std::io::copy(&mut file, walk.writer)
                 .with_context(|| format!("failed to archive {archive_path}"))?;
         }
         // Symlinks, FIFOs, sockets and devices are never archived.
@@ -582,10 +661,23 @@ pub(super) fn extract_archive_in(
         .parent_of(StdPath::new(&archive_path))
         .and_then(|(parent, name)| parent.open_file(&name, OpenMode::read()))
         .map_err(|_| anyhow::anyhow!("The requested path is not a file."))?;
+    let destination_path = normalize_relative_path(destination)?;
     let destination = open_destination_directory(root, destination)?;
     let mut archive =
         zip::ZipArchive::new(file).context("The archive could not be read as a zip file.")?;
-    let (members, top_level) = plan_archive_members(&mut archive)?;
+    let mut members = plan_archive_members(&mut archive)?;
+
+    // Members that would land on a denied path are skipped.
+    members.retain(|member| {
+        !volume.denylist.is_denied(
+            &join_relative(&destination_path, &member.components.join("/")),
+            member.is_dir,
+        )
+    });
+    let top_level = members
+        .iter()
+        .map(|member| member.components[0].clone())
+        .collect::<BTreeSet<_>>();
 
     for entry in &top_level {
         if destination.try_stat(OsStr::new(entry))?.is_some() {
@@ -615,9 +707,8 @@ pub(super) fn extract_archive_in(
 
 fn plan_archive_members<R: Read + std::io::Seek>(
     archive: &mut zip::ZipArchive<R>,
-) -> Result<(Vec<ArchiveMember>, Vec<String>)> {
+) -> Result<Vec<ArchiveMember>> {
     let mut members = Vec::with_capacity(archive.len());
-    let mut top_level = BTreeSet::new();
 
     for index in 0..archive.len() {
         let entry = archive
@@ -636,7 +727,6 @@ fn plan_archive_members<R: Read + std::io::Seek>(
             bail!("Archives containing symlinks are not supported.");
         }
 
-        top_level.insert(components[0].clone());
         members.push(ArchiveMember {
             index,
             is_dir: entry.is_dir(),
@@ -645,7 +735,7 @@ fn plan_archive_members<R: Read + std::io::Seek>(
         });
     }
 
-    Ok((members, top_level.into_iter().collect()))
+    Ok(members)
 }
 
 /// Splits an archive member name into safe path components, refusing
@@ -767,10 +857,13 @@ pub(super) fn begin_upload_in(
     requested_path: &str,
     name: &str,
 ) -> Result<(PendingUpload, fs::File)> {
+    let destination_path = normalize_relative_path(requested_path)?;
     let destination = volume
-        .directory(&normalize_relative_path(requested_path)?)
+        .directory(&destination_path)
         .map_err(|_| anyhow::anyhow!("The requested destination is not a directory."))?;
-    let name = OsString::from(validate_entry_name(name)?);
+    let name = validate_entry_name(name)?;
+    volume.ensure_allowed(&join_relative(&destination_path, name), false)?;
+    let name = OsString::from(name);
 
     ensure_upload_target_replaceable(destination.try_stat(&name)?)?;
 
@@ -877,6 +970,9 @@ fn transfer_targets(
         }
 
         let (parent, name, stat) = volume.existing_entry(&normalized_path)?;
+        let target_path = join_relative(&destination_path, &name.to_string_lossy());
+        volume.ensure_tree_allowed(&parent, &name, &normalized_path)?;
+        volume.ensure_tree_allowed(&parent, &name, &target_path)?;
 
         if destination.try_stat(&name)?.is_some() {
             bail!("A file or directory with that name already exists in the destination.");
@@ -1340,5 +1436,83 @@ mod tests {
         delete_files_in(&volume, &["dir".to_string()]).unwrap();
         assert!(!volume_path.join("dir").exists());
         assert_outside_untouched(&outside);
+    }
+
+    #[test]
+    fn denylist_is_enforced_across_file_operations() {
+        let temp = tempfile::tempdir().unwrap();
+        let volume_path = temp.path().join("volume");
+        fs::create_dir_all(volume_path.join("config")).unwrap();
+        fs::create_dir_all(volume_path.join("plugins")).unwrap();
+        fs::write(volume_path.join("server.properties"), "secret=1").unwrap();
+        fs::write(volume_path.join("config/server.properties"), "nested").unwrap();
+        fs::write(volume_path.join("config/ok.yml"), "ok").unwrap();
+        fs::write(volume_path.join("plugins/a.jar"), "jar").unwrap();
+        fs::write(volume_path.join("plugins/server.jar"), "allowed").unwrap();
+        fs::write(volume_path.join("notes.txt"), "notes").unwrap();
+        let mut volume = Volume::open(&volume_path).unwrap();
+        volume.denylist = Denylist::new(&[
+            "server.properties".to_string(),
+            "*.jar".to_string(),
+            "!server.jar".to_string(),
+            "/blocked.zip".to_string(),
+        ]);
+        #[track_caller]
+        fn denied(result: Result<()>) {
+            let error = result.expect_err("denylisted path must be refused").to_string();
+            assert!(error.contains("denylist"), "{error}");
+        }
+
+        denied(read_text_file_in(&volume, "server.properties").map(|_| ()));
+        denied(read_text_file_in(&volume, "config/server.properties").map(|_| ()));
+        denied(write_text_file_in(&volume, "server.properties", "x"));
+        denied(write_text_file_in(&volume, "plugins/new.jar", "x"));
+        denied(create_file_in(&volume, "", "x.jar"));
+        denied(create_directory_in(&volume, "", "server.properties"));
+        denied(delete_files_in(&volume, &["server.properties".to_string()]));
+        denied(delete_files_in(&volume, &["config".to_string()]));
+        denied(rename_filesystem_entry_in(&volume, "server.properties", "free.txt"));
+        denied(rename_filesystem_entry_in(&volume, "notes.txt", "notes.jar"));
+        denied(rename_filesystem_entry_in(&volume, "config", "moved"));
+        denied(move_files_in(&volume, &["plugins/a.jar".to_string()], ""));
+        denied(copy_files_in(&volume, &["config".to_string()], "plugins"));
+        denied(update_file_permissions_in(&volume, &["server.properties".to_string()], "777"));
+        denied(begin_upload_in(&volume, "", "server.properties").map(|_| ()));
+        denied(create_archive_in(&volume, &["notes.txt".to_string()], "", "blocked"));
+
+        // Allowed paths still work, including a negated pattern.
+        assert_eq!(read_text_file_in(&volume, "plugins/server.jar").unwrap().contents, "allowed");
+        assert_eq!(read_text_file_in(&volume, "config/ok.yml").unwrap().contents, "ok");
+        copy_files_in(&volume, &["notes.txt".to_string()], "config").unwrap();
+
+        // Archives silently leave denied files out.
+        create_archive_in(&volume, &["config".to_string(), "plugins".to_string()], "", "all.zip")
+            .unwrap();
+        let names = archive_contents(&volume_path.join("all.zip"))
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"config/ok.yml".to_string()), "{names:?}");
+        assert!(names.contains(&"plugins/server.jar".to_string()), "{names:?}");
+        assert!(!names.iter().any(|name| name.ends_with("server.properties") || name.ends_with("a.jar")));
+
+        // Extraction skips members that would land on denied paths.
+        fs::create_dir(volume_path.join("out")).unwrap();
+        extract_archive_in(&volume, "all.zip", "out").unwrap();
+        write_zip(&volume_path.join("evil.zip"), |writer| {
+            writer.start_file("server.properties", zip_options()).unwrap();
+            writer.write_all(b"overwritten").unwrap();
+            writer.start_file("x/evil.jar", zip_options()).unwrap();
+            writer.write_all(b"x").unwrap();
+            writer.start_file("x/fine.txt", zip_options()).unwrap();
+            writer.write_all(b"fine").unwrap();
+        });
+        extract_archive_in(&volume, "evil.zip", "out").unwrap();
+        assert!(!volume_path.join("out/server.properties").exists());
+        assert!(!volume_path.join("out/x/evil.jar").exists());
+        assert!(volume_path.join("out/x/fine.txt").exists());
+
+        assert_eq!(fs::read_to_string(volume_path.join("server.properties")).unwrap(), "secret=1");
+        assert!(volume_path.join("plugins/a.jar").exists());
     }
 }

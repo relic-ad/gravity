@@ -82,6 +82,7 @@ impl DaemonApp {
         tracker.spawn({
             let service = SftpService::new(
                 config_rx.clone(),
+                server_registry.clone(),
                 cancellation.child_token(),
             );
 

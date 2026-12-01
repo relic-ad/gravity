@@ -11,6 +11,7 @@ mod server_registry;
 mod service;
 mod sftp;
 mod volume_fs;
+mod denylist;
 mod workflow;
 mod shutdown;
 

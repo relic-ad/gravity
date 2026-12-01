@@ -15,6 +15,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::config::{DaemonConfig, managed_server_volume_path};
+use crate::denylist::Denylist;
+use crate::server_registry::{ManagedServerRecord, ServerRegistry};
 use crate::volume_fs::{self, AttributeUpdates, Dir, EntryKind, EntryStat, OpenMode};
 
 /// Largest SFTP packet accepted. OpenSSH caps messages at 256 KiB, so this
@@ -92,6 +94,7 @@ impl SftpPermissions {
 
 struct SftpServerInstance {
     config: DaemonConfig,
+    registry: ServerRegistry,
 }
 
 impl SshServer for SftpServerInstance {
@@ -100,6 +103,8 @@ impl SshServer for SftpServerInstance {
     fn new_client(&mut self, peer_addr: Option<std::net::SocketAddr>) -> Self::Handler {
         SftpSession {
             config: self.config.clone(),
+            registry: Some(self.registry.clone()),
+            denylist: Denylist::default(),
             peer_ip: peer_addr.map(|address| address.ip().to_canonical()),
             server_id: None,
             permissions: SftpPermissions::default(),
@@ -117,6 +122,10 @@ impl SshServer for SftpServerInstance {
 
 struct SftpSession {
     config: DaemonConfig,
+    /// Source of the authenticated server's settings (`None` in tests).
+    registry: Option<ServerRegistry>,
+    /// The server cargo's `file_denylist`.
+    denylist: Denylist,
     /// Address of the SSH client, sent to the panel for brute-force throttling.
     peer_ip: Option<std::net::IpAddr>,
     server_id: Option<u64>,
@@ -137,6 +146,8 @@ enum SftpHandle {
     },
     Dir {
         dir: Dir,
+        /// Volume-relative path, for denylist checks.
+        relative: PathBuf,
         /// Entries not yet returned by READDIR; read on the first call.
         pending: Option<Vec<(std::ffi::OsString, EntryStat)>>,
     },
@@ -191,6 +202,72 @@ impl SftpSession {
         managed_server_volume_path(server_id)
     }
 
+    /// Loads the authenticated server from the registry; a server that is not
+    /// managed by this daemon cannot be accessed.
+    async fn load_server(&self, server_id: u64) -> Result<Option<ManagedServerRecord>> {
+        let Some(registry) = self.registry.clone() else {
+            return Ok(None);
+        };
+
+        tokio::task::spawn_blocking(move || registry.get_server(server_id))
+            .await
+            .context("server lookup was interrupted")??
+            .context("the server is not managed by this daemon")
+            .map(Some)
+    }
+
+    fn apply_server_settings(&mut self, server: Option<&ManagedServerRecord>) {
+        self.denylist = server
+            .map(|server| Denylist::new(&server.cargo.file_denylist))
+            .unwrap_or_default();
+    }
+
+    /// Whether the cargo denylist protects `relative`.
+    fn is_denied(&self, relative: &Path, is_dir: bool) -> bool {
+        self.denylist
+            .is_denied(&relative.to_string_lossy(), is_dir)
+    }
+
+    /// Refuses when the entry at `source` (or anything below it) is on the
+    /// denylist, checked under its own path and, for renames, under `label`.
+    fn ensure_tree_allowed(&self, source: &str, label: Option<&str>) -> std::io::Result<()> {
+        let relative = sftp_relative_path(source).ok_or_else(permission_denied)?;
+        let label = match label {
+            Some(label) => sftp_relative_path(label).ok_or_else(permission_denied)?,
+            None => relative.clone(),
+        };
+        let (parent, name) = self.volume_root()?.parent_of(&relative)?;
+
+        for path in [&relative, &label] {
+            if self
+                .denylist
+                .first_denied_in_tree(&parent, &name, &path.to_string_lossy())?
+                .is_some()
+            {
+                return Err(denylist_denied());
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Refuses when the entry at `requested` itself is on the denylist.
+    fn ensure_entry_allowed(&self, requested: &str, is_dir: Option<bool>) -> std::io::Result<()> {
+        let relative = sftp_relative_path(requested).ok_or_else(permission_denied)?;
+        let is_dir = match is_dir {
+            Some(is_dir) => is_dir,
+            None => self
+                .stat_path(requested)
+                .is_ok_and(|stat| stat.kind == EntryKind::Dir),
+        };
+
+        if self.is_denied(&relative, is_dir) {
+            return Err(denylist_denied());
+        }
+
+        Ok(())
+    }
+
     fn volume_root(&self) -> std::io::Result<Dir> {
         let path = self.volume_path().map_err(std::io::Error::other)?;
         Dir::open(&path)
@@ -234,6 +311,8 @@ impl SftpSession {
         if read && !self.permissions.allows(PERMISSION_READ) {
             return Err(denied());
         }
+
+        self.ensure_entry_allowed(requested, Some(false))?;
 
         let mode = OpenMode {
             read,
@@ -294,6 +373,13 @@ impl SftpSession {
         buf.extend_from_slice(&(stat.mtime.max(0) as u32).to_be_bytes());
         buf
     }
+}
+
+fn denylist_denied() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "protected by the server's denylist",
+    )
 }
 
 fn permission_denied() -> std::io::Error {
@@ -624,6 +710,9 @@ impl SftpSession {
                 let Some(relative) = sftp_relative_path(path_str) else {
                     return Some(map_io_status(id, &permission_denied()));
                 };
+                if let Err(error) = self.ensure_entry_allowed(path_str, None) {
+                    return Some(map_io_status(id, &error));
+                }
 
                 match self.volume_path() {
                     Ok(volume) => {
@@ -646,7 +735,10 @@ impl SftpSession {
                         let _ = file.flush().await;
                         ok_or_status(id, volume_fs::apply_fd_attributes(file.as_raw_fd(), attrs))
                     }
-                    Some(SftpHandle::Dir { dir, .. }) => {
+                    Some(SftpHandle::Dir { dir, relative, .. }) => {
+                        if self.denylist.is_denied(&relative.to_string_lossy(), true) {
+                            return Some(map_io_status(id, &denylist_denied()));
+                        }
                         ok_or_status(id, volume_fs::apply_fd_attributes(dir.as_raw_fd(), attrs))
                     }
                     None => status_packet(id, SSH_FX_FAILURE, "Invalid handle"),
@@ -657,8 +749,13 @@ impl SftpSession {
 
                 match self.open_dir(path_str) {
                     Ok(dir) => {
+                        let relative = sftp_relative_path(path_str).unwrap_or_default();
                         match self
-                            .alloc_handle(SftpHandle::Dir { dir, pending: None })
+                            .alloc_handle(SftpHandle::Dir {
+                                dir,
+                                relative,
+                                pending: None,
+                            })
                             .await
                         {
                             Some(handle) => handle_packet(id, &handle),
@@ -674,7 +771,7 @@ impl SftpSession {
                 };
 
                 let mut handles = self.handles.lock().await;
-                let Some(SftpHandle::Dir { dir, pending }) = handles.get_mut(&handle_key) else {
+                let Some(SftpHandle::Dir { dir, pending, .. }) = handles.get_mut(&handle_key) else {
                     return Some(status_packet(id, SSH_FX_FAILURE, "Invalid handle"));
                 };
 
@@ -818,7 +915,8 @@ impl SftpSession {
             SSH_FXP_REMOVE => {
                 let Some(path_str) = reader.read_str() else { malformed!() };
 
-                let result = self.resolve_parent(path_str).and_then(|(parent, name)| {
+                let result = self.ensure_tree_allowed(path_str, None).and_then(|()| {
+                    let (parent, name) = self.resolve_parent(path_str)?;
                     if parent.stat(&name)?.kind == EntryKind::Dir {
                         return Err(std::io::Error::other("is a directory"));
                     }
@@ -830,7 +928,8 @@ impl SftpSession {
                 let Some(path_str) = reader.read_str() else { malformed!() };
 
                 let result = self
-                    .resolve_parent(path_str)
+                    .ensure_entry_allowed(path_str, Some(true))
+                    .and_then(|()| self.resolve_parent(path_str))
                     .and_then(|(parent, name)| parent.create_dir(&name, 0o755));
                 ok_or_status(id, result)
             }
@@ -838,7 +937,8 @@ impl SftpSession {
                 let Some(path_str) = reader.read_str() else { malformed!() };
 
                 let result = self
-                    .resolve_parent(path_str)
+                    .ensure_tree_allowed(path_str, None)
+                    .and_then(|()| self.resolve_parent(path_str))
                     .and_then(|(parent, name)| parent.remove_dir(&name));
                 ok_or_status(id, result)
             }
@@ -847,7 +947,10 @@ impl SftpSession {
                     malformed!()
                 };
 
-                let result = self.resolve_parent(old_str).and_then(|(from, from_name)| {
+                let result = self
+                    .ensure_tree_allowed(old_str, Some(new_str))
+                    .and_then(|()| self.resolve_parent(old_str))
+                    .and_then(|(from, from_name)| {
                     let (to, to_name) = self.resolve_parent(new_str)?;
                     from.rename(&from_name, &to, &to_name, false)
                 });
@@ -873,6 +976,16 @@ impl Handler for SftpSession {
             Ok(auth) => {
                 // Release a slot held from an earlier login on this connection first.
                 self.session_slot = None;
+                self.server_id = None;
+                let server = match self.load_server(auth.server_id).await {
+                    Ok(server) => server,
+                    Err(error) => {
+                        warn!(server_id = auth.server_id, error = %error, "SFTP session rejected");
+                        return Ok(Auth::Reject {
+                            proceed_with_methods: None,
+                        });
+                    }
+                };
                 let Some(slot) = SessionSlot::acquire(auth.server_id) else {
                     warn!(
                         server_id = auth.server_id,
@@ -886,6 +999,7 @@ impl Handler for SftpSession {
                 info!(server_id = auth.server_id, "SFTP session authenticated");
                 self.session_slot = Some(slot);
                 self.server_id = Some(auth.server_id);
+                self.apply_server_settings(server.as_ref());
                 self.permissions = SftpPermissions(auth.permissions);
                 Ok(Auth::Accept)
             }
@@ -989,16 +1103,19 @@ impl Handler for SftpSession {
 
 pub struct SftpService {
     config_rx: watch::Receiver<DaemonConfig>,
+    registry: ServerRegistry,
     cancellation: CancellationToken,
 }
 
 impl SftpService {
     pub fn new(
         config_rx: watch::Receiver<DaemonConfig>,
+        registry: ServerRegistry,
         cancellation: CancellationToken,
     ) -> Self {
         Self {
             config_rx,
+            registry,
             cancellation,
         }
     }
@@ -1030,6 +1147,7 @@ impl SftpService {
 
         let mut server = SftpServerInstance {
             config: config.clone(),
+            registry: self.registry.clone(),
         };
 
         info!(address = %listen_addr, "SFTP server starting");
@@ -1071,6 +1189,8 @@ mod tests {
     fn test_session(root: &Path) -> SftpSession {
         SftpSession {
             config: DaemonConfig::load().unwrap(),
+            registry: None,
+            denylist: Denylist::default(),
             peer_ip: None,
             server_id: Some(104),
             permissions: SftpPermissions(vec!["*".to_string()]),
@@ -1632,5 +1752,39 @@ mod tests {
         let mut oversized = Vec::new();
         write_u32(&mut oversized, (MAX_SFTP_PACKET_LEN + 1) as u32);
         assert!(drain_sftp_frames(&mut oversized).is_err());
+    }
+
+    #[tokio::test]
+    async fn sftp_enforces_the_cargo_denylist() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join("config")).unwrap();
+        fs::write(root.join("server.properties"), "secret").unwrap();
+        fs::write(root.join("config/server.properties"), "nested").unwrap();
+        fs::write(root.join("notes.txt"), "notes").unwrap();
+        let mut session = test_session(root);
+        session.denylist = Denylist::new(&["server.properties".to_string(), "*.jar".to_string()]);
+        let denied = Some(SSH_FX_PERMISSION_DENIED);
+
+        assert!(open_request(&mut session, "/server.properties", 0x01).await.is_none());
+        assert!(open_request(&mut session, "/server.properties", 0x02 | 0x10).await.is_none());
+        assert!(open_request(&mut session, "/config/server.properties", 0x01).await.is_none());
+        assert!(open_request(&mut session, "/new.jar", 0x02 | 0x08).await.is_none());
+        assert_eq!(path_request(&mut session, SSH_FXP_REMOVE, "/server.properties").await, denied);
+        assert_eq!(path_request(&mut session, SSH_FXP_MKDIR, "/x.jar").await, denied);
+        assert_eq!(rename_request(&mut session, "/server.properties", "/free").await, denied);
+        assert_eq!(rename_request(&mut session, "/notes.txt", "/notes.jar").await, denied);
+        assert_eq!(rename_request(&mut session, "/config", "/moved").await, denied);
+        assert_eq!(setstat_request(&mut session, "/server.properties").await, denied);
+
+        // Unrelated files remain accessible; listing is not affected.
+        assert!(open_request(&mut session, "/notes.txt", 0x01).await.is_some());
+        assert_eq!(
+            request(&mut session, SSH_FXP_STAT, |p| write_string(p, b"/server.properties")).await.0,
+            SSH_FXP_ATTRS
+        );
+        assert_eq!(fs::read_to_string(root.join("server.properties")).unwrap(), "secret");
+        assert!(root.join("config").is_dir());
+        assert!(!root.join("new.jar").exists());
     }
 }

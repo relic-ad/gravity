@@ -17,7 +17,54 @@ use tracing::{info, warn};
 use crate::config::{DaemonConfig, managed_server_volume_path};
 use crate::volume_fs::{self, AttributeUpdates, Dir, EntryKind, EntryStat, OpenMode};
 
-const MAX_SFTP_PACKET_LEN: usize = 16 * 1024 * 1024;
+/// Largest SFTP packet accepted. OpenSSH caps messages at 256 KiB, so this
+/// leaves generous room for other clients.
+const MAX_SFTP_PACKET_LEN: usize = 4 * 1024 * 1024;
+/// Partial packets buffered across all channels of one connection.
+const MAX_BUFFERED_BYTES_PER_CONNECTION: usize = 8 * 1024 * 1024;
+/// Open file and directory handles per SFTP connection.
+const MAX_OPEN_HANDLES: usize = 256;
+/// Session channels per SSH connection.
+const MAX_CHANNELS_PER_CONNECTION: usize = 4;
+/// Concurrent authenticated SFTP connections per server.
+const MAX_SESSIONS_PER_SERVER: usize = 32;
+
+static ACTIVE_SESSIONS: std::sync::LazyLock<std::sync::Mutex<HashMap<u64, usize>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// One of the limited concurrent SFTP sessions of a server, released on drop.
+struct SessionSlot(u64);
+
+impl SessionSlot {
+    fn acquire(server_id: u64) -> Option<SessionSlot> {
+        let mut sessions = ACTIVE_SESSIONS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let count = sessions.entry(server_id).or_default();
+
+        if *count >= MAX_SESSIONS_PER_SERVER {
+            return None;
+        }
+
+        *count += 1;
+        Some(SessionSlot(server_id))
+    }
+}
+
+impl Drop for SessionSlot {
+    fn drop(&mut self) {
+        let mut sessions = ACTIVE_SESSIONS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        if let Some(count) = sessions.get_mut(&self.0) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                sessions.remove(&self.0);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct SftpAuthResponse {
@@ -55,6 +102,8 @@ impl SshServer for SftpServerInstance {
             config: self.config.clone(),
             server_id: None,
             permissions: SftpPermissions::default(),
+            session_slot: None,
+            open_channels: HashSet::new(),
             handles: Arc::new(Mutex::new(HashMap::new())),
             next_handle_id: Arc::new(Mutex::new(0u64)),
             channel_buffers: HashMap::new(),
@@ -69,6 +118,8 @@ struct SftpSession {
     config: DaemonConfig,
     server_id: Option<u64>,
     permissions: SftpPermissions,
+    session_slot: Option<SessionSlot>,
+    open_channels: HashSet<ChannelId>,
     handles: Arc<Mutex<HashMap<String, SftpHandle>>>,
     next_handle_id: Arc<Mutex<u64>>,
     channel_buffers: HashMap<ChannelId, Vec<u8>>,
@@ -213,12 +264,19 @@ impl SftpSession {
         parent.open_file(&name, mode)
     }
 
-    async fn alloc_handle(&self, handle: SftpHandle) -> String {
+    /// Stores a handle, or returns `None` when the session already holds
+    /// [`MAX_OPEN_HANDLES`] (the handle's descriptor is then closed).
+    async fn alloc_handle(&self, handle: SftpHandle) -> Option<String> {
+        let mut handles = self.handles.lock().await;
+        if handles.len() >= MAX_OPEN_HANDLES {
+            return None;
+        }
+
         let mut id = self.next_handle_id.lock().await;
         let key = format!("h{}", *id);
         *id += 1;
-        self.handles.lock().await.insert(key.clone(), handle);
-        key
+        handles.insert(key.clone(), handle);
+        Some(key)
     }
 
     fn stat_to_attrs(stat: &EntryStat) -> Vec<u8> {
@@ -443,6 +501,10 @@ fn drain_sftp_frames(buf: &mut Vec<u8>) -> Result<Vec<Vec<u8>>> {
     Ok(frames)
 }
 
+fn buffered_bytes<K>(buffers: &HashMap<K, Vec<u8>>) -> usize {
+    buffers.values().map(Vec::len).sum()
+}
+
 fn write_u32(buf: &mut Vec<u8>, val: u32) {
     buf.extend_from_slice(&val.to_be_bytes());
 }
@@ -575,10 +637,13 @@ impl SftpSession {
 
                 match self.open_dir(path_str) {
                     Ok(dir) => {
-                        let handle = self
+                        match self
                             .alloc_handle(SftpHandle::Dir { dir, pending: None })
-                            .await;
-                        handle_packet(id, &handle)
+                            .await
+                        {
+                            Some(handle) => handle_packet(id, &handle),
+                            None => status_packet(id, SSH_FX_FAILURE, "Too many open handles"),
+                        }
                     }
                     Err(error) => map_io_status(id, &error),
                 }
@@ -637,8 +702,10 @@ impl SftpSession {
                 match opened {
                     Ok(file) => {
                         let file = tokio::fs::File::from_std(file);
-                        let handle = self.alloc_handle(SftpHandle::File { file }).await;
-                        handle_packet(id, &handle)
+                        match self.alloc_handle(SftpHandle::File { file }).await {
+                            Some(handle) => handle_packet(id, &handle),
+                            None => status_packet(id, SSH_FX_FAILURE, "Too many open handles"),
+                        }
                     }
                     Err(error) => map_io_status(id, &error),
                 }
@@ -784,7 +851,20 @@ impl Handler for SftpSession {
     ) -> std::result::Result<Auth, Self::Error> {
         match authenticate_sftp(&self.config, user, password).await {
             Ok(auth) => {
+                // Release a slot held from an earlier login on this connection first.
+                self.session_slot = None;
+                let Some(slot) = SessionSlot::acquire(auth.server_id) else {
+                    warn!(
+                        server_id = auth.server_id,
+                        "SFTP session rejected: too many concurrent sessions"
+                    );
+                    self.server_id = None;
+                    return Ok(Auth::Reject {
+                        proceed_with_methods: None,
+                    });
+                };
                 info!(server_id = auth.server_id, "SFTP session authenticated");
+                self.session_slot = Some(slot);
                 self.server_id = Some(auth.server_id);
                 self.permissions = SftpPermissions(auth.permissions);
                 Ok(Auth::Accept)
@@ -800,10 +880,15 @@ impl Handler for SftpSession {
 
     async fn channel_open_session(
         &mut self,
-        _channel: Channel<Msg>,
+        channel: Channel<Msg>,
         _session: &mut Session,
     ) -> std::result::Result<bool, Self::Error> {
-        Ok(self.server_id.is_some())
+        if self.server_id.is_none() || self.open_channels.len() >= MAX_CHANNELS_PER_CONNECTION {
+            return Ok(false);
+        }
+
+        self.open_channels.insert(channel.id());
+        Ok(true)
     }
 
     async fn subsystem_request(
@@ -812,7 +897,7 @@ impl Handler for SftpSession {
         name: &str,
         session: &mut Session,
     ) -> std::result::Result<(), Self::Error> {
-        if name == "sftp" {
+        if name == "sftp" && self.open_channels.contains(&channel_id) {
             self.closed_channels.remove(&channel_id);
             self.channel_buffers.entry(channel_id).or_default();
             session.channel_success(channel_id)?;
@@ -827,7 +912,8 @@ impl Handler for SftpSession {
         channel_id: ChannelId,
         _session: &mut Session,
     ) -> std::result::Result<(), Self::Error> {
-        self.closed_channels.insert(channel_id);
+        self.open_channels.remove(&channel_id);
+        self.closed_channels.remove(&channel_id);
         self.channel_buffers.remove(&channel_id);
         Ok(())
     }
@@ -838,14 +924,24 @@ impl Handler for SftpSession {
         data: &[u8],
         session: &mut Session,
     ) -> std::result::Result<(), Self::Error> {
-        if self.server_id.is_none() || self.closed_channels.contains(&channel_id) {
+        if self.server_id.is_none()
+            || self.closed_channels.contains(&channel_id)
+            || !self.channel_buffers.contains_key(&channel_id)
+        {
             return Ok(());
         }
 
         let frames = {
+            let buffered = buffered_bytes(&self.channel_buffers);
             let buf = self.channel_buffers.entry(channel_id).or_default();
-            buf.extend_from_slice(data);
-            match drain_sftp_frames(buf) {
+            let result = if buffered.saturating_add(data.len()) > MAX_BUFFERED_BYTES_PER_CONNECTION
+            {
+                Err(anyhow::anyhow!("too much partial SFTP data buffered"))
+            } else {
+                buf.extend_from_slice(data);
+                drain_sftp_frames(buf)
+            };
+            match result {
                 Ok(frames) => frames,
                 Err(error) => {
                     warn!(error = %error, "Invalid SFTP framing on channel");
@@ -957,6 +1053,8 @@ mod tests {
             config: DaemonConfig::load().unwrap(),
             server_id: Some(104),
             permissions: SftpPermissions(vec!["*".to_string()]),
+            session_slot: None,
+            open_channels: HashSet::new(),
             handles: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             next_handle_id: Arc::new(tokio::sync::Mutex::new(0)),
             channel_buffers: HashMap::new(),
@@ -1417,5 +1515,56 @@ mod tests {
         // Wildcard grants everything.
         let mut owner = session_with(root, &["*"]);
         assert!(open_request(&mut owner, "/existing.txt", CREATE_TRUNC).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn sftp_caps_open_handles_per_session() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("f"), "x").unwrap();
+        let mut session = test_session(temp.path());
+
+        for _ in 0..MAX_OPEN_HANDLES {
+            assert!(open_request(&mut session, "/f", 0x01).await.is_some());
+        }
+        assert!(open_request(&mut session, "/f", 0x01).await.is_none());
+        let (_, status, _) =
+            request(&mut session, SSH_FXP_OPENDIR, |p| write_string(p, b"/")).await;
+        assert_eq!(status, Some(SSH_FX_FAILURE));
+
+        let close = request(&mut session, SSH_FXP_CLOSE, |p| write_string(p, b"h0")).await;
+        assert_eq!(close.1, Some(SSH_FX_OK));
+        assert!(open_request(&mut session, "/f", 0x01).await.is_some());
+    }
+
+    #[test]
+    fn sftp_caps_concurrent_sessions_per_server() {
+        let server_id = 9_900_001;
+        let slots = (0..MAX_SESSIONS_PER_SERVER)
+            .map(|_| SessionSlot::acquire(server_id).expect("slot"))
+            .collect::<Vec<_>>();
+
+        assert!(SessionSlot::acquire(server_id).is_none());
+        assert!(SessionSlot::acquire(server_id + 1).is_some(), "other servers are unaffected");
+
+        drop(slots);
+        assert!(SessionSlot::acquire(server_id).is_some());
+    }
+
+    #[test]
+    fn sftp_partial_packet_budget_covers_all_channels() {
+        // The shared budget, not the per-channel limit, bounds a connection.
+        const _: () = assert!(MAX_SFTP_PACKET_LEN <= MAX_BUFFERED_BYTES_PER_CONNECTION);
+        const _: () = assert!(
+            MAX_CHANNELS_PER_CONNECTION * MAX_SFTP_PACKET_LEN > MAX_BUFFERED_BYTES_PER_CONNECTION
+        );
+
+        let mut buffers = HashMap::new();
+        buffers.insert(1u32, vec![0u8; 10]);
+        buffers.insert(2u32, vec![0u8; 5]);
+        assert_eq!(buffered_bytes(&buffers), 15);
+
+        let mut oversized = Vec::new();
+        write_u32(&mut oversized, (MAX_SFTP_PACKET_LEN + 1) as u32);
+        assert!(drain_sftp_frames(&mut oversized).is_err());
     }
 }

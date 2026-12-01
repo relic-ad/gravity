@@ -20,3 +20,4 @@ worker_threads = 0
 container_log_driver = "json-file"
 container_log_max_size = "10m"
 container_log_max_file = 3
+allow_privileged_installs = false

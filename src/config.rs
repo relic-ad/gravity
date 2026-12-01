@@ -28,6 +28,10 @@ pub struct DockerSection {
     pub container_log_max_size: String,
     /// `max-file`: number of rotated log files kept per container.
     pub container_log_max_file: u32,
+    /// Whether cargos may run their install container with `--privileged`.
+    /// The install container mounts the tenant-controlled volume, so a
+    /// privileged one can take over the host. Off by default.
+    pub allow_privileged_installs: bool,
 }
 
 impl Default for DockerSection {
@@ -36,6 +40,7 @@ impl Default for DockerSection {
             container_log_driver: "json-file".to_string(),
             container_log_max_size: "10m".to_string(),
             container_log_max_file: 3,
+            allow_privileged_installs: false,
         }
     }
 }

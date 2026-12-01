@@ -415,6 +415,21 @@ async fn provision_and_install(
         return boot_server(registry, server, config, cancellation).await;
     }
 
+    if let Some(message) = privileged_install_refusal(server, &config.docker) {
+        registry.append_console_message(server.id, "system", &message)?;
+        append_install_log(&volume_path, "system", &message)?;
+        set_runtime_state(
+            registry,
+            config,
+            server.id,
+            "install_failed",
+            None,
+            Some(&message),
+        )
+        .await?;
+        bail!(message);
+    }
+
     registry.append_console_message(
         server.id,
         "system",
@@ -1360,6 +1375,17 @@ fn install_container_limit_args(server: &ManagedServerRecord) -> Vec<String> {
     }
 
     args
+}
+
+/// Why the install container of `server` may not run, if it asks for
+/// `--privileged` and the node operator has not allowed that.
+fn privileged_install_refusal(server: &ManagedServerRecord, docker: &DockerSection) -> Option<String> {
+    (server.cargo.requires_privileged && !docker.allow_privileged_installs).then(|| {
+        "Installation refused: this cargo requires a privileged install container, which this \
+         node does not allow. The node operator can enable docker.allow_privileged_installs in \
+         the daemon config."
+            .to_string()
+    })
 }
 
 fn normalize_shell_script(script: &str) -> String {
@@ -2456,6 +2482,21 @@ mod tests {
         assert_eq!(reconciliation_failure_status("offline"), "offline");
         assert_eq!(reconciliation_failure_status("starting"), "offline");
         assert_eq!(reconciliation_failure_status("running"), "offline");
+    }
+
+    #[test]
+    fn privileged_installs_are_refused_unless_the_operator_allows_them() {
+        let mut server = sample_server();
+        let mut docker = crate::config::DockerSection::default();
+
+        assert!(super::privileged_install_refusal(&server, &docker).is_none());
+
+        server.cargo.requires_privileged = true;
+        let refusal = super::privileged_install_refusal(&server, &docker).expect("refused");
+        assert!(refusal.contains("allow_privileged_installs"));
+
+        docker.allow_privileged_installs = true;
+        assert!(super::privileged_install_refusal(&server, &docker).is_none());
     }
 
     #[test]

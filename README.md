@@ -199,7 +199,13 @@ worker_threads = 0  # 0 = number of CPUs
 container_log_driver = "json-file"  # "" keeps Docker's default driver and options
 container_log_max_size = "10m"      # per log file (json-file and local drivers)
 container_log_max_file = 3          # rotated files kept per container
+allow_privileged_installs = false   # see below
 ```
+
+`allow_privileged_installs` controls cargos that ask for a privileged install container
+(`requires_privileged`). A privileged container with the server volume mounted can take over the
+host, so such installs are refused (the server is marked `install_failed` with an explanation)
+unless the node operator sets this to `true` and trusts every cargo used on the node.
 
 Runtime containers get bounded, rotated logs so a noisy server cannot fill the Docker data
 directory. Running servers are also checked against their disk limit every two minutes and are

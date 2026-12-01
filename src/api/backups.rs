@@ -4,11 +4,64 @@ use axum::http::{HeaderMap, StatusCode};
 use serde::Deserialize;
 use tracing::{info, warn};
 
+use std::io::Read;
+use std::path::{Component, Path as StdPath, PathBuf};
+
+use anyhow::bail;
+
 use crate::config::{project_root, managed_server_volume_path, DaemonConfig};
+use crate::quota::{Allowance, QUOTA_EXCEEDED_MESSAGE};
+use crate::volume_fs::{self, Dir, OpenMode, StagingDir};
 use super::{
     ApiErrorResponse, ApiState, ApiSuccessResponse, WsAuthorizationQuery,
     authorize_request, ensure_compatible_request, error_response, internal_error,
+    load_managed_server,
 };
+
+/// Accepts only a canonical hyphenated UUID (8-4-4-4-12 hex digits), so a
+/// backup identifier can never smuggle path separators or `..` into a path.
+pub(super) fn validate_backup_uuid(value: &str) -> Result<String> {
+    let bytes = value.as_bytes();
+    let valid = bytes.len() == 36
+        && bytes.iter().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => *byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        });
+
+    if !valid {
+        bail!("The backup identifier is not a valid UUID.");
+    }
+
+    Ok(value.to_ascii_lowercase())
+}
+
+fn backups_root() -> Result<PathBuf> {
+    Ok(project_root()?.join("backups"))
+}
+
+/// Where a server's backup lives: `backups/<server_id>/<uuid>.tar.gz`.
+fn scoped_backup_path(root: &StdPath, server_id: u64, backup_uuid: &str) -> PathBuf {
+    root.join(server_id.to_string())
+        .join(format!("{backup_uuid}.tar.gz"))
+}
+
+/// Finds an existing backup of this server. Backups written before they were
+/// scoped per server (`backups/<uuid>.tar.gz`) are still found, since the
+/// daemon has no record of their owner; new backups are always scoped.
+fn existing_backup_path(root: &StdPath, server_id: u64, backup_uuid: &str) -> Option<PathBuf> {
+    let scoped = scoped_backup_path(root, server_id, backup_uuid);
+    if scoped.is_file() {
+        return Some(scoped);
+    }
+
+    let legacy = root.join(format!("{backup_uuid}.tar.gz"));
+    if legacy.is_file() {
+        warn!(server_id, backup_uuid, "using an unscoped legacy backup file");
+        return Some(legacy);
+    }
+
+    None
+}
 
 #[derive(Debug, Deserialize)]
 pub(super) struct BackupRequest {
@@ -44,14 +97,13 @@ pub(super) async fn handle_backup(
         })?;
 
     let volume_path = managed_server_volume_path(server.id).map_err(internal_error)?;
-    let backups_dir = project_root()
-        .map_err(internal_error)?
-        .join("backups");
-    std::fs::create_dir_all(&backups_dir).map_err(|e| {
+    let backup_uuid = validate_backup_uuid(&payload.backup_uuid)
+        .map_err(|error| error_response(StatusCode::UNPROCESSABLE_ENTITY, error.to_string()))?;
+    let backups_dir = backups_root().map_err(internal_error)?;
+    let server_backups_dir = backups_dir.join(server.id.to_string());
+    std::fs::create_dir_all(&server_backups_dir).map_err(|e| {
         internal_error(anyhow::anyhow!("failed to create backups directory: {e}"))
     })?;
-
-    let backup_path = backups_dir.join(format!("{}.tar.gz", payload.backup_uuid));
 
     match payload.action.as_str() {
         "create" => {
@@ -68,7 +120,10 @@ pub(super) async fn handle_backup(
                 &format!("Creating backup '{}'...", payload.backup_name),
             );
 
-            // Create a tar.gz of the volume
+            let backup_path = scoped_backup_path(&backups_dir, server.id, &backup_uuid);
+
+            // Create a tar.gz of the volume (GNU tar stores symlinks as links
+            // and does not follow them).
             let output = tokio::process::Command::new("tar")
                 .arg("czf")
                 .arg(&backup_path)
@@ -131,31 +186,41 @@ pub(super) async fn handle_backup(
                 &format!("Restoring backup '{}'...", payload.backup_name),
             );
 
-            if !backup_path.exists() {
+            let Some(backup_path) = existing_backup_path(&backups_dir, server.id, &backup_uuid)
+            else {
                 return Err(error_response(
                     StatusCode::NOT_FOUND,
                     "Backup file not found on this node.".to_string(),
                 ));
-            }
-
-            // Check disk quota before restoring
-            let disk_limit = (server.limits.disk_mib as u64) * 1024 * 1024;
-            let uncompressed_size = {
-                let backup_path = backup_path.clone();
-
-                tokio::task::spawn_blocking(move || gzip_uncompressed_size(&backup_path))
-                    .await
-                    .map_err(|e| internal_error(anyhow::anyhow!("backup size check was interrupted: {e}")))?
-                    .map_err(|e| internal_error(anyhow::anyhow!("failed to check backup size: {e}")))?
             };
 
-            if uncompressed_size > disk_limit {
-                let msg = format!(
-                    "Backup ({}) exceeds server disk limit ({})",
-                    format_backup_size(uncompressed_size),
-                    format_backup_size(disk_limit),
-                );
-                warn!(server_id = server.id, %msg, "backup exceeds disk quota");
+            // The backup is unpacked into a private staging directory while
+            // the bytes written are counted against the disk limit (gzip's
+            // own size field is mod 2^32 and cannot be trusted). Only a
+            // complete restore that fits replaces the volume contents.
+            let disk_limit = server.limits.disk_mib.saturating_mul(1024 * 1024);
+            let restore_result = {
+                let backup_path = backup_path.clone();
+                let volume_path = volume_path.clone();
+
+                tokio::task::spawn_blocking(move || {
+                    restore_backup_archive(&backup_path, &volume_path, disk_limit)
+                })
+                .await
+                .map_err(|e| internal_error(anyhow::anyhow!("backup restore was interrupted: {e}")))?
+            };
+
+            if let Err(error) = restore_result {
+                let quota = error.to_string() == QUOTA_EXCEEDED_MESSAGE;
+                let msg = if quota {
+                    format!(
+                        "Backup exceeds the server disk limit ({}).",
+                        format_backup_size(disk_limit)
+                    )
+                } else {
+                    format!("Restore failed: {error:#}")
+                };
+                warn!(server_id = server.id, %msg, "backup restore failed");
                 let _ = notify_backup_status(
                     &config,
                     server.id,
@@ -165,64 +230,23 @@ pub(super) async fn handle_backup(
                     Some(&msg),
                 )
                 .await;
+
                 return Err(error_response(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    format!("Backup cannot be restored: it exceeds the server's disk limit ({}/{}).",
-                        format_backup_size(uncompressed_size),
-                        format_backup_size(disk_limit)),
+                    if quota {
+                        StatusCode::UNPROCESSABLE_ENTITY
+                    } else {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    },
+                    if quota {
+                        format!("Backup cannot be restored: {msg}")
+                    } else {
+                        msg
+                    },
                 ));
             }
 
-            // Clear the volume directory (off the async runtime: it can hold
-            // hundreds of thousands of files).
-            if volume_path.exists() {
-                let volume_path = volume_path.clone();
-
-                tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-                    for entry in std::fs::read_dir(&volume_path)? {
-                        let path = entry?.path();
-
-                        if path.is_dir() {
-                            let _ = std::fs::remove_dir_all(&path);
-                        } else {
-                            let _ = std::fs::remove_file(&path);
-                        }
-                    }
-
-                    Ok(())
-                })
-                .await
-                .map_err(|e| internal_error(anyhow::anyhow!("volume cleanup was interrupted: {e}")))?
-                .map_err(|e| internal_error(anyhow::anyhow!("failed to clear volume: {e}")))?;
-            }
-
-            // Extract the backup
-            let output = tokio::process::Command::new("tar")
-                .arg("xzf")
-                .arg(&backup_path)
-                .arg("-C")
-                .arg(&volume_path)
-                .output()
-                .await
-                .map_err(|e| internal_error(anyhow::anyhow!("failed to restore backup: {e}")))?;
-
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                let _ = notify_backup_status(
-                    &config,
-                    server.id,
-                    payload.backup_id,
-                    "failed",
-                    0,
-                    Some(&format!("Restore failed: {stderr}")),
-                )
-                .await;
-
-                return Err(error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Restore failed: {stderr}"),
-                ));
-            }
+            crate::quota::DiskQuota::new(server.id, server.limits.disk_mib, &volume_path)
+                .invalidate();
 
             let _ = notify_backup_status(
                 &config,
@@ -243,7 +267,7 @@ pub(super) async fn handle_backup(
             info!(server_id = server.id, backup_id = payload.backup_id, "backup restored");
         }
         "delete" => {
-            if backup_path.exists() {
+            if let Some(backup_path) = existing_backup_path(&backups_dir, server.id, &backup_uuid) {
                 let _ = std::fs::remove_file(&backup_path);
             }
             info!(server_id = server.id, backup_id = payload.backup_id, "backup deleted");
@@ -260,7 +284,7 @@ pub(super) async fn handle_backup(
 }
 
 pub(super) async fn download_backup(
-    Path((_server_id, backup_uuid)): Path<(u64, String)>,
+    Path((server_id, backup_uuid)): Path<(u64, String)>,
     State(state): State<ApiState>,
     headers: HeaderMap,
     Query(query): Query<WsAuthorizationQuery>,
@@ -272,16 +296,17 @@ pub(super) async fn download_backup(
     let config = state.config_rx.borrow().clone();
     authorize_request(&config, &headers)?;
     ensure_compatible_request(&config, &query.uuid, query.protocol_version)?;
+    let server = load_managed_server(&state.server_registry, &config, server_id)?;
+    let backup_uuid = validate_backup_uuid(&backup_uuid)
+        .map_err(|error| error_response(StatusCode::UNPROCESSABLE_ENTITY, error.to_string()))?;
 
-    let backups_dir = project_root().map_err(internal_error)?.join("backups");
-    let backup_path = backups_dir.join(format!("{backup_uuid}.tar.gz"));
-
-    if !backup_path.exists() {
+    let backups_dir = backups_root().map_err(internal_error)?;
+    let Some(backup_path) = existing_backup_path(&backups_dir, server.id, &backup_uuid) else {
         return Err(error_response(
             StatusCode::NOT_FOUND,
             "Backup file not found.".to_string(),
         ));
-    }
+    };
 
     let file = tokio::fs::File::open(&backup_path)
         .await
@@ -362,46 +387,336 @@ pub(super) async fn notify_backup_status(
     Ok(())
 }
 
-/// Get the uncompressed size of a gzip archive in bytes.
+/// Restores `archive` (a .tar.gz) into the volume.
 ///
-/// Uses `gzip -l` which prints the uncompressed total of the gzip stream.
-/// This includes tar metadata overhead (~512 bytes per entry), so it is a
-/// safe upper bound for the actual extracted content size.
-fn gzip_uncompressed_size(path: &std::path::Path) -> Result<u64> {
-    let output = std::process::Command::new("gzip")
-        .arg("-l")
-        .arg(path)
-        .output()
-        .context("failed to run gzip -l")?;
+/// Entries are unpacked in-process into a root-only staging directory
+/// outside the volume through `volume_fs::Dir` (no symlink is ever followed,
+/// `..` and absolute member names are refused), with every byte counted
+/// against `limit`. Only then is the volume emptied (descriptor-based,
+/// unlinking links rather than following them) and the staged entries
+/// renamed in.
+pub(super) fn restore_backup_archive(archive: &StdPath, volume_path: &StdPath, limit: u64) -> Result<()> {
+    std::fs::create_dir_all(volume_path)
+        .with_context(|| format!("failed to create {}", volume_path.display()))?;
+    let file = std::fs::File::open(archive)
+        .with_context(|| format!("failed to open {}", archive.display()))?;
+    let staging = StagingDir::new(volume_path).context("failed to create a staging directory")?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        anyhow::bail!("gzip -l failed: {stderr}");
+    unpack_tar_gz(file, staging.dir(), limit)?;
+
+    let root = Dir::open(volume_path)
+        .with_context(|| format!("failed to open {}", volume_path.display()))?;
+    for (name, _) in root.entries()? {
+        root.remove_tree(&name)
+            .with_context(|| format!("failed to clear {}", name.to_string_lossy()))?;
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    // gzip -l output format:
-    //   compressed  uncompressed  ratio uncompressed_name
-    //       12345         67890  18.2% backup.tar
-    let line = stdout.lines().nth(1).context("unexpected gzip output format")?;
-    let fields: Vec<&str> = line.split_whitespace().collect();
-    let uncompressed = fields
-        .get(1)
-        .context("unexpected gzip output format")?
-        .parse::<u64>()
-        .context("failed to parse gzip uncompressed size")?;
+    for (name, _) in staging.dir().entries()? {
+        staging
+            .dir()
+            .rename(&name, &root, &name, false)
+            .with_context(|| format!("failed to restore {}", name.to_string_lossy()))?;
+    }
 
-    Ok(uncompressed)
+    Ok(())
+}
+
+/// Splits a tar member path into plain components, refusing anything that
+/// could leave the destination.
+fn tar_member_components(path: &StdPath) -> Result<Vec<std::ffi::OsString>> {
+    let mut components = Vec::new();
+
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => components.push(name.to_os_string()),
+            Component::CurDir => {}
+            _ => bail!("The backup contains an unsafe path: {}", path.display()),
+        }
+    }
+
+    Ok(components)
+}
+
+struct PendingDirectory {
+    components: Vec<std::ffi::OsString>,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+}
+
+fn unpack_tar_gz(reader: impl Read, staging: &Dir, limit: u64) -> Result<u64> {
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(reader));
+    let mut allowance = Allowance::new(limit);
+    let mut directories = Vec::new();
+
+    for entry in archive.entries().context("The backup could not be read.")? {
+        let mut entry = entry.context("The backup could not be read.")?;
+        let path = entry.path().context("The backup could not be read.")?.into_owned();
+        let components = tar_member_components(&path)?;
+
+        let Some((name, parents)) = components.split_last() else {
+            continue;
+        };
+
+        let header = entry.header();
+        let kind = header.entry_type();
+        let mode = header.mode().unwrap_or(0o644) & 0o777;
+        let uid = header.uid().ok().and_then(|id| u32::try_from(id).ok());
+        let gid = header.gid().ok().and_then(|id| u32::try_from(id).ok());
+        let parent_path: PathBuf = parents.iter().collect();
+        let display = path.display().to_string();
+
+        if kind.is_dir() {
+            staging
+                .walk(&path_of(&components), true)
+                .with_context(|| format!("failed to restore {display}"))?;
+            directories.push(PendingDirectory {
+                components,
+                mode,
+                uid: uid.unwrap_or(0),
+                gid: gid.unwrap_or(0),
+            });
+            continue;
+        }
+
+        let parent = staging
+            .walk(&parent_path, true)
+            .with_context(|| format!("failed to restore {display}"))?;
+
+        if kind.is_symlink() {
+            let target = entry
+                .link_name()
+                .context("The backup could not be read.")?
+                .context("The backup contains a symlink without a target.")?;
+            // The daemon never follows links inside a volume; a later member
+            // below this link fails to open instead of escaping.
+            let _ = parent.remove_file(name);
+            parent
+                .symlink(target.as_os_str(), name)
+                .with_context(|| format!("failed to restore {display}"))?;
+            if let (Some(uid), Some(gid)) = (uid, gid) {
+                let _ = parent.lchown(name, uid, gid);
+            }
+            continue;
+        }
+
+        let mut target = parent
+            .open_file(
+                name,
+                OpenMode {
+                    write: true,
+                    create: true,
+                    truncate: true,
+                    ..OpenMode::default()
+                },
+            )
+            .with_context(|| format!("failed to restore {display}"))?;
+
+        if kind.is_hard_link() {
+            // Copied rather than linked; the source is resolved inside the
+            // staging directory only.
+            let link = entry
+                .link_name()
+                .context("The backup could not be read.")?
+                .context("The backup contains a hard link without a target.")?;
+            let link_components = tar_member_components(&link)?;
+            let mut source = staging
+                .parent_of(&path_of(&link_components))
+                .and_then(|(directory, file)| directory.open_file(&file, OpenMode::read()))
+                .with_context(|| format!("failed to restore {display}"))?;
+            volume_fs::copy_counted(&mut source, &mut target, &mut |bytes| allowance.consume(bytes))
+                .map_err(|error| quota_or(error, &display))?;
+        } else if kind.is_file() || kind == tar::EntryType::Continuous {
+            volume_fs::copy_counted(&mut entry, &mut target, &mut |bytes| allowance.consume(bytes))
+                .map_err(|error| quota_or(error, &display))?;
+        } else {
+            // Devices, FIFOs and other special members are not restored.
+            drop(target);
+            let _ = parent.remove_file(name);
+            continue;
+        }
+
+        volume_fs::set_fd_mode(&target, mode)?;
+        if let (Some(uid), Some(gid)) = (uid, gid) {
+            let _ = volume_fs::fchown(&target, uid, gid);
+        }
+    }
+
+    // Directory modes last, so a read-only directory does not block its
+    // own children.
+    for directory in directories.iter().rev() {
+        if let Ok(opened) = staging.walk(&path_of(&directory.components), false) {
+            let _ = volume_fs::set_fd_mode(&opened, directory.mode);
+            let _ = volume_fs::fchown(&opened, directory.uid, directory.gid);
+        }
+    }
+
+    Ok(allowance.written)
+}
+
+fn path_of(components: &[std::ffi::OsString]) -> PathBuf {
+    components.iter().map(|component| component.as_os_str()).collect()
+}
+
+fn quota_or(error: std::io::Error, display: &str) -> anyhow::Error {
+    if error.kind() == std::io::ErrorKind::StorageFull {
+        anyhow::anyhow!(QUOTA_EXCEEDED_MESSAGE)
+    } else {
+        anyhow::Error::new(error).context(format!("failed to restore {display}"))
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
-    fn gzip_parse_size_from_l_output() {
-        let output = "         compressed        uncompressed  ratio uncompressed_name\n              12345              67890  18.2% backup.tar\n";
-        let line = output.lines().nth(1).unwrap();
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        let size: u64 = fields.get(1).unwrap().parse().unwrap();
-        assert_eq!(size, 67890);
+    fn backup_uuids_are_validated_strictly() {
+        assert_eq!(
+            validate_backup_uuid("0F8FAD5B-D9CB-469F-A165-70867728950E").unwrap(),
+            "0f8fad5b-d9cb-469f-a165-70867728950e"
+        );
+        for bad in [
+            "",
+            "../../etc/shadow",
+            "0f8fad5b-d9cb-469f-a165-70867728950e/../x",
+            "0f8fad5bxd9cb-469f-a165-70867728950e",
+            "0f8fad5b-d9cb-469f-a165-70867728950g",
+            "0f8fad5b-d9cb-469f-a165-70867728950",
+        ] {
+            assert!(validate_backup_uuid(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn backups_are_scoped_per_server() {
+        let root = tempfile::tempdir().unwrap();
+        let uuid = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        let scoped = scoped_backup_path(root.path(), 7, uuid);
+        std::fs::create_dir_all(scoped.parent().unwrap()).unwrap();
+        std::fs::write(&scoped, "x").unwrap();
+
+        assert_eq!(existing_backup_path(root.path(), 7, uuid), Some(scoped));
+        assert_eq!(existing_backup_path(root.path(), 8, uuid), None);
+    }
+
+    fn tar_gz(path: &StdPath, build: impl FnOnce(&mut tar::Builder<flate2::write::GzEncoder<std::fs::File>>)) {
+        let encoder = flate2::write::GzEncoder::new(
+            std::fs::File::create(path).unwrap(),
+            flate2::Compression::fast(),
+        );
+        let mut builder = tar::Builder::new(encoder);
+        build(&mut builder);
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+
+    fn append_file(
+        builder: &mut tar::Builder<flate2::write::GzEncoder<std::fs::File>>,
+        path: &str,
+        data: &[u8],
+    ) {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_entry_type(tar::EntryType::Regular);
+        builder.append_data(&mut header, path, data).unwrap();
+    }
+
+    fn raw_entry(
+        builder: &mut tar::Builder<flate2::write::GzEncoder<std::fs::File>>,
+        path: &[u8],
+        kind: tar::EntryType,
+        link: Option<&str>,
+        data: &[u8],
+    ) {
+        let mut header = tar::Header::new_old();
+        header.as_old_mut().name[..path.len()].copy_from_slice(path);
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_entry_type(kind);
+        if let Some(link) = link {
+            header.set_link_name(link).unwrap();
+        }
+        header.set_cksum();
+        builder.append(&header, data).unwrap();
+    }
+
+    #[test]
+    fn restore_replaces_the_volume_and_keeps_symlinks_unfollowed() {
+        let temp = tempfile::tempdir().unwrap();
+        let volume = temp.path().join("volume");
+        std::fs::create_dir_all(volume.join("old")).unwrap();
+        std::fs::write(volume.join("old/file"), "old").unwrap();
+        let archive = temp.path().join("backup.tar.gz");
+        tar_gz(&archive, |builder| {
+            append_file(builder, "./world/level.dat", b"level");
+            append_file(builder, "server.properties", b"motd=hi");
+            raw_entry(builder, b"link", tar::EntryType::Symlink, Some("/etc"), b"");
+            raw_entry(builder, b"hard", tar::EntryType::Link, Some("server.properties"), b"");
+        });
+
+        restore_backup_archive(&archive, &volume, 1024 * 1024).unwrap();
+
+        assert!(!volume.join("old").exists());
+        assert_eq!(std::fs::read_to_string(volume.join("world/level.dat")).unwrap(), "level");
+        assert_eq!(std::fs::read_to_string(volume.join("hard")).unwrap(), "motd=hi");
+        assert_eq!(std::fs::read_link(volume.join("link")).unwrap(), StdPath::new("/etc"));
+    }
+
+    #[test]
+    fn restore_refuses_escapes_and_writes_through_restored_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let volume = temp.path().join("volume");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&volume).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(volume.join("keep"), "keep").unwrap();
+
+        let through_link = temp.path().join("link.tar.gz");
+        let outside_str = outside.to_string_lossy().into_owned();
+        tar_gz(&through_link, |builder| {
+            raw_entry(builder, b"cron.d", tar::EntryType::Symlink, Some(&outside_str), b"");
+            raw_entry(builder, b"cron.d/evil", tar::EntryType::Regular, None, b"pwned");
+        });
+        let traversal = temp.path().join("traversal.tar.gz");
+        tar_gz(&traversal, |builder| {
+            raw_entry(builder, b"../evil", tar::EntryType::Regular, None, b"pwned");
+        });
+        let absolute = temp.path().join("absolute.tar.gz");
+        tar_gz(&absolute, |builder| {
+            raw_entry(builder, b"/tmp/evil", tar::EntryType::Regular, None, b"pwned");
+        });
+        let hardlink = temp.path().join("hardlink.tar.gz");
+        tar_gz(&hardlink, |builder| {
+            raw_entry(builder, b"h", tar::EntryType::Link, Some("../outside/secret"), b"");
+        });
+        std::fs::write(outside.join("secret"), "secret").unwrap();
+
+        for archive in [&through_link, &traversal, &absolute, &hardlink] {
+            restore_backup_archive(archive, &volume, 1024 * 1024).expect_err("must be refused");
+            // A failed restore leaves the volume untouched.
+            assert_eq!(std::fs::read_to_string(volume.join("keep")).unwrap(), "keep");
+        }
+
+        assert!(!outside.join("evil").exists());
+        assert!(!temp.path().join("evil").exists());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn restore_counts_bytes_against_the_disk_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let volume = temp.path().join("volume");
+        std::fs::create_dir_all(&volume).unwrap();
+        std::fs::write(volume.join("keep"), "keep").unwrap();
+        let archive = temp.path().join("bomb.tar.gz");
+        tar_gz(&archive, |builder| {
+            append_file(builder, "zeros", &vec![0u8; 3 * 1024 * 1024]);
+        });
+
+        let error = restore_backup_archive(&archive, &volume, 1024 * 1024).unwrap_err();
+        assert_eq!(error.to_string(), QUOTA_EXCEEDED_MESSAGE);
+        assert_eq!(std::fs::read_to_string(volume.join("keep")).unwrap(), "keep");
+        assert!(!volume.join("zeros").exists());
     }
 }

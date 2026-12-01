@@ -343,6 +343,37 @@ impl Dir {
         rename_noreplace(&self.0, &from, &to.0, &target)
     }
 
+    /// Creates a symbolic link `name` pointing at `target`. The daemon never
+    /// follows links inside a volume, so the target is not validated.
+    pub fn symlink(&self, target: &OsStr, name: &OsStr) -> io::Result<()> {
+        let name = entry_name(name)?;
+        let target = c_string(target.as_bytes())?;
+        // SAFETY: `self.0` is open and both strings are NUL terminated.
+        if unsafe { libc::symlinkat(target.as_ptr(), self.0.as_raw_fd(), name.as_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Changes the owner of the entry `name` itself (a symlink is not followed).
+    pub fn lchown(&self, name: &OsStr, uid: u32, gid: u32) -> io::Result<()> {
+        let name = entry_name(name)?;
+        // SAFETY: `self.0` is open and `name` is NUL terminated.
+        let rc = unsafe {
+            libc::fchownat(
+                self.0.as_raw_fd(),
+                name.as_ptr(),
+                uid as libc::uid_t,
+                gid as libc::gid_t,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     /// Copies `name` (a regular file or a directory tree) to `to_name` inside
     /// `to`. Targets are created exclusively, symlinks are refused, and
     /// `on_bytes` is told about every chunk before it is written so callers
@@ -662,7 +693,17 @@ pub fn copy_counted(
     Ok(total)
 }
 
-fn set_fd_mode(fd: &impl AsRawFd, mode: u32) -> io::Result<()> {
+/// Changes the owner of an open descriptor.
+pub fn fchown(fd: &impl AsRawFd, uid: u32, gid: u32) -> io::Result<()> {
+    // SAFETY: the descriptor is open.
+    if unsafe { libc::fchown(fd.as_raw_fd(), uid as libc::uid_t, gid as libc::gid_t) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Sets the permission bits (masked to `0o777`) of an open descriptor.
+pub fn set_fd_mode(fd: &impl AsRawFd, mode: u32) -> io::Result<()> {
     // SAFETY: the descriptor is open.
     if unsafe { libc::fchmod(fd.as_raw_fd(), (mode & 0o777) as libc::mode_t) } != 0 {
         return Err(io::Error::last_os_error());

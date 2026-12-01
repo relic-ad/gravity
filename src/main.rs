@@ -12,6 +12,7 @@ mod service;
 mod sftp;
 mod volume_fs;
 mod denylist;
+mod quota;
 mod workflow;
 mod shutdown;
 

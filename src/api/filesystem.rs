@@ -11,6 +11,7 @@ use super::{
     resolve_volume_path, DirectoryListingPayload, FileContentsPayload, FilesystemEntryPayload,
 };
 use crate::denylist::Denylist;
+use crate::quota::{self, Allowance, DiskQuota, QUOTA_EXCEEDED_MESSAGE};
 use crate::server_registry::ManagedServerRecord;
 use crate::volume_fs::{self, Dir, EntryKind, EntryStat, OpenMode, StagingDir};
 
@@ -24,6 +25,18 @@ pub(super) struct Volume {
     /// The cargo's `file_denylist`: matching paths cannot be read, written,
     /// renamed, moved, copied, deleted, or included in archives.
     pub(super) denylist: Denylist,
+    /// The server's disk limit; `None` only in tests.
+    pub(super) quota: Option<DiskQuota>,
+}
+
+/// Turns a quota error into the user-facing message (context wrappers would
+/// otherwise hide it).
+fn quota_aware(error: std::io::Error, context: impl FnOnce() -> String) -> anyhow::Error {
+    if error.kind() == std::io::ErrorKind::StorageFull {
+        anyhow::anyhow!(QUOTA_EXCEEDED_MESSAGE)
+    } else {
+        anyhow::Error::new(error).context(context())
+    }
 }
 
 pub(super) const DENYLIST_MESSAGE: &str =
@@ -42,6 +55,7 @@ impl Volume {
     pub(super) fn for_server(server: &ManagedServerRecord) -> Result<Volume> {
         let mut volume = Volume::open(&ensure_server_volume(server)?)?;
         volume.denylist = Denylist::new(&server.cargo.file_denylist);
+        volume.quota = Some(DiskQuota::new(server.id, server.limits.disk_mib, &volume.path));
         Ok(volume)
     }
 
@@ -53,7 +67,37 @@ impl Volume {
             path: path.to_path_buf(),
             root,
             denylist: Denylist::default(),
+            quota: None,
         })
+    }
+
+    /// Room left under the disk limit, as a byte allowance.
+    fn allowance(&self) -> Result<Allowance> {
+        match &self.quota {
+            Some(quota) => Ok(Allowance::new(
+                quota.remaining().context("failed to measure disk usage")?,
+            )),
+            None => Ok(Allowance::unlimited()),
+        }
+    }
+
+    fn ensure_room(&self, bytes: u64) -> Result<()> {
+        if bytes > self.allowance()?.remaining() {
+            bail!(QUOTA_EXCEEDED_MESSAGE);
+        }
+        Ok(())
+    }
+
+    fn charge(&self, bytes: u64) {
+        if let Some(quota) = &self.quota {
+            quota.charge(bytes);
+        }
+    }
+
+    fn release(&self, bytes: u64) {
+        if let Some(quota) = &self.quota {
+            quota.release(bytes);
+        }
     }
 
     fn ensure_allowed(&self, path: &str, is_dir: bool) -> Result<()> {
@@ -209,17 +253,22 @@ pub(super) fn write_text_file_in(volume: &Volume, requested_path: &str, contents
     volume.ensure_allowed(&normalized_path, false)?;
     let (parent, name) = volume.parent_of(&normalized_path)?;
 
-    if parent
-        .try_stat(&name)?
-        .is_some_and(|stat| stat.kind != EntryKind::File)
-    {
+    let existing = parent.try_stat(&name)?;
+    if existing.is_some_and(|stat| stat.kind != EntryKind::File) {
         bail!("The requested path is not a file.");
     }
+
+    let old_size = existing.map_or(0, |stat| stat.size);
+    let new_size = contents.len() as u64;
+    volume.ensure_room(new_size.saturating_sub(old_size))?;
 
     parent
         .open_file(&name, OpenMode::overwrite())
         .and_then(|mut file| file.write_all(contents.as_bytes()))
         .with_context(|| format!("failed to write {normalized_path}"))?;
+
+    volume.charge(new_size.saturating_sub(old_size));
+    volume.release(old_size.saturating_sub(new_size));
 
     Ok(())
 }
@@ -295,10 +344,17 @@ pub(super) fn delete_files_in(volume: &Volume, paths: &[String]) -> Result<()> {
 
         let (parent, name, _) = volume.existing_entry(&normalized_path)?;
         volume.ensure_tree_allowed(&parent, &name, &normalized_path)?;
+        let size = quota::entry_size(&parent, &name).unwrap_or(0);
 
-        parent
-            .remove_tree(&name)
-            .with_context(|| format!("failed to delete {normalized_path}"))?;
+        let result = parent.remove_tree(&name);
+        if let Some(quota) = &volume.quota {
+            match result {
+                Ok(()) => quota.release(size),
+                // Partially deleted: measure again next time.
+                Err(_) => quota.invalidate(),
+            }
+        }
+        result.with_context(|| format!("failed to delete {normalized_path}"))?;
     }
 
     Ok(())
@@ -378,15 +434,32 @@ pub(super) fn copy_files(
 
 pub(super) fn copy_files_in(volume: &Volume, paths: &[String], destination: &str) -> Result<()> {
     let (destination, transfers) = transfer_targets(volume, paths, destination)?;
+    let mut allowance = volume.allowance()?;
+
+    let mut total = 0_u64;
+    for transfer in &transfers {
+        total = total.saturating_add(quota::entry_size(&transfer.parent, &transfer.name)?);
+    }
+    if total > allowance.remaining() {
+        bail!(QUOTA_EXCEEDED_MESSAGE);
+    }
 
     for transfer in transfers {
-        if let Err(error) =
-            transfer
-                .parent
-                .copy_tree(&transfer.name, &destination, &transfer.name, &mut |_| Ok(()))
-        {
+        let written_before = allowance.written;
+        let result = transfer.parent.copy_tree(
+            &transfer.name,
+            &destination,
+            &transfer.name,
+            &mut |bytes| allowance.consume(bytes),
+        );
+        volume.charge(allowance.written - written_before);
+
+        if let Err(error) = result {
             if error.kind() != std::io::ErrorKind::AlreadyExists {
                 let _ = destination.remove_tree(&transfer.name);
+                if let Some(quota) = &volume.quota {
+                    quota.invalidate();
+                }
             }
 
             return Err(match error.kind() {
@@ -396,8 +469,7 @@ pub(super) fn copy_files_in(volume: &Volume, paths: &[String], destination: &str
                 std::io::ErrorKind::InvalidInput => {
                     anyhow::anyhow!("Symlinks are not supported in file transfers.")
                 }
-                _ => anyhow::Error::new(error)
-                    .context(format!("failed to copy {}", transfer.relative)),
+                _ => quota_aware(error, || format!("failed to copy {}", transfer.relative)),
             });
         }
     }
@@ -490,13 +562,19 @@ pub(super) fn create_archive_in(
         Err(error) => return Err(error).context("failed to create the archive"),
     };
 
-    let result = write_zip_archive(root, &sources, file, &volume.denylist);
+    let limit = volume.allowance()?.remaining();
+    let result = write_zip_archive(root, &sources, LimitedFile::new(file, limit), &volume.denylist);
 
-    if result.is_err() {
-        let _ = destination.remove_file(&archive_name);
+    match result {
+        Ok(size) => {
+            volume.charge(size);
+            Ok(())
+        }
+        Err(error) => {
+            let _ = destination.remove_file(&archive_name);
+            Err(error)
+        }
     }
-
-    result
 }
 
 /// Writes the selected volume entries into a zip archive. The tree is walked
@@ -506,10 +584,10 @@ pub(super) fn create_archive_in(
 fn write_zip_archive(
     root: &Dir,
     sources: &[String],
-    file: fs::File,
+    file: LimitedFile,
     denylist: &Denylist,
-) -> Result<()> {
-    let archive_stat = volume_fs::fd_stat(&file).context("failed to inspect the archive")?;
+) -> Result<u64> {
+    let archive_stat = volume_fs::fd_stat(&file.file).context("failed to inspect the archive")?;
     let mut writer = zip::ZipWriter::new(file);
 
     for source in sources {
@@ -524,13 +602,73 @@ fn write_zip_archive(
         add_archive_entry(&mut walk, &parent, &name, source, 0)?;
     }
 
-    writer.finish().context("failed to finish the archive")?;
+    let file = writer
+        .finish()
+        .map_err(|error| zip_quota_aware(error, "failed to finish the archive"))?;
 
-    Ok(())
+    Ok(file.high_water)
+}
+
+fn zip_quota_aware(error: zip::result::ZipError, context: &str) -> anyhow::Error {
+    match error {
+        zip::result::ZipError::Io(error) => quota_aware(error, || context.to_string()),
+        error => anyhow::Error::new(error).context(context.to_string()),
+    }
+}
+
+/// A file that refuses to grow beyond `limit` bytes (the room left under the
+/// disk limit), so building an archive cannot overrun the quota.
+struct LimitedFile {
+    file: fs::File,
+    position: u64,
+    high_water: u64,
+    limit: u64,
+}
+
+impl LimitedFile {
+    fn new(file: fs::File, limit: u64) -> Self {
+        Self {
+            file,
+            position: 0,
+            high_water: 0,
+            limit,
+        }
+    }
+}
+
+impl Write for LimitedFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.position.saturating_add(buf.len() as u64) > self.limit {
+            return Err(quota::quota_exceeded());
+        }
+        let written = self.file.write(buf)?;
+        self.position += written as u64;
+        self.high_water = self.high_water.max(self.position);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl std::io::Seek for LimitedFile {
+    fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.position = self.file.seek(position)?;
+        Ok(self.position)
+    }
+}
+
+impl Read for LimitedFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.file.read(buf)?;
+        self.position += read as u64;
+        Ok(read)
+    }
 }
 
 struct ArchiveWalk<'a> {
-    writer: &'a mut zip::ZipWriter<fs::File>,
+    writer: &'a mut zip::ZipWriter<LimitedFile>,
     archive_stat: &'a EntryStat,
     denylist: &'a Denylist,
 }
@@ -569,7 +707,7 @@ fn add_archive_entry(
                 .with_context(|| format!("failed to open {archive_path}"))?;
             walk.writer
                 .add_directory(format!("{archive_path}/"), options)
-                .context("failed to write the archive")?;
+                .map_err(|error| zip_quota_aware(error, "failed to write the archive"))?;
 
             let mut entries = directory
                 .entries()
@@ -602,9 +740,9 @@ fn add_archive_entry(
                     archive_path,
                     options.large_file(file_stat.size >= u64::from(u32::MAX)),
                 )
-                .context("failed to write the archive")?;
+                .map_err(|error| zip_quota_aware(error, "failed to write the archive"))?;
             std::io::copy(&mut file, walk.writer)
-                .with_context(|| format!("failed to archive {archive_path}"))?;
+                .map_err(|error| quota_aware(error, || format!("failed to archive {archive_path}")))?;
         }
         // Symlinks, FIFOs, sockets and devices are never archived.
         EntryKind::Symlink | EntryKind::Other => {}
@@ -635,6 +773,8 @@ struct ArchiveMember {
     components: Vec<String>,
     is_dir: bool,
     mode: Option<u32>,
+    /// Uncompressed size declared by the archive (not trusted for limits).
+    size: u64,
 }
 
 /// Extracts a zip archive from the volume into `destination`.
@@ -685,11 +825,22 @@ pub(super) fn extract_archive_in(
         }
     }
 
+    // Refuse up front when the declared sizes do not fit; the bytes actually
+    // written are counted as well, so lying headers and zip bombs stop at
+    // the limit instead of filling the disk.
+    let mut allowance = volume.allowance()?;
+    let declared = members
+        .iter()
+        .fold(0_u64, |total, member| total.saturating_add(member.size));
+    if declared > allowance.remaining() {
+        bail!(QUOTA_EXCEEDED_MESSAGE);
+    }
+
     let staging = StagingDir::new(&volume.path)
         .context("failed to create a staging directory")?;
 
     for member in &members {
-        extract_archive_member(&mut archive, member, staging.dir())?;
+        extract_archive_member(&mut archive, member, staging.dir(), &mut allowance)?;
     }
 
     for entry in &top_level {
@@ -701,6 +852,8 @@ pub(super) fn extract_archive_in(
                 _ => anyhow::Error::new(error).context(format!("failed to move {entry}")),
             })?;
     }
+
+    volume.charge(allowance.written);
 
     Ok(())
 }
@@ -729,6 +882,7 @@ fn plan_archive_members<R: Read + std::io::Seek>(
 
         members.push(ArchiveMember {
             index,
+            size: entry.size(),
             is_dir: entry.is_dir(),
             components,
             mode,
@@ -765,6 +919,7 @@ fn extract_archive_member<R: Read + std::io::Seek>(
     archive: &mut zip::ZipArchive<R>,
     member: &ArchiveMember,
     staging: &Dir,
+    allowance: &mut Allowance,
 ) -> Result<()> {
     let display = member.components.join("/");
 
@@ -803,8 +958,8 @@ fn extract_archive_member<R: Read + std::io::Seek>(
         .by_index(member.index)
         .context("The archive could not be read.")?;
 
-    volume_fs::copy_counted(&mut entry, &mut target, &mut |_| Ok(()))
-        .with_context(|| format!("failed to extract {display}"))?;
+    volume_fs::copy_counted(&mut entry, &mut target, &mut |bytes| allowance.consume(bytes))
+        .map_err(|error| quota_aware(error, || format!("failed to extract {display}")))?;
 
     if let Some(mode) = member.mode {
         volume_fs::apply_fd_attributes(
@@ -838,6 +993,11 @@ pub(super) struct PendingUpload {
     destination: Dir,
     name: OsString,
     staging: StagingDir,
+    quota: Option<DiskQuota>,
+    /// Size of the file being replaced (0 for a new file).
+    replaced_size: u64,
+    /// Most bytes the upload may contain without exceeding the disk limit.
+    allowance: u64,
 }
 
 const STAGED_UPLOAD_NAME: &str = "upload";
@@ -865,7 +1025,13 @@ pub(super) fn begin_upload_in(
     volume.ensure_allowed(&join_relative(&destination_path, name), false)?;
     let name = OsString::from(name);
 
-    ensure_upload_target_replaceable(destination.try_stat(&name)?)?;
+    let existing = destination.try_stat(&name)?;
+    ensure_upload_target_replaceable(existing)?;
+    let replaced_size = existing.map_or(0, |stat| stat.size);
+    let allowance = volume
+        .allowance()?
+        .remaining()
+        .saturating_add(replaced_size);
 
     let staging = StagingDir::new(&volume.path).context("failed to stage the upload")?;
     let file = staging
@@ -885,17 +1051,47 @@ pub(super) fn begin_upload_in(
             destination,
             name,
             staging,
+            quota: volume.quota.clone(),
+            replaced_size,
+            allowance,
         },
         file,
     ))
 }
 
 impl PendingUpload {
-    /// Moves the staged upload into place, atomically replacing an existing
-    /// regular file but never a directory or a symlink.
-    pub(super) fn finish(self) -> Result<()> {
+    /// Most bytes the body may contain without exceeding the disk limit.
+    pub(super) fn allowance(&self) -> u64 {
+        self.allowance
+    }
+
+    /// Moves the staged upload (of `size` bytes) into place, atomically
+    /// replacing an existing regular file but never a directory or a symlink.
+    pub(super) fn finish(self, size: u64) -> Result<()> {
         ensure_upload_target_replaceable(self.destination.try_stat(&self.name)?)?;
 
+        if let Some(quota) = &self.quota {
+            // Re-check: other writes may have used the room meanwhile.
+            let room = quota
+                .remaining()
+                .context("failed to measure disk usage")?
+                .saturating_add(self.replaced_size);
+            if size > room {
+                bail!(QUOTA_EXCEEDED_MESSAGE);
+            }
+        }
+
+        self.place()?;
+
+        if let Some(quota) = &self.quota {
+            quota.charge(size.saturating_sub(self.replaced_size));
+            quota.release(self.replaced_size.saturating_sub(size));
+        }
+
+        Ok(())
+    }
+
+    fn place(&self) -> Result<()> {
         let staged = OsStr::new(STAGED_UPLOAD_NAME);
         match self
             .staging
@@ -1430,7 +1626,7 @@ mod tests {
         let (upload, mut file) = begin_upload_in(&volume, "dir", "a.txt").unwrap();
         file.write_all(b"uploaded").unwrap();
         drop(file);
-        upload.finish().unwrap();
+        upload.finish(8).unwrap();
         assert_eq!(fs::read_to_string(volume_path.join("dir/a.txt")).unwrap(), "uploaded");
 
         delete_files_in(&volume, &["dir".to_string()]).unwrap();
@@ -1514,5 +1710,61 @@ mod tests {
 
         assert_eq!(fs::read_to_string(volume_path.join("server.properties")).unwrap(), "secret=1");
         assert!(volume_path.join("plugins/a.jar").exists());
+    }
+
+    #[test]
+    fn disk_quota_limits_writes_copies_archives_extraction_and_uploads() {
+        let temp = tempfile::tempdir().unwrap();
+        let volume_path = temp.path().join("volume");
+        fs::create_dir_all(volume_path.join("dir")).unwrap();
+        // 600 KiB used of a 1 MiB limit.
+        fs::write(volume_path.join("dir/big.bin"), vec![7u8; 600 * 1024]).unwrap();
+        let mut volume = Volume::open(&volume_path).unwrap();
+        let quota = DiskQuota::new(9_700_001, 1, &volume_path);
+        quota.invalidate();
+        volume.quota = Some(quota.clone());
+        #[track_caller]
+        fn over_quota(result: Result<()>) {
+            assert_eq!(result.unwrap_err().to_string(), QUOTA_EXCEEDED_MESSAGE);
+        }
+
+        fs::create_dir(volume_path.join("copy")).unwrap();
+        over_quota(copy_files_in(&volume, &["dir".to_string()], "copy"));
+        assert!(!volume_path.join("copy/dir").exists());
+
+        // Random data does not compress, so the archive cannot fit.
+        let noise = (0..600 * 1024).map(|_| rand::random::<u8>()).collect::<Vec<_>>();
+        fs::write(volume_path.join("dir/big.bin"), &noise).unwrap();
+        quota.invalidate();
+        over_quota(create_archive_in(&volume, &["dir".to_string()], "", "all"));
+        assert!(!volume_path.join("all.zip").exists());
+
+        // A zip bomb (2 MiB of zeros, tiny compressed) is refused before writing.
+        let bomb = temp.path().join("bomb.zip");
+        write_zip(&bomb, |writer| {
+            writer
+                .start_file("zeros.bin", zip_options().compression_method(zip::CompressionMethod::Deflated))
+                .unwrap();
+            writer.write_all(&vec![0u8; 2 * 1024 * 1024]).unwrap();
+        });
+        fs::copy(&bomb, volume_path.join("bomb.zip")).unwrap();
+        quota.invalidate();
+        over_quota(extract_archive_in(&volume, "bomb.zip", ""));
+        assert!(!volume_path.join("zeros.bin").exists());
+
+        over_quota(write_text_file_in(&volume, "dir/text.txt", &"x".repeat(600 * 1024)));
+
+        // Uploads get an allowance of the free space (plus a replaced file).
+        let (upload, _) = begin_upload_in(&volume, "dir", "new.bin").unwrap();
+        let free = upload.allowance();
+        assert!(free < 1024 * 1024 && free > 300 * 1024, "{free}");
+        over_quota(upload.finish(free + 1));
+        let (upload, _) = begin_upload_in(&volume, "dir", "big.bin").unwrap();
+        assert_eq!(upload.allowance(), free + 600 * 1024);
+
+        // Small writes still fit and are charged.
+        let before = quota.used().unwrap();
+        write_text_file_in(&volume, "dir/small.txt", "hello").unwrap();
+        assert_eq!(quota.cached_used(), Some(before + 5));
     }
 }

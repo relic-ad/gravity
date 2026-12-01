@@ -44,6 +44,7 @@ use crate::server_registry::{
 };
 
 use crate::configuration::PROTOCOL_VERSION;
+use crate::quota::QUOTA_EXCEEDED_MESSAGE;
 
 #[derive(Clone)]
 struct ApiState {
@@ -1215,11 +1216,30 @@ async fn upload_server_file(
     .map_err(internal_error)?
     .map_err(filesystem_error)?;
 
-    stream_body_to_file(body, tokio::fs::File::from_std(file), MAX_UPLOAD_BYTES)
+    // Refuse early when the declared length already exceeds the disk limit;
+    // the streamed bytes are counted too, since the header may be absent or wrong.
+    let allowance = upload.allowance();
+    let declared_length = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    if declared_length.is_some_and(|length| length > allowance) {
+        return Err(error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            QUOTA_EXCEEDED_MESSAGE.to_string(),
+        ));
+    }
+
+    let (limit, limit_message) = if allowance < MAX_UPLOAD_BYTES {
+        (allowance, QUOTA_EXCEEDED_MESSAGE)
+    } else {
+        (MAX_UPLOAD_BYTES, "Uploaded files may not be larger than 1 GB.")
+    };
+    let size = stream_body_to_file(body, tokio::fs::File::from_std(file), limit, limit_message)
         .await
         .map_err(filesystem_error)?;
 
-    tokio::task::spawn_blocking(move || upload.finish())
+    tokio::task::spawn_blocking(move || upload.finish(size))
         .await
         .context("failed to join file upload task")
         .map_err(internal_error)?
@@ -1231,11 +1251,14 @@ async fn upload_server_file(
     }))
 }
 
+/// Streams the body into `file`, failing with `limit_message` once more than
+/// `max_bytes` arrive. Returns the number of bytes written.
 async fn stream_body_to_file(
     body: axum::body::Body,
     mut file: tokio::fs::File,
     max_bytes: u64,
-) -> Result<()> {
+    limit_message: &str,
+) -> Result<u64> {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
 
@@ -1248,7 +1271,7 @@ async fn stream_body_to_file(
         written += chunk.len() as u64;
 
         if written > max_bytes {
-            bail!("Uploaded files may not be larger than 1 GB.");
+            bail!("{limit_message}");
         }
 
         file.write_all(&chunk)
@@ -1258,7 +1281,7 @@ async fn stream_body_to_file(
 
     file.flush().await?;
 
-    Ok(())
+    Ok(written)
 }
 
 #[derive(Debug, Deserialize)]
@@ -2243,33 +2266,17 @@ async fn current_disk_usage_bytes(server: &ManagedServerRecord) -> Result<u64> {
         .context("failed to join disk usage task")?
 }
 
+/// Size of a volume, walked through `O_NOFOLLOW` descriptors so a directory
+/// swapped for a symlink mid-walk cannot make the daemon traverse the host.
 fn directory_size(path: &StdPath) -> Result<u64> {
     if !path.exists() {
         return Ok(0);
     }
 
-    let mut total = 0_u64;
+    let directory = crate::volume_fs::Dir::open(path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
 
-    for entry in
-        std::fs::read_dir(path).with_context(|| format!("failed to read {}", path.display()))?
-    {
-        let entry = entry?;
-        let entry_path = entry.path();
-        let metadata = std::fs::symlink_metadata(&entry_path)
-            .with_context(|| format!("failed to read metadata for {}", entry_path.display()))?;
-
-        if metadata.file_type().is_symlink() {
-            continue;
-        }
-
-        if metadata.is_dir() {
-            total += directory_size(&entry_path)?;
-        } else {
-            total += metadata.len();
-        }
-    }
-
-    Ok(total)
+    crate::quota::tree_size(&directory).with_context(|| format!("failed to read {}", path.display()))
 }
 
 fn internal_error(error: anyhow::Error) -> (StatusCode, Json<ApiErrorResponse>) {
@@ -2645,7 +2652,7 @@ mod tests {
         let body = Body::from_stream(futures_util::stream::iter(chunks));
         let file = tokio::fs::File::create(&path).await.unwrap();
 
-        stream_body_to_file(body, file, 1024 * 1024).await.unwrap();
+        stream_body_to_file(body, file, 1024 * 1024, "too big").await.unwrap();
 
         let written = std::fs::read(&path).unwrap();
         assert_eq!(written.len(), 64 * 4096);
@@ -2660,9 +2667,11 @@ mod tests {
         let body = Body::from_stream(futures_util::stream::iter(chunks));
         let file = tokio::fs::File::create(&path).await.unwrap();
 
-        let error = stream_body_to_file(body, file, 4096).await.unwrap_err();
+        let error = stream_body_to_file(body, file, 4096, QUOTA_EXCEEDED_MESSAGE)
+            .await
+            .unwrap_err();
 
-        assert!(error.to_string().contains("larger than 1 GB"));
+        assert_eq!(error.to_string(), QUOTA_EXCEEDED_MESSAGE);
     }
 
     /// Needs a running docker daemon: `cargo test -- --ignored`.

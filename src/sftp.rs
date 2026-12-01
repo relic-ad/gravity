@@ -16,6 +16,7 @@ use tracing::{info, warn};
 
 use crate::config::{DaemonConfig, managed_server_volume_path};
 use crate::denylist::Denylist;
+use crate::quota::DiskQuota;
 use crate::server_registry::{ManagedServerRecord, ServerRegistry};
 use crate::volume_fs::{self, AttributeUpdates, Dir, EntryKind, EntryStat, OpenMode};
 
@@ -105,6 +106,7 @@ impl SshServer for SftpServerInstance {
             config: self.config.clone(),
             registry: Some(self.registry.clone()),
             denylist: Denylist::default(),
+            quota: None,
             peer_ip: peer_addr.map(|address| address.ip().to_canonical()),
             server_id: None,
             permissions: SftpPermissions::default(),
@@ -126,6 +128,8 @@ struct SftpSession {
     registry: Option<ServerRegistry>,
     /// The server cargo's `file_denylist`.
     denylist: Denylist,
+    /// The server's disk limit (`None` in tests).
+    quota: Option<DiskQuota>,
     /// Address of the SSH client, sent to the panel for brute-force throttling.
     peer_ip: Option<std::net::IpAddr>,
     server_id: Option<u64>,
@@ -220,6 +224,10 @@ impl SftpSession {
         self.denylist = server
             .map(|server| Denylist::new(&server.cargo.file_denylist))
             .unwrap_or_default();
+        self.quota = server.and_then(|server| {
+            let volume = managed_server_volume_path(server.id).ok()?;
+            Some(DiskQuota::new(server.id, server.limits.disk_mib, &volume))
+        });
     }
 
     /// Whether the cargo denylist protects `relative`.
@@ -266,6 +274,20 @@ impl SftpSession {
         }
 
         Ok(())
+    }
+
+    /// Refuses growing the volume by `bytes` beyond the disk limit.
+    async fn ensure_room(&self, bytes: u64) -> std::io::Result<()> {
+        match &self.quota {
+            Some(quota) => quota.ensure_room_async(bytes).await,
+            None => Ok(()),
+        }
+    }
+
+    fn charge(&self, bytes: u64) {
+        if let Some(quota) = &self.quota {
+            quota.charge(bytes);
+        }
     }
 
     fn volume_root(&self) -> std::io::Result<Dir> {
@@ -564,6 +586,15 @@ fn map_io_status(id: u32, error: &std::io::Error) -> Vec<u8> {
     }
 }
 
+/// SFTPv3 has no "quota exceeded" code; report a failure with a clear message.
+fn quota_status(id: u32, error: &std::io::Error) -> Vec<u8> {
+    if error.kind() == std::io::ErrorKind::StorageFull {
+        status_packet(id, SSH_FX_FAILURE, crate::quota::QUOTA_EXCEEDED_MESSAGE)
+    } else {
+        map_io_status(id, error)
+    }
+}
+
 fn attrs_packet(id: u32, stat: &EntryStat) -> Vec<u8> {
     let mut payload = Vec::new();
     write_u32(&mut payload, id);
@@ -713,6 +744,12 @@ impl SftpSession {
                 if let Err(error) = self.ensure_entry_allowed(path_str, None) {
                     return Some(map_io_status(id, &error));
                 }
+                let growth = attrs.size.map_or(0, |size| {
+                    size.saturating_sub(self.stat_path(path_str).map_or(0, |stat| stat.size))
+                });
+                if let Err(error) = self.ensure_room(growth).await {
+                    return Some(quota_status(id, &error));
+                }
 
                 match self.volume_path() {
                     Ok(volume) => {
@@ -733,7 +770,17 @@ impl SftpSession {
                     Some(SftpHandle::File { file }) => {
                         use tokio::io::AsyncWriteExt;
                         let _ = file.flush().await;
-                        ok_or_status(id, volume_fs::apply_fd_attributes(file.as_raw_fd(), attrs))
+                        let growth = attrs.size.map_or(0, |size| {
+                            size.saturating_sub(volume_fs::fd_stat(file).map_or(0, |stat| stat.size))
+                        });
+                        if let Err(error) = self.ensure_room(growth).await {
+                            return Some(quota_status(id, &error));
+                        }
+                        let result = volume_fs::apply_fd_attributes(file.as_raw_fd(), attrs);
+                        if result.is_ok() {
+                            self.charge(growth);
+                        }
+                        ok_or_status(id, result)
                     }
                     Some(SftpHandle::Dir { dir, relative, .. }) => {
                         if self.denylist.is_denied(&relative.to_string_lossy(), true) {
@@ -869,11 +916,23 @@ impl SftpSession {
                 let mut handles = self.handles.lock().await;
                 if let Some(SftpHandle::File { file }) = handles.get_mut(&handle_key) {
                     use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+                    // Only growth of the file counts against the disk limit.
+                    let _ = file.flush().await;
+                    let current_size = volume_fs::fd_stat(file).map_or(0, |stat| stat.size);
+                    let growth = offset
+                        .saturating_add(write_data.len() as u64)
+                        .saturating_sub(current_size);
+                    if let Err(error) = self.ensure_room(growth).await {
+                        return Some(quota_status(id, &error));
+                    }
                     if file.seek(std::io::SeekFrom::Start(offset)).await.is_err() {
                         return Some(status_packet(id, SSH_FX_FAILURE, "Write failed"));
                     }
                     match file.write_all(write_data).await {
-                        Ok(()) => status_packet(id, SSH_FX_OK, "OK"),
+                        Ok(()) => {
+                            self.charge(growth);
+                            status_packet(id, SSH_FX_OK, "OK")
+                        }
                         Err(_) => status_packet(id, SSH_FX_FAILURE, "Write failed"),
                     }
                 } else {
@@ -1191,6 +1250,7 @@ mod tests {
             config: DaemonConfig::load().unwrap(),
             registry: None,
             denylist: Denylist::default(),
+            quota: None,
             peer_ip: None,
             server_id: Some(104),
             permissions: SftpPermissions(vec!["*".to_string()]),
@@ -1786,5 +1846,36 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join("server.properties")).unwrap(), "secret");
         assert!(root.join("config").is_dir());
         assert!(!root.join("new.jar").exists());
+    }
+
+    #[tokio::test]
+    async fn sftp_writes_respect_the_disk_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("used.bin"), vec![0u8; 1024 * 1024 - 100]).unwrap();
+        let mut session = test_session(temp.path());
+        let quota = DiskQuota::new(9_700_002, 1, temp.path());
+        quota.invalidate();
+        session.quota = Some(quota);
+
+        let handle = open_request(&mut session, "/new.bin", 0x02 | 0x08 | 0x10)
+            .await
+            .unwrap();
+        let write = |offset: u64, len: usize| {
+            let handle = handle.clone();
+            move |p: &mut Vec<u8>| {
+                write_string(p, handle.as_bytes());
+                p.extend_from_slice(&offset.to_be_bytes());
+                write_string(p, &vec![1u8; len]);
+            }
+        };
+
+        assert_eq!(request(&mut session, SSH_FXP_WRITE, write(0, 60)).await.1, Some(SSH_FX_OK));
+        // Rewriting existing bytes does not grow the file.
+        assert_eq!(request(&mut session, SSH_FXP_WRITE, write(0, 60)).await.1, Some(SSH_FX_OK));
+        assert_eq!(
+            request(&mut session, SSH_FXP_WRITE, write(60, 60)).await.1,
+            Some(SSH_FX_FAILURE)
+        );
+        assert_eq!(fs::metadata(temp.path().join("new.bin")).unwrap().len(), 60);
     }
 }

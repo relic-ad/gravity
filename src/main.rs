@@ -34,6 +34,9 @@ async fn main() -> Result<()> {
 
     let mut config = DaemonConfig::load()?;
     logging::init(&config.logging, options.log_level_override())?;
+    if let Err(error) = config::secure_local_config_permissions() {
+        tracing::warn!(error = %error, "failed to check daemon config permissions");
+    }
 
     if options.configure {
         config.clear_enrollment()?;

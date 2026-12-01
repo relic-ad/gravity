@@ -170,15 +170,104 @@ fn load_local_table(local_path: &Path) -> Result<toml::Table> {
 }
 
 fn write_local_table(local_path: &Path, local: &toml::Table) -> Result<()> {
-    if let Some(parent) = local_path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
-
     let serialized = toml::to_string_pretty(local).context("failed to serialize local config")?;
 
-    fs::write(local_path, serialized)
-        .with_context(|| format!("failed to write {}", local_path.display()))
+    write_private_file_atomically(local_path, serialized.as_bytes())
+}
+
+/// Writes `contents` to `path` so that it is never readable by other users
+/// (mode `0600` on unix, whatever the umask) and never observed half written:
+/// the data goes to a temporary file in the same directory which is then
+/// renamed over `path`.
+fn write_private_file_atomically(path: &Path, contents: &[u8]) -> Result<()> {
+    use std::io::Write;
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
+
+    let file_name = path
+        .file_name()
+        .with_context(|| format!("{} has no file name", path.display()))?
+        .to_string_lossy();
+    let temp_path = parent.join(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+
+    let result = (|| -> Result<()> {
+        let mut file = options
+            .open(&temp_path)
+            .with_context(|| format!("failed to create {}", temp_path.display()))?;
+        file.write_all(contents)
+            .and_then(|()| file.sync_all())
+            .with_context(|| format!("failed to write {}", temp_path.display()))?;
+        fs::rename(&temp_path, path)
+            .with_context(|| format!("failed to write {}", path.display()))
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+
+    result
+}
+
+/// Removes group/other permissions from the local config, which holds the
+/// daemon secrets, if an older version (or an operator) left it readable.
+pub fn secure_local_config_permissions() -> Result<()> {
+    let local_path = local_config_path()?;
+
+    if let Some(previous_mode) = restrict_to_owner(&local_path)? {
+        tracing::warn!(
+            path = %local_path.display(),
+            previous_mode = format!("{previous_mode:o}"),
+            "daemon config was readable by other users; permissions tightened to 0600"
+        );
+    }
+
+    Ok(())
+}
+
+/// Sets `path` to `0600` when it grants any group/other permission and returns
+/// the previous mode. Missing files are left alone.
+#[cfg(unix)]
+fn restrict_to_owner(path: &Path) -> Result<Option<u32>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to inspect {}", path.display()));
+        }
+    };
+    let mode = metadata.permissions().mode() & 0o7777;
+
+    if mode & 0o077 == 0 {
+        return Ok(None);
+    }
+
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("failed to restrict permissions of {}", path.display()))?;
+
+    Ok(Some(mode))
+}
+
+#[cfg(not(unix))]
+fn restrict_to_owner(_path: &Path) -> Result<Option<u32>> {
+    Ok(None)
 }
 
 fn upsert_bootstrap_configuration(
@@ -386,6 +475,49 @@ fn normalize_root(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn local_config_is_written_atomically_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config/local.toml");
+        let mut table = toml::Table::new();
+        table.insert("secret".to_string(), toml::Value::String("value".to_string()));
+
+        // An existing world-readable file is replaced, not rewritten in place.
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        super::write_local_table(&path, &table).unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("secret = \"value\""));
+        // No temporary file is left behind.
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readable_config_permissions_are_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("local.toml");
+
+        assert_eq!(super::restrict_to_owner(&path).unwrap(), None);
+
+        std::fs::write(&path, "x").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(super::restrict_to_owner(&path).unwrap(), Some(0o644));
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // Already private: untouched.
+        assert_eq!(super::restrict_to_owner(&path).unwrap(), None);
+    }
 
     #[test]
     fn safe_join_relative_rejects_path_traversal_and_absolute_paths() {

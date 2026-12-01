@@ -1076,6 +1076,35 @@ async fn run_push_task(params: PushTaskParams) {
     }
 }
 
+enum ChunkSendOutcome {
+    Response(reqwest::Response),
+    EarlyDisconnect(reqwest::Error),
+}
+
+fn is_early_body_rejection(error: &reqwest::Error) -> bool {
+    if error.is_connect() || error.is_timeout() {
+        return false;
+    }
+
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        if let Some(io_err) = err.downcast_ref::<io::Error>() {
+            if matches!(
+                io_err.kind(),
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::UnexpectedEof
+            ) {
+                return true;
+            }
+        }
+        current = err.source();
+    }
+
+    false
+}
+
 async fn stream_archive_to_target(params: &PushTaskParams) -> Result<()> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -1095,7 +1124,7 @@ async fn stream_archive_to_target(params: &PushTaskParams) -> Result<()> {
         }
 
         let chunk_len = params.archive_size.saturating_sub(offset).min(chunk_limit);
-        let response = send_archive_chunk(
+        let response = match send_archive_chunk(
             &client,
             params,
             offset,
@@ -1103,7 +1132,26 @@ async fn stream_archive_to_target(params: &PushTaskParams) -> Result<()> {
             &last_reported_progress,
             &last_report_at,
         )
-        .await?;
+        .await?
+        {
+            ChunkSendOutcome::Response(response) => response,
+            ChunkSendOutcome::EarlyDisconnect(error) => {
+                if chunk_len > MIN_TRANSFER_CHUNK_BYTES {
+                    chunk_limit = (chunk_len / 2).max(MIN_TRANSFER_CHUNK_BYTES);
+                    warn!(
+                        server_id = params.server_id,
+                        transfer_id = params.transfer_id,
+                        offset,
+                        failed_chunk_bytes = chunk_len,
+                        next_chunk_bytes = chunk_limit,
+                        error = %error,
+                        "target closed connection early during chunk upload; retrying with smaller chunk size"
+                    );
+                    continue;
+                }
+                return Err(error).context("failed to send archive chunk to target daemon");
+            }
+        };
 
         if response.status().is_redirection() {
             bail!(
@@ -1154,7 +1202,7 @@ async fn send_archive_chunk(
     chunk_len: u64,
     last_reported_progress: &Arc<AtomicU8>,
     last_report_at: &Arc<Mutex<Instant>>,
-) -> Result<reqwest::Response> {
+) -> Result<ChunkSendOutcome> {
     let mut file = tokio::fs::File::open(&params.archive_path)
         .await
         .with_context(|| format!("failed to open archive {}", params.archive_path.display()))?;
@@ -1241,9 +1289,15 @@ async fn send_archive_chunk(
         .header(reqwest::header::CONTENT_LENGTH, chunk_len)
         .body(reqwest::Body::wrap_stream(body_stream));
 
-    tokio::select! {
+    let res = tokio::select! {
         _ = params.cancel_token.cancelled() => bail!("Transfer was cancelled."),
-        res = request.send() => res.context("failed to send archive chunk to target daemon"),
+        res = request.send() => res,
+    };
+
+    match res {
+        Ok(response) => Ok(ChunkSendOutcome::Response(response)),
+        Err(error) if is_early_body_rejection(&error) => Ok(ChunkSendOutcome::EarlyDisconnect(error)),
+        Err(error) => Err(error).context("failed to send archive chunk to target daemon"),
     }
 }
 
@@ -3311,6 +3365,125 @@ mod tests {
         assert!(dst_registry.get_server(91).unwrap().is_some());
         assert_eq!(
             std::fs::read(dst_root.path().join("volumes/91/world.bin")).unwrap(),
+            pseudo_random
+        );
+    }
+
+    #[tokio::test]
+    async fn chunked_transfer_steps_down_when_proxy_drains_body_and_returns_413() {
+        use axum::extract::Request as AxumRequest;
+        use axum::response::IntoResponse;
+        use std::sync::atomic::AtomicUsize;
+
+        let src_root = tempdir().unwrap();
+        let dst_root = tempdir().unwrap();
+        let dst_uuid = "550e8400-e29b-41d4-a716-446655440055";
+        let (dst_addr, dst_registry, _) =
+            spawn_daemon_router(dst_root.path(), test_config(2, dst_uuid, "http://127.0.0.1:9")).await;
+
+        let src_vol = src_root.path().join("volumes/94");
+        std::fs::create_dir_all(&src_vol).unwrap();
+        let mut pseudo_random = vec![0_u8; 900 * 1024];
+        let mut state_rng: u64 = 0x517c_c1b7_2722_0a95;
+        for byte in &mut pseudo_random {
+            state_rng ^= state_rng << 13;
+            state_rng ^= state_rng >> 7;
+            state_rng ^= state_rng << 17;
+            *byte = (state_rng >> 24) as u8;
+        }
+        std::fs::write(src_vol.join("data.bin"), &pseudo_random).unwrap();
+
+        let (archive_path, archive_size, archive_sha) = create_transfer_archive(
+            &src_vol,
+            &src_root.path().join("transfers"),
+            904,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert!(archive_size > 512 * 1024);
+
+        let token = "drain_0123456789abcdef0123456789abcdef0123456789abcdef";
+        reqwest::Client::new()
+            .post(format!("http://{dst_addr}/api/daemon/servers/94/transfer"))
+            .bearer_auth("callback-token-2")
+            .json(&json!({
+                "action": "prepare",
+                "transfer_id": 904,
+                "panel_version": "1.0.0-alpha2",
+                "protocol_version": PROTOCOL_VERSION,
+                "uuid": dst_uuid,
+                "transfer_token": token,
+                "expected_size": archive_size,
+                "archive_sha256": archive_sha,
+                "server": test_server_payload_json(94, 2, 0),
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        let rejected_413_count = Arc::new(AtomicUsize::new(0));
+        let rejected_clone = Arc::clone(&rejected_413_count);
+
+        let proxy_app = Router::new().route(
+            "/api/daemon/servers/{server_id}/transfer/receive",
+            post(move |AxumPath(srv): AxumPath<u64>, req: AxumRequest| {
+                let rejected = Arc::clone(&rejected_clone);
+                async move {
+                    let content_len = req
+                        .headers()
+                        .get(header::CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let headers = req.headers().clone();
+                    let body_bytes = axum::body::to_bytes(req.into_body(), 4 * 1024 * 1024).await.unwrap();
+                    if content_len > 512 * 1024 {
+                        rejected.fetch_add(1, Ordering::Relaxed);
+                        return (StatusCode::PAYLOAD_TOO_LARGE, "413 Payload Too Large").into_response();
+                    }
+                    let mut fwd_req = reqwest::Client::new().post(format!(
+                        "http://{dst_addr}/api/daemon/servers/{srv}/transfer/receive"
+                    ));
+                    for (name, val) in &headers {
+                        if name != header::HOST {
+                            fwd_req = fwd_req.header(name, val);
+                        }
+                    }
+                    let resp = fwd_req.body(body_bytes).send().await.unwrap();
+                    let status = resp.status();
+                    let text = resp.text().await.unwrap_or_default();
+                    (status, text).into_response()
+                }
+            }),
+        );
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(proxy_listener, proxy_app).await.unwrap();
+        });
+
+        let push_params = PushTaskParams {
+            registry: ServerRegistry::new(src_root.path().join("unused.db")),
+            transfers: TransferManager::new(),
+            config: test_config(1, "550e8400-e29b-41d4-a716-446655440056", "http://127.0.0.1:9"),
+            server_id: 94,
+            transfer_id: 904,
+            archive_path,
+            archive_size,
+            archive_sha256: archive_sha,
+            target_url: format!("http://{proxy_addr}/api/daemon/servers/94/transfer/receive"),
+            transfer_token: token.to_string(),
+            cancel_token: CancellationToken::new(),
+        };
+
+        stream_archive_to_target(&push_params).await.unwrap();
+
+        assert!(rejected_413_count.load(Ordering::Relaxed) >= 1);
+        assert!(dst_registry.get_server(94).unwrap().is_some());
+        assert_eq!(
+            std::fs::read(dst_root.path().join("volumes/94/data.bin")).unwrap(),
             pseudo_random
         );
     }

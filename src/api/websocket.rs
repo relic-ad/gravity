@@ -131,7 +131,7 @@ pub(super) async fn handle_server_ws(
 
     loop {
         tokio::select! {
-            message = recv_console(&mut console_rx), if authenticated => {
+            message = recv_console(&mut console_rx), if authenticated && has_permission(&token_permissions, PERMISSION_CONTROL_CONSOLE) => {
                 match message {
                     Ok(message) => {
                         if message.id > last_id {
@@ -176,7 +176,7 @@ pub(super) async fn handle_server_ws(
                     Err(RecvError::Closed) => return,
                 }
             }
-            _ = stats_interval.tick(), if authenticated && stats_subscribed => {
+            _ = stats_interval.tick(), if authenticated && stats_subscribed && has_permission(&token_permissions, PERMISSION_CONTROL_CONSOLE) => {
                 let server = match registry.get_server(server_id) {
                     Ok(Some(server)) => server,
                     _ => return,
@@ -236,6 +236,7 @@ pub(super) async fn handle_server_ws(
                         authenticated = false;
                         token_permissions.clear();
                         stats_subscribed = false;
+                        console_rx = None;
                         token_exp = None;
                         auth_deadline = Some(time::Instant::now() + WS_AUTH_GRACE);
 
@@ -281,6 +282,9 @@ pub(super) async fn handle_server_ws(
                                     token_exp = Some(payload.exp);
                                     expiring_sent = false;
                                     auth_deadline = None;
+                                    if !has_permission(&token_permissions, PERMISSION_CONTROL_CONSOLE) {
+                                        stats_subscribed = false;
+                                    }
 
                                     if send_ws_event(&mut socket, "auth success", Vec::new()).await.is_err() {
                                         return;
@@ -304,8 +308,12 @@ pub(super) async fn handle_server_ws(
                                     // Start from the live edge: history is only sent when
                                     // the client asks for it with "send logs". (Replaying
                                     // from id 0 used to stream the whole history.)
-                                    console_rx = Some(registry.subscribe_console(server_id));
-                                    last_id = registry.latest_console_id(server_id);
+                                    if has_permission(&token_permissions, PERMISSION_CONTROL_CONSOLE) {
+                                        console_rx = Some(registry.subscribe_console(server_id));
+                                        last_id = registry.latest_console_id(server_id);
+                                    } else {
+                                        console_rx = None;
+                                    }
                                 }
                                 Err(error) => {
                                     if send_ws_event(&mut socket, "jwt error", vec![Value::String(error.to_string())]).await.is_err() {
@@ -446,6 +454,10 @@ pub(super) async fn handle_ws_client_event(
 
     match event.event.as_str() {
         "send logs" => {
+            if !has_permission(permissions, PERMISSION_CONTROL_CONSOLE) {
+                bail!("You do not have permission to view console logs for this server.");
+            }
+
             let backlog = registry.recent_console_messages(server_id, 50)?;
 
             for message in backlog {
@@ -454,6 +466,10 @@ pub(super) async fn handle_ws_client_event(
             }
         }
         "send stats" => {
+            if !has_permission(permissions, PERMISSION_CONTROL_CONSOLE) {
+                bail!("You do not have permission to view resource stats for this server.");
+            }
+
             *stats_subscribed = true;
             send_stats_event(socket, &server).await?;
         }
@@ -769,5 +785,312 @@ mod tests {
         assert!(has_permission(&perms(&["console"]), PERMISSION_CONTROL_CONSOLE));
         assert!(!has_permission(&perms(&["control.start"]), PERMISSION_CONTROL_CONSOLE));
         assert!(!has_permission(&[], PERMISSION_CONTROL_CONSOLE));
+    }
+
+    fn test_ws_config(node_id: u64) -> DaemonConfig {
+        DaemonConfig {
+            daemon: crate::config::DaemonSection {
+                name: "skyportd".to_string(),
+                uuid: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+                tick_interval: Duration::from_secs(30),
+                shutdown_timeout: Duration::from_secs(30),
+                allow_private_webhooks: false,
+            },
+            panel: crate::config::PanelSection {
+                url: "http://localhost".to_string(),
+                configuration_token: None,
+                daemon_secret: None,
+                daemon_callback_token: Some("ws-secret".to_string()),
+                node_id: Some(node_id),
+            },
+            logging: crate::config::LoggingSection {
+                level: "info".to_string(),
+                format: crate::config::LogFormat::Pretty,
+            },
+            runtime: crate::config::RuntimeSection { worker_threads: 1 },
+            node: None,
+            docker: Default::default(),
+        }
+    }
+
+    fn test_server_record() -> ManagedServerRecord {
+        use crate::server_registry::{
+            ManagedServerAllocation, ManagedServerCargo, ManagedServerLimits, ManagedServerUser,
+        };
+
+        ManagedServerRecord {
+            id: 1,
+            node_id: 1,
+            name: "Paper".to_string(),
+            status: "offline".to_string(),
+            volume_path: "volumes/1".to_string(),
+            created_at: "2026-04-06T00:00:00Z".to_string(),
+            updated_at: "2026-04-06T00:00:00Z".to_string(),
+            docker_image: None,
+            allocation: ManagedServerAllocation {
+                id: 1,
+                bind_ip: "0.0.0.0".to_string(),
+                port: 25565,
+                ip_alias: None,
+            },
+            allocations: vec![],
+            interconnects: vec![],
+            firewall_rules: vec![],
+            workflows: vec![],
+            container_id: None,
+            last_error: None,
+            user: ManagedServerUser {
+                id: 1,
+                name: "Test".to_string(),
+                email: "test@example.com".to_string(),
+            },
+            limits: ManagedServerLimits {
+                memory_mib: 1024,
+                cpu_limit: 100,
+                disk_mib: 10240,
+            },
+            cargo: ManagedServerCargo {
+                id: 1,
+                name: "Paper".to_string(),
+                slug: "paper".to_string(),
+                source_type: "pterodactyl".to_string(),
+                startup_command: "java -jar server.jar".to_string(),
+                config_files: "{}".to_string(),
+                config_startup: "{}".to_string(),
+                config_logs: "{}".to_string(),
+                config_stop: "stop".to_string(),
+                install_script: None,
+                install_container: None,
+                install_entrypoint: None,
+                features: vec![],
+                docker_images: std::collections::BTreeMap::new(),
+                file_denylist: vec![],
+                file_hidden_list: vec![],
+                requires_privileged: false,
+                variables: vec![],
+                definition: Value::Null,
+            },
+        }
+    }
+
+    fn signed_ws_token(config: &DaemonConfig, server_id: u64, permissions: &[&str]) -> String {
+        let payload = WsTokenPayload {
+            daemon_uuid: config.daemon.uuid.clone(),
+            exp: unix_now() + 600,
+            panel_version: "1.0.0-alpha2".to_string(),
+            permissions: perms(permissions),
+            protocol_version: crate::configuration::PROTOCOL_VERSION,
+            server_id,
+        };
+        let payload_hex = hex_encode(serde_json::to_string(&payload).unwrap().as_bytes());
+        let signature = hmac::sign(
+            &hmac::Key::new(hmac::HMAC_SHA256, b"ws-secret"),
+            payload_hex.as_bytes(),
+        );
+        format!("{payload_hex}.{}", hex_encode(signature.as_ref()))
+    }
+
+    async fn spawn_ws_router(registry: &ServerRegistry, config: &DaemonConfig) -> std::net::SocketAddr {
+        let (config_tx, config_rx) = watch::channel(config.clone());
+        let state = ApiState {
+            config_rx,
+            config_tx,
+            server_registry: registry.clone(),
+        };
+        let router = axum::Router::new()
+            .route("/api/daemon/servers/{server_id}/ws", axum::routing::get(server_ws))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        address
+    }
+
+    async fn read_ws_event<S>(stream: &mut S, wait: Duration) -> Option<(String, Vec<Value>)>
+    where
+        S: futures_util::Stream<
+                Item = std::result::Result<
+                    tokio_tungstenite::tungstenite::Message,
+                    tokio_tungstenite::tungstenite::Error,
+                >,
+            > + Unpin,
+    {
+        use futures_util::StreamExt;
+
+        loop {
+            let message = tokio::time::timeout(wait, stream.next()).await.ok()??.ok()?;
+            if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+                let value: Value = serde_json::from_str(text.as_str()).unwrap();
+                return Some((
+                    value["event"].as_str().unwrap().to_string(),
+                    value["args"].as_array().cloned().unwrap_or_default(),
+                ));
+            }
+        }
+    }
+
+    async fn send_client_event<S>(stream: &mut S, event: &str, args: Vec<Value>)
+    where
+        S: futures_util::Sink<
+                tokio_tungstenite::tungstenite::Message,
+                Error = tokio_tungstenite::tungstenite::Error,
+            > + Unpin,
+    {
+        use futures_util::SinkExt;
+
+        stream
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"event": event, "args": args}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn send_logs_and_send_stats_enforce_console_permission() {
+        let directory = tempfile::tempdir().unwrap();
+        let registry = ServerRegistry::new(directory.path().join("registry.db"));
+        registry.initialize().unwrap();
+        let server = test_server_record();
+        registry.upsert_server(&server).unwrap();
+        registry
+            .append_console_message(server.id, "stdout", "backlog line")
+            .unwrap();
+
+        let config = test_ws_config(server.node_id);
+        let address = spawn_ws_router(&registry, &config).await;
+
+        let cases: &[(&[&str], bool)] = &[
+            (&[], false),
+            (&["control.start"], false),
+            (&["control.console"], true),
+            (&["console"], true),
+            (&["*"], true),
+        ];
+
+        for (index, (permissions, allowed)) in cases.iter().enumerate() {
+            let url = format!(
+                "ws://{address}/api/daemon/servers/{}/ws?uuid={}&panel_version=1.0.0-alpha2&protocol_version={}",
+                server.id,
+                config.daemon.uuid,
+                crate::configuration::PROTOCOL_VERSION
+            );
+            let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+            let token = signed_ws_token(&config, server.id, permissions);
+            send_client_event(&mut socket, "auth", vec![Value::String(token)]).await;
+
+            assert_eq!(
+                read_ws_event(&mut socket, Duration::from_secs(2)).await.unwrap().0,
+                "auth success"
+            );
+            assert_eq!(
+                read_ws_event(&mut socket, Duration::from_secs(2)).await.unwrap().0,
+                "status"
+            );
+
+            // Live console output must only reach sockets with console permission.
+            let live_line = format!("live line {index}");
+            registry
+                .append_console_message(server.id, "stdout", &live_line)
+                .unwrap();
+
+            if *allowed {
+                let (event, args) = read_ws_event(&mut socket, Duration::from_secs(2))
+                    .await
+                    .expect("expected live console event");
+                assert_eq!(event, "console output", "permissions={permissions:?}");
+                assert_eq!(args[0], live_line);
+            } else {
+                let unexpected = read_ws_event(&mut socket, Duration::from_millis(150)).await;
+                assert!(
+                    unexpected.is_none(),
+                    "unauthorized socket with {permissions:?} received live event: {unexpected:?}"
+                );
+            }
+
+            // "send logs"
+            send_client_event(&mut socket, "send logs", Vec::new()).await;
+            let (logs_event, logs_args) = read_ws_event(&mut socket, Duration::from_secs(2))
+                .await
+                .expect("expected response to send logs");
+            if *allowed {
+                assert_eq!(logs_event, "console output", "permissions={permissions:?}");
+                assert_eq!(logs_args[0], "backlog line");
+                while let Some((event, _)) = read_ws_event(&mut socket, Duration::from_millis(100)).await {
+                    assert_ne!(event, "daemon error");
+                }
+            } else {
+                assert_eq!(logs_event, "daemon error", "permissions={permissions:?}");
+            }
+
+            // "send stats"
+            send_client_event(&mut socket, "send stats", Vec::new()).await;
+            let (stats_event, _) = read_ws_event(&mut socket, Duration::from_secs(2))
+                .await
+                .expect("expected response to send stats");
+            if *allowed {
+                assert_eq!(stats_event, "stats", "permissions={permissions:?}");
+            } else {
+                assert_eq!(stats_event, "daemon error", "permissions={permissions:?}");
+            }
+
+            let _ = socket.close(None).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn downgraded_reauth_stops_live_console_and_stats_streams() {
+        let directory = tempfile::tempdir().unwrap();
+        let registry = ServerRegistry::new(directory.path().join("registry.db"));
+        registry.initialize().unwrap();
+        let server = test_server_record();
+        registry.upsert_server(&server).unwrap();
+
+        let config = test_ws_config(server.node_id);
+        let address = spawn_ws_router(&registry, &config).await;
+        let url = format!(
+            "ws://{address}/api/daemon/servers/{}/ws?uuid={}&panel_version=1.0.0-alpha2&protocol_version={}",
+            server.id,
+            config.daemon.uuid,
+            crate::configuration::PROTOCOL_VERSION
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+
+        let admin_token = signed_ws_token(&config, server.id, &["*"]);
+        send_client_event(&mut socket, "auth", vec![Value::String(admin_token)]).await;
+        assert_eq!(read_ws_event(&mut socket, Duration::from_secs(2)).await.unwrap().0, "auth success");
+        assert_eq!(read_ws_event(&mut socket, Duration::from_secs(2)).await.unwrap().0, "status");
+
+        send_client_event(&mut socket, "send stats", Vec::new()).await;
+        assert_eq!(read_ws_event(&mut socket, Duration::from_secs(2)).await.unwrap().0, "stats");
+
+        // Re-authenticate with a power-only token on the same connection.
+        let power_token = signed_ws_token(&config, server.id, &["control.start"]);
+        send_client_event(&mut socket, "auth", vec![Value::String(power_token)]).await;
+        // Drain any pre-downgrade "stats" tick that raced with the auth frame.
+        loop {
+            let (event, _) = read_ws_event(&mut socket, Duration::from_secs(2))
+                .await
+                .expect("expected auth success after re-auth");
+            if event == "auth success" {
+                break;
+            }
+            assert_eq!(event, "stats");
+        }
+        assert_eq!(read_ws_event(&mut socket, Duration::from_secs(2)).await.unwrap().0, "status");
+
+        registry
+            .append_console_message(server.id, "stdout", "after downgrade")
+            .unwrap();
+        let unexpected = read_ws_event(&mut socket, Duration::from_millis(150)).await;
+        assert!(unexpected.is_none(), "downgraded socket received live event: {unexpected:?}");
+
+        send_client_event(&mut socket, "send logs", Vec::new()).await;
+        assert_eq!(read_ws_event(&mut socket, Duration::from_secs(2)).await.unwrap().0, "daemon error");
+
+        send_client_event(&mut socket, "send stats", Vec::new()).await;
+        assert_eq!(read_ws_event(&mut socket, Duration::from_secs(2)).await.unwrap().0, "daemon error");
+
+        let _ = socket.close(None).await;
     }
 }

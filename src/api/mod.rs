@@ -12,7 +12,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path as StdPath, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -1910,6 +1910,9 @@ pub(super) async fn apply_power_signal(
     Ok(())
 }
 
+/// Upper bound for forwarding one console command into a container.
+const SEND_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub async fn send_command_to_server(
     _registry: &ServerRegistry,
     server: &ManagedServerRecord,
@@ -1936,15 +1939,21 @@ pub async fn send_command_to_server(
         .spawn()
         .context("failed to exec into the runtime container")?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        use tokio::io::AsyncWriteExt;
-        let _ = stdin.write_all(format!("{command}\n").as_bytes()).await;
-        drop(stdin);
-    }
+    // A container that stops reading its stdin must not block the caller
+    // (a websocket or the workflow engine) forever. The future owns `child`,
+    // which is `kill_on_drop`, so the exec is killed when the timeout fires.
+    let forward = async move {
+        if let Some(mut stdin) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            let _ = stdin.write_all(format!("{command}\n").as_bytes()).await;
+            drop(stdin);
+        }
 
-    let output = child
-        .wait_with_output()
+        child.wait_with_output().await
+    };
+    let output = time::timeout(SEND_COMMAND_TIMEOUT, forward)
         .await
+        .map_err(|_| anyhow!("Timed out sending the command to the server process."))?
         .context("failed to forward command to the runtime container")?;
 
     if !output.status.success() {

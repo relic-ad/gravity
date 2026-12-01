@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -56,9 +56,10 @@ impl WorkflowService {
         let mut interval = time::interval(Duration::from_secs(5));
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-        // Per-server workflow state
-        let states: Arc<Mutex<HashMap<u64, WorkflowState>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        // Per-server workflow state, owned by at most one evaluation task at
+        // a time.
+        let mut states: HashMap<u64, Arc<Mutex<WorkflowState>>> = HashMap::new();
+        let in_flight = InFlight::default();
 
         info!("workflow engine started");
 
@@ -79,40 +80,34 @@ impl WorkflowService {
                         Err(_) => continue,
                     };
 
-                    for server in &servers {
+                    states.retain(|id, _| servers.iter().any(|server| server.id == *id));
+
+                    for server in servers {
                         if server.workflows.is_empty() {
                             continue;
                         }
 
-                        let mut states_guard = states.lock().await;
-                        let state = states_guard
-                            .entry(server.id)
-                            .or_insert_with(|| WorkflowState {
+                        let state = Arc::clone(states.entry(server.id).or_insert_with(|| {
+                            Arc::new(Mutex::new(WorkflowState {
                                 last_run: 0,
                                 last_server_status: Some(server.status.clone()),
                                 cooldowns: HashMap::new(),
-                            });
+                            }))
+                        }));
 
-                        for workflow in &server.workflows {
-                            if let Err(error) = evaluate_workflow(
-                                &config,
-                                &self.server_registry,
-                                server,
-                                workflow,
-                                state,
-                            )
-                            .await
-                            {
-                                debug!(
-                                    server_id = server.id,
-                                    workflow_id = workflow.id,
-                                    error = %error,
-                                    "workflow evaluation failed"
-                                );
+                        // Each server is evaluated in its own task so a slow
+                        // workflow (delays, unresponsive containers, slow
+                        // webhooks) only delays that server. A server whose
+                        // previous evaluation is still running is skipped.
+                        let config = config.clone();
+                        let registry = self.server_registry.clone();
+                        let cancellation = self.cancellation.clone();
+                        in_flight.spawn_exclusive(server.id, async move {
+                            select! {
+                                _ = cancellation.cancelled() => {}
+                                _ = evaluate_server_workflows(&config, &registry, &server, &state) => {}
                             }
-                        }
-
-                        state.last_server_status = Some(server.status.clone());
+                        });
                     }
                 }
             }
@@ -120,6 +115,72 @@ impl WorkflowService {
 
         Ok(())
     }
+}
+
+/// Servers with a workflow evaluation task currently running.
+#[derive(Clone, Default)]
+struct InFlight(Arc<std::sync::Mutex<HashSet<u64>>>);
+
+struct InFlightGuard {
+    in_flight: InFlight,
+    server_id: u64,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.in_flight.lock().remove(&self.server_id);
+    }
+}
+
+impl InFlight {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashSet<u64>> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Spawns `task` for `server_id` unless one is already running for that
+    /// server. Returns whether it was spawned.
+    fn spawn_exclusive<F>(&self, server_id: u64, task: F) -> bool
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        if !self.lock().insert(server_id) {
+            return false;
+        }
+
+        let guard = InFlightGuard {
+            in_flight: self.clone(),
+            server_id,
+        };
+
+        tokio::spawn(async move {
+            let _guard = guard;
+            task.await;
+        });
+
+        true
+    }
+}
+
+async fn evaluate_server_workflows(
+    config: &DaemonConfig,
+    registry: &ServerRegistry,
+    server: &ManagedServerRecord,
+    state: &Mutex<WorkflowState>,
+) {
+    let mut state = state.lock().await;
+
+    for workflow in &server.workflows {
+        if let Err(error) = evaluate_workflow(config, registry, server, workflow, &mut state).await {
+            debug!(
+                server_id = server.id,
+                workflow_id = workflow.id,
+                error = %error,
+                "workflow evaluation failed"
+            );
+        }
+    }
+
+    state.last_server_status = Some(server.status.clone());
 }
 
 /// How long a webhook host may take to resolve.
@@ -590,6 +651,36 @@ async fn execute_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_stalled_server_does_not_block_others_or_pile_up() {
+        let in_flight = InFlight::default();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+        // Server 1 is stuck (e.g. a 300s delay or an unresponsive container).
+        assert!(in_flight.spawn_exclusive(1, async move {
+            let _ = release_rx.await;
+        }));
+        // A second evaluation of server 1 is not queued behind it.
+        assert!(!in_flight.spawn_exclusive(1, async {}));
+
+        // Server 2 still runs and finishes.
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        assert!(in_flight.spawn_exclusive(2, async move {
+            let _ = done_tx.send(());
+        }));
+        time::timeout(Duration::from_secs(1), done_rx).await.unwrap().unwrap();
+
+        // Once server 1 finishes it can be evaluated again.
+        release_tx.send(()).unwrap();
+        for _ in 0..100 {
+            if !in_flight.lock().contains(&1) {
+                break;
+            }
+            time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(in_flight.spawn_exclusive(1, async {}));
+    }
 
     async fn refused(url: &str) -> bool {
         vet_webhook_url(url, false).await.is_err()

@@ -25,6 +25,7 @@ use crate::volume_fs::{self, OpenMode};
 const CONTAINER_USER: &str = "1000:1000";
 const CONTAINER_PIDS_LIMIT: u32 = 4096;
 const MIN_INSTALL_MEMORY_MIB: u64 = 2048;
+const SKYPORT_SERVER_ID_LABEL: &str = "skyport.server_id";
 const INSTALL_LOG: &str = "install.log";
 /// How often running servers are checked against their disk limit.
 const DISK_USAGE_CHECK_INTERVAL: Duration = Duration::from_secs(120);
@@ -1308,7 +1309,7 @@ fn runtime_container_run_args(
         "-e".to_string(),
         "HOME=/home/container".to_string(),
         "--label".to_string(),
-        format!("skyport.server_id={}", server.id),
+        format!("{SKYPORT_SERVER_ID_LABEL}={}", server.id),
         "-v".to_string(),
         format!("{}:/home/container", volume_path.display()),
         "-w".to_string(),
@@ -1678,13 +1679,46 @@ async fn release_server_ports_if_occupied(server: &ManagedServerRecord) {
     }
 }
 
-/// Find and force-remove any Docker container that has bound the given
-/// port. This handles stale containers from deleted servers or crashed
-/// daemons that are still holding a port.
+fn release_port_ps_args(port: u64) -> Vec<String> {
+    vec![
+        "ps".to_string(),
+        "-aq".to_string(),
+        "--filter".to_string(),
+        format!("publish={port}"),
+        "--filter".to_string(),
+        format!("label={SKYPORT_SERVER_ID_LABEL}"),
+    ]
+}
+
+fn occupied_port_ps_args(port: u64) -> Vec<String> {
+    vec![
+        "ps".to_string(),
+        "-q".to_string(),
+        "--filter".to_string(),
+        format!("publish={port}"),
+    ]
+}
+
+fn unmanaged_occupying_containers<'a>(
+    occupying_stdout: &'a str,
+    managed_ids: &HashSet<String>,
+) -> Vec<&'a str> {
+    occupying_stdout
+        .lines()
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && !managed_ids.contains(*id))
+        .collect()
+}
+
+/// Find and force-remove any Skyport-managed Docker container that has bound
+/// the given port. This handles stale containers from deleted servers or
+/// crashed daemons that are still holding a port, without touching unrelated
+/// containers on the host.
 async fn release_port_if_occupied(port: u64) {
-    // List all containers binding this port (format: container ID).
+    // Scope the removal query to containers carrying `skyport.server_id` so
+    // unrelated host or third-party containers binding the port are untouched.
     let output = docker_command()
-        .args(["ps", "-aq", "--filter", &format!("publish={port}")])
+        .args(release_port_ps_args(port))
         .docker_output()
         .await;
 
@@ -1692,12 +1726,43 @@ async fn release_port_if_occupied(port: u64) {
         return;
     };
 
+    if !output.status.success() {
+        return;
+    }
+
     let stdout = String::from_utf8_lossy(&output.stdout);
-    for container_id in stdout.lines().filter(|line| !line.trim().is_empty()) {
+    let mut managed_ids = HashSet::new();
+    for container_id in stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        managed_ids.insert(container_id.to_string());
         let _ = docker_command()
-            .args(["rm", "-f", container_id.trim()])
+            .args(["rm", "-f", container_id])
             .docker_output()
             .await;
+    }
+
+    let Ok(remaining) = docker_command()
+        .args(occupied_port_ps_args(port))
+        .docker_output()
+        .await
+    else {
+        return;
+    };
+
+    if !remaining.status.success() {
+        return;
+    }
+
+    let remaining_stdout = String::from_utf8_lossy(&remaining.stdout);
+    for container_id in unmanaged_occupying_containers(&remaining_stdout, &managed_ids) {
+        warn!(
+            port,
+            container_id,
+            "port is occupied by an unmanaged container without label {SKYPORT_SERVER_ID_LABEL}; skipping removal"
+        );
     }
 }
 
@@ -2553,6 +2618,47 @@ mod tests {
         let contents = std::fs::read_to_string(log_path).unwrap();
         assert!(contents.contains("[system] Preparing volume directory..."));
         assert!(contents.contains("[install] Downloading files..."));
+    }
+
+    #[test]
+    fn release_port_ps_args_scopes_to_skyport_server_id_label() {
+        let args = super::release_port_ps_args(25565);
+
+        assert_eq!(args.first().map(String::as_str), Some("ps"));
+        assert!(args.iter().any(|arg| arg == "-aq"));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--filter", "publish=25565"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--filter", "label=skyport.server_id"])
+        );
+
+        let server = sample_server();
+        let run_args = runtime_container_run_args(
+            &server,
+            Path::new("/tmp/server"),
+            "image",
+            &crate::config::DockerSection::default(),
+        );
+        let expected_label = format!("skyport.server_id={}", server.id);
+        assert!(
+            run_args
+                .windows(2)
+                .any(|pair| pair[0] == "--label" && pair[1] == expected_label)
+        );
+    }
+
+    #[test]
+    fn unmanaged_occupying_containers_excludes_managed_ids() {
+        let managed = HashSet::from(["abc123def456".to_string()]);
+        let occupying = "abc123def456\n\n  999888777666 \n";
+
+        assert_eq!(
+            super::unmanaged_occupying_containers(occupying, &managed),
+            vec!["999888777666"]
+        );
     }
 
     async fn docker(args: &[&str]) -> std::process::Output {

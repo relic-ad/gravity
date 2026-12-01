@@ -180,16 +180,16 @@ async fn authenticate_sftp(
     password: &str,
 ) -> Result<SftpAuthResponse> {
     let panel_url = config.panel.url.trim_end_matches('/');
-    let callback_token = config
+    let daemon_secret = config
         .panel
-        .daemon_callback_token
+        .daemon_secret
         .as_deref()
-        .context("daemon not enrolled")?;
+        .context("missing daemon secret")?;
 
     let client = crate::http::client();
     let response = client
         .post(format!("{panel_url}/api/daemon/sftp/auth"))
-        .bearer_auth(callback_token)
+        .bearer_auth(daemon_secret)
         .json(&serde_json::json!({
             "username": username,
             "password": password,
@@ -711,5 +711,67 @@ impl SftpService {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::extract::State;
+    use axum::http::HeaderMap;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn authenticate_sftp_uses_daemon_secret_bearer_token() {
+        let captured_auth: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let captured_clone = Arc::clone(&captured_auth);
+
+        let app = Router::new()
+            .route(
+                "/api/daemon/sftp/auth",
+                post(
+                    |State(state): State<Arc<Mutex<Option<String>>>>, headers: HeaderMap| async move {
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        *state.lock().unwrap() = Some(auth);
+                        Json(serde_json::json!({
+                            "server_id": 104,
+                            "user_id": 180,
+                            "permissions": ["file.sftp"]
+                        }))
+                    },
+                ),
+            )
+            .with_state(captured_clone);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut config = DaemonConfig::load().unwrap();
+        config.panel.url = format!("http://{addr}");
+        config.panel.daemon_secret = Some("expected-daemon-secret".to_string());
+        config.panel.daemon_callback_token = Some("wrong-callback-token".to_string());
+
+        let auth = authenticate_sftp(&config, "player@example.com.104", "pw")
+            .await
+            .unwrap();
+
+        assert_eq!(auth.server_id, 104);
+        assert_eq!(auth.user_id, 180);
+        assert_eq!(
+            captured_auth.lock().unwrap().as_deref(),
+            Some("Bearer expected-daemon-secret")
+        );
     }
 }

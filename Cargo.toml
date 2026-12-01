@@ -33,6 +33,7 @@ tracing-subscriber = { version = "0.3.19", features = ["env-filter", "fmt", "jso
 humantime-serde = "1.1.1"
 libc = "0.2"
 futures-util = { version = "0.3", default-features = false, features = ["std", "alloc"] }
+zip = { version = "2.6", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile = "3.19.1"

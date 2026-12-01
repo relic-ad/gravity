@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 #[cfg(unix)]
@@ -13,7 +14,7 @@ use super::{
 };
 use crate::config::safe_join_relative;
 use crate::server_registry::ManagedServerRecord;
-use crate::volume_fs::{self, OpenMode};
+use crate::volume_fs::{self, Dir, EntryKind, OpenMode};
 
 pub(super) fn list_directory(
     server: &ManagedServerRecord,
@@ -316,31 +317,150 @@ pub(super) fn create_archive(
     name: &str,
 ) -> Result<()> {
     let volume_path = ensure_server_volume(server)?;
-    let destination_path = resolve_destination_directory(&volume_path, requested_path)?;
-    let archive_path = destination_path.join(archive_file_name(name)?);
+    create_archive_in(&volume_path, paths, requested_path, name)
+}
 
-    if archive_path.exists() {
-        bail!("A file with that name already exists.");
+pub(super) fn create_archive_in(
+    volume_path: &StdPath,
+    paths: &[String],
+    requested_path: &str,
+    name: &str,
+) -> Result<()> {
+    let root = open_volume_root(volume_path)?;
+    let destination = open_destination_directory(&root, requested_path)?;
+    let archive_name = OsString::from(archive_file_name(name)?);
+    let sources = archive_source_paths(paths)?;
+
+    let file = match destination.open_file(
+        &archive_name,
+        OpenMode {
+            write: true,
+            create_new: true,
+            ..OpenMode::default()
+        },
+    ) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!("A file with that name already exists.")
+        }
+        Err(error) => return Err(error).context("failed to create the archive"),
+    };
+
+    let result = write_zip_archive(&root, &sources, file);
+
+    if result.is_err() {
+        let _ = destination.remove_file(&archive_name);
     }
 
-    let normalized_paths = archive_source_paths(&volume_path, paths, &archive_path)?;
-    let output = std::process::Command::new("zip")
-        .current_dir(&volume_path)
-        .arg("-rq")
-        .arg(&archive_path)
-        .args(&normalized_paths)
-        .output()
-        .context("failed to execute zip")?;
+    result
+}
 
-    if !output.status.success() {
-        let _ = fs::remove_file(&archive_path);
-        bail!(command_output_message(
-            &output.stderr,
-            "The archive could not be created."
-        ));
+/// Writes the selected volume entries into a zip archive. The tree is walked
+/// with descriptors opened `O_NOFOLLOW`, so symlinks are skipped (never
+/// followed) and a directory swapped for a link mid-walk aborts the archive
+/// instead of pulling in host files.
+fn write_zip_archive(root: &Dir, sources: &[String], file: fs::File) -> Result<()> {
+    let archive_stat = volume_fs::fd_stat(&file).context("failed to inspect the archive")?;
+    let mut writer = zip::ZipWriter::new(file);
+
+    for source in sources {
+        let (parent, name) = root
+            .parent_of(StdPath::new(source))
+            .with_context(|| format!("failed to open {source}"))?;
+        add_archive_entry(&mut writer, &parent, &name, source, &archive_stat, 0)?;
+    }
+
+    writer.finish().context("failed to finish the archive")?;
+
+    Ok(())
+}
+
+/// Deepest directory nesting the daemon walks recursively.
+const MAX_TREE_DEPTH: usize = 256;
+
+fn add_archive_entry(
+    writer: &mut zip::ZipWriter<fs::File>,
+    parent: &Dir,
+    name: &OsStr,
+    archive_path: &str,
+    archive_stat: &volume_fs::EntryStat,
+    depth: usize,
+) -> Result<()> {
+    use zip::write::SimpleFileOptions;
+
+    if depth > MAX_TREE_DEPTH {
+        bail!("The directory tree is too deep to archive.");
+    }
+
+    let stat = match parent.try_stat(name)? {
+        Some(stat) => stat,
+        None => return Ok(()),
+    };
+    let options = SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .unix_permissions(stat.mode & 0o777);
+
+    match stat.kind {
+        EntryKind::Dir => {
+            let directory = parent
+                .open_dir(name)
+                .with_context(|| format!("failed to open {archive_path}"))?;
+            writer
+                .add_directory(format!("{archive_path}/"), options)
+                .context("failed to write the archive")?;
+
+            let mut entries = directory
+                .entries()
+                .with_context(|| format!("failed to read {archive_path}"))?;
+            entries.sort_by(|left, right| left.0.cmp(&right.0));
+
+            for (child, _) in entries {
+                let child_path = format!("{archive_path}/{}", child.to_string_lossy());
+                add_archive_entry(writer, &directory, &child, &child_path, archive_stat, depth + 1)?;
+            }
+        }
+        EntryKind::File => {
+            let mut file = match parent.open_file(name, OpenMode::read()) {
+                Ok(file) => file,
+                // Replaced by something other than a regular file meanwhile.
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => return Ok(()),
+                Err(error) if error.raw_os_error() == Some(libc::ELOOP) => return Ok(()),
+                Err(error) => {
+                    return Err(error).with_context(|| format!("failed to open {archive_path}"));
+                }
+            };
+            let file_stat = volume_fs::fd_stat(&file)?;
+
+            if file_stat.same_inode(archive_stat) {
+                return Ok(());
+            }
+
+            writer
+                .start_file(
+                    archive_path,
+                    options.large_file(file_stat.size >= u64::from(u32::MAX)),
+                )
+                .context("failed to write the archive")?;
+            std::io::copy(&mut file, writer)
+                .with_context(|| format!("failed to archive {archive_path}"))?;
+        }
+        // Symlinks, FIFOs, sockets and devices are never archived.
+        EntryKind::Symlink | EntryKind::Other => {}
     }
 
     Ok(())
+}
+
+pub(super) fn open_volume_root(volume_path: &StdPath) -> Result<Dir> {
+    Dir::open(volume_path).with_context(|| format!("failed to open {}", volume_path.display()))
+}
+
+/// Opens an existing directory inside the volume without following symlinks.
+pub(super) fn open_destination_directory(root: &Dir, destination: &str) -> Result<Dir> {
+    let relative = normalize_relative_path(destination)?;
+
+    root.walk(StdPath::new(&relative), false)
+        .map_err(|_| anyhow::anyhow!("The requested destination is not a directory."))
 }
 
 pub(super) fn extract_archive(
@@ -609,11 +729,7 @@ pub(super) fn archive_file_name(name: &str) -> Result<String> {
     }
 }
 
-pub(super) fn archive_source_paths(
-    volume_path: &PathBuf,
-    paths: &[String],
-    archive_path: &PathBuf,
-) -> Result<Vec<String>> {
+pub(super) fn archive_source_paths(paths: &[String]) -> Result<Vec<String>> {
     if paths.is_empty() {
         bail!("Please select at least one file or directory to archive.");
     }
@@ -627,13 +743,7 @@ pub(super) fn archive_source_paths(
             bail!("The server root cannot be archived this way.");
         }
 
-        let source_path = resolve_existing_server_path(volume_path, &normalized_path)?;
-
-        if source_path == *archive_path {
-            bail!("The archive cannot contain itself.");
-        }
-
-        normalized_paths.push(format!("./{normalized_path}"));
+        normalized_paths.push(normalized_path);
     }
 
     Ok(normalized_paths)
@@ -906,4 +1016,82 @@ fn get_permissions_string(permissions: &std::fs::Permissions) -> Option<String> 
 #[cfg(not(unix))]
 fn get_permissions_string(_permissions: &std::fs::Permissions) -> Option<String> {
     None
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::io::Read;
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    fn archive_contents(path: &StdPath) -> Vec<(String, Vec<u8>)> {
+        let mut archive = zip::ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
+        let mut contents = Vec::new();
+
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).unwrap();
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            contents.push((entry.name().to_string(), bytes));
+        }
+
+        contents
+    }
+
+    #[test]
+    fn create_archive_never_follows_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let volume = temp.path().join("volume");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(volume.join("d/sub")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("shadow"), "host-secret").unwrap();
+        fs::write(volume.join("d/sub/keep.txt"), "kept").unwrap();
+        symlink(outside.join("shadow"), volume.join("d/s")).unwrap();
+        symlink(&outside, volume.join("d/root")).unwrap();
+        symlink(outside.join("missing"), volume.join("d/dangling")).unwrap();
+        symlink("../../outside/shadow", volume.join("d/relative")).unwrap();
+        symlink(&outside, volume.join("linked-dir")).unwrap();
+
+        create_archive_in(
+            &volume,
+            &["d".to_string(), "linked-dir".to_string()],
+            "",
+            "out.zip",
+        )
+        .unwrap();
+
+        let contents = archive_contents(&volume.join("out.zip"));
+        let names = contents.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>();
+
+        assert!(names.contains(&"d/sub/keep.txt"), "{names:?}");
+        assert!(
+            contents.iter().all(|(_, bytes)| bytes != b"host-secret"),
+            "host file leaked: {names:?}"
+        );
+        assert!(names.iter().all(|name| !name.starts_with("linked-dir")));
+        assert!(names.iter().all(|name| !name.starts_with("d/root/")));
+    }
+
+    #[test]
+    fn create_archive_refuses_symlinked_destination_and_existing_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let volume = temp.path().join("volume");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&volume).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(volume.join("a.txt"), "a").unwrap();
+        fs::write(volume.join("taken.zip"), "x").unwrap();
+        symlink(&outside, volume.join("out")).unwrap();
+
+        create_archive_in(&volume, &["a.txt".to_string()], "out", "x.zip").unwrap_err();
+        assert!(!outside.join("x.zip").exists());
+
+        let error = create_archive_in(&volume, &["a.txt".to_string()], "", "taken.zip")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("already exists"));
+        assert_eq!(fs::read_to_string(volume.join("taken.zip")).unwrap(), "x");
+    }
 }

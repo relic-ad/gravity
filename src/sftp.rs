@@ -607,7 +607,7 @@ impl SftpSession {
                             append: pflags & 0x04 != 0,
                             create: pflags & 0x08 != 0,
                             truncate: pflags & 0x10 != 0,
-                            create_parents: false,
+                            ..OpenMode::default()
                         };
                         let opened = self.volume_path().and_then(|volume| {
                             let canonical_volume = fs::canonicalize(&volume).unwrap_or_else(|_| volume.clone());

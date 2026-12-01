@@ -6,13 +6,12 @@
 //! `openat` and `O_NOFOLLOW`, which also leaves no window between a check and
 //! the access.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
 use std::io;
-#[cfg(unix)]
 use std::os::fd::RawFd;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path};
 
@@ -23,6 +22,8 @@ pub struct OpenMode {
     pub append: bool,
     pub create: bool,
     pub truncate: bool,
+    /// Fails if the file already exists (`O_EXCL`).
+    pub create_new: bool,
     /// Creates the missing directories leading to the file.
     pub create_parents: bool,
 }
@@ -57,35 +58,280 @@ impl OpenMode {
 /// `root` itself is chosen by the daemon and therefore trusted.
 pub fn open(root: &Path, relative: &Path, mode: OpenMode) -> io::Result<File> {
     let (parents, file_name) = split_relative_file(relative)?;
-    let directory = walk_parent_dirs(root, &parents, mode.create_parents)?;
+    let directory = Dir(walk_parent_dirs(root, &parents, mode.create_parents)?);
 
-    let writable = mode.write || mode.append;
-    let mut flags = match (mode.read, writable) {
-        (true, true) => libc::O_RDWR,
-        (false, true) => libc::O_WRONLY,
-        _ => libc::O_RDONLY,
-    };
+    directory.open_file_c(&file_name, mode)
+}
 
-    if mode.append {
-        flags |= libc::O_APPEND;
+/// Kind of a directory entry as seen by `lstat` (symlinks are never followed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+/// `lstat` information about a volume entry.
+#[derive(Clone, Copy, Debug)]
+pub struct EntryStat {
+    pub kind: EntryKind,
+    pub size: u64,
+    pub mode: u32,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+impl EntryStat {
+    fn from_raw(stat: &libc::stat) -> Self {
+        let fmt = stat.st_mode & libc::S_IFMT;
+        let kind = if fmt == libc::S_IFREG {
+            EntryKind::File
+        } else if fmt == libc::S_IFDIR {
+            EntryKind::Dir
+        } else if fmt == libc::S_IFLNK {
+            EntryKind::Symlink
+        } else {
+            EntryKind::Other
+        };
+
+        #[allow(clippy::unnecessary_cast)]
+        Self {
+            kind,
+            size: stat.st_size.max(0) as u64,
+            mode: stat.st_mode as u32,
+            dev: stat.st_dev as u64,
+            ino: stat.st_ino as u64,
+        }
     }
-    if mode.create {
-        flags |= libc::O_CREAT;
+
+    /// Identifies the same inode, e.g. to keep an archive from containing itself.
+    pub fn same_inode(&self, other: &EntryStat) -> bool {
+        self.dev == other.dev && self.ino == other.ino
+    }
+}
+
+/// Returns the `fstat` information of an open descriptor.
+pub fn fd_stat(fd: &impl AsRawFd) -> io::Result<EntryStat> {
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: the descriptor is open and `stat` is valid.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(EntryStat::from_raw(&stat))
+}
+
+/// An open directory inside a server volume. Every operation is relative to
+/// the descriptor and never follows a symbolic link, so swapping a path
+/// component for a link (at any time) cannot redirect it outside the volume.
+#[derive(Debug)]
+pub struct Dir(OwnedFd);
+
+impl AsRawFd for Dir {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
+impl Dir {
+    /// Opens a daemon-chosen (trusted) directory such as a volume root.
+    pub fn open(root: &Path) -> io::Result<Dir> {
+        let root = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(root)?;
+        Ok(Dir(OwnedFd::from(root)))
     }
 
-    // O_NONBLOCK keeps a planted FIFO from blocking the daemon.
-    let file = File::from(open_at(&directory, &file_name, flags | libc::O_NONBLOCK)?);
+    /// Opens the directory at `relative` below this one, refusing symlinks on
+    /// every component. With `create`, missing components are created.
+    pub fn walk(&self, relative: &Path, create: bool) -> io::Result<Dir> {
+        let names = split_relative_components(relative)?;
+        let mut directory = self.try_clone()?;
 
-    if !file.metadata()?.is_file() {
-        return Err(invalid_input("path is not a regular file"));
+        for name in &names {
+            if create {
+                directory.mkdir_c(name, 0o755, true)?;
+            }
+            directory = Dir(open_at(&directory.0, name, libc::O_RDONLY | libc::O_DIRECTORY)?);
+        }
+
+        Ok(directory)
     }
 
-    // Truncating only after the type check leaves anything unexpected untouched.
-    if mode.truncate && writable {
-        file.set_len(0)?;
+    /// Opens the parent directory of `relative` and returns it together with
+    /// the final component. `relative` must name an entry, not the root.
+    pub fn parent_of(&self, relative: &Path) -> io::Result<(Dir, OsString)> {
+        let mut names = split_relative_components(relative)?;
+        let name = names
+            .pop()
+            .ok_or_else(|| invalid_input("path does not name an entry"))?;
+        let mut directory = self.try_clone()?;
+
+        for component in &names {
+            directory = Dir(open_at(
+                &directory.0,
+                component,
+                libc::O_RDONLY | libc::O_DIRECTORY,
+            )?);
+        }
+
+        Ok((directory, OsString::from_vec(name.into_bytes())))
     }
 
-    Ok(file)
+    pub fn try_clone(&self) -> io::Result<Dir> {
+        Ok(Dir(self.0.try_clone()?))
+    }
+
+    /// Opens the child directory `name`, refusing a symlink.
+    pub fn open_dir(&self, name: &OsStr) -> io::Result<Dir> {
+        let name = entry_name(name)?;
+        Ok(Dir(open_at(&self.0, &name, libc::O_RDONLY | libc::O_DIRECTORY)?))
+    }
+
+    /// `lstat` of the child `name`.
+    pub fn stat(&self, name: &OsStr) -> io::Result<EntryStat> {
+        let name = entry_name(name)?;
+        self.stat_c(&name)
+    }
+
+    /// `lstat` of the child `name`, or `None` when it does not exist.
+    pub fn try_stat(&self, name: &OsStr) -> io::Result<Option<EntryStat>> {
+        match self.stat(name) {
+            Ok(stat) => Ok(Some(stat)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Lists the entries of this directory with their `lstat` information.
+    /// Entries that disappear while listing are skipped.
+    pub fn entries(&self) -> io::Result<Vec<(OsString, EntryStat)>> {
+        let mut names = Vec::new();
+
+        // SAFETY: `self.0` is an open descriptor; the duplicate is owned by
+        // the DIR stream from here on and closed by `closedir`.
+        unsafe {
+            let duplicate = libc::fcntl(self.0.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0);
+            if duplicate < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let stream = libc::fdopendir(duplicate);
+            if stream.is_null() {
+                let error = io::Error::last_os_error();
+                libc::close(duplicate);
+                return Err(error);
+            }
+            libc::rewinddir(stream);
+
+            loop {
+                let entry = libc::readdir(stream);
+                if entry.is_null() {
+                    break;
+                }
+                let name = CStr::from_ptr((*entry).d_name.as_ptr());
+                let bytes = name.to_bytes();
+                if bytes == b"." || bytes == b".." {
+                    continue;
+                }
+                names.push(name.to_owned());
+            }
+
+            libc::closedir(stream);
+        }
+
+        let mut entries = Vec::with_capacity(names.len());
+        for name in names {
+            match self.stat_c(&name) {
+                Ok(stat) => entries.push((OsString::from_vec(name.into_bytes()), stat)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+
+        Ok(entries)
+    }
+
+    /// Opens the regular file `name` in this directory, refusing symlinks,
+    /// FIFOs and devices.
+    pub fn open_file(&self, name: &OsStr, mode: OpenMode) -> io::Result<File> {
+        let name = entry_name(name)?;
+        self.open_file_c(&name, mode)
+    }
+
+    /// Unlinks the non-directory entry `name` (a symlink itself is removed,
+    /// never its target).
+    pub fn remove_file(&self, name: &OsStr) -> io::Result<()> {
+        let name = entry_name(name)?;
+        // SAFETY: `self.0` is open and `name` is NUL terminated.
+        if unsafe { libc::unlinkat(self.0.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn stat_c(&self, name: &CStr) -> io::Result<EntryStat> {
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `self.0` is open, `name` is NUL terminated, and `stat` is valid.
+        let rc = unsafe {
+            libc::fstatat(
+                self.0.as_raw_fd(),
+                name.as_ptr(),
+                &mut stat,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(EntryStat::from_raw(&stat))
+    }
+
+    fn mkdir_c(&self, name: &CStr, mode: u32, allow_existing: bool) -> io::Result<()> {
+        // SAFETY: `self.0` is open and `name` is NUL terminated.
+        let created =
+            unsafe { libc::mkdirat(self.0.as_raw_fd(), name.as_ptr(), mode as libc::mode_t) };
+        if created != 0 {
+            let error = io::Error::last_os_error();
+            if !(allow_existing && error.kind() == io::ErrorKind::AlreadyExists) {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn open_file_c(&self, name: &CStr, mode: OpenMode) -> io::Result<File> {
+        let writable = mode.write || mode.append;
+        let mut flags = match (mode.read, writable) {
+            (true, true) => libc::O_RDWR,
+            (false, true) => libc::O_WRONLY,
+            _ => libc::O_RDONLY,
+        };
+
+        if mode.append {
+            flags |= libc::O_APPEND;
+        }
+        if mode.create || mode.create_new {
+            flags |= libc::O_CREAT;
+        }
+        if mode.create_new {
+            flags |= libc::O_EXCL;
+        }
+
+        // O_NONBLOCK keeps a planted FIFO from blocking the daemon.
+        let file = File::from(open_at(&self.0, name, flags | libc::O_NONBLOCK)?);
+
+        if !file.metadata()?.is_file() {
+            return Err(invalid_input("path is not a regular file"));
+        }
+
+        // Truncating only after the type check leaves anything unexpected untouched.
+        if mode.truncate && writable {
+            file.set_len(0)?;
+        }
+
+        Ok(file)
+    }
 }
 
 /// Removes `relative` below `root` if and only if it is a symbolic link.
@@ -312,7 +558,7 @@ fn walk_parent_dirs(root: &Path, parents: &[CString], create_parents: bool) -> i
     Ok(directory)
 }
 
-fn open_at(directory: &OwnedFd, name: &CString, flags: libc::c_int) -> io::Result<OwnedFd> {
+fn open_at(directory: &OwnedFd, name: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
     let permissions: libc::c_uint = 0o644;
     // SAFETY: `directory` is an open descriptor and `name` is NUL terminated.
     let descriptor = unsafe {
@@ -330,6 +576,15 @@ fn open_at(directory: &OwnedFd, name: &CString, flags: libc::c_int) -> io::Resul
 
     // SAFETY: `openat` just returned this descriptor and nothing else owns it.
     Ok(unsafe { OwnedFd::from_raw_fd(descriptor) })
+}
+
+/// Validates a single path component (no separators, not `.`/`..`).
+fn entry_name(name: &OsStr) -> io::Result<CString> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+        return Err(invalid_input("name must be a single path segment"));
+    }
+    c_string(bytes)
 }
 
 fn c_string(bytes: &[u8]) -> io::Result<CString> {

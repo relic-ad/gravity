@@ -24,8 +24,23 @@ struct SftpAuthResponse {
     server_id: u64,
     #[allow(dead_code)]
     user_id: u64,
-    #[allow(dead_code)]
     permissions: Vec<String>,
+}
+
+/// Granular file permission keys sent by the panel. `*` grants everything;
+/// unknown or legacy keys grant nothing.
+const PERMISSION_READ: &str = "file.read";
+const PERMISSION_CREATE: &str = "file.create";
+const PERMISSION_UPDATE: &str = "file.update";
+const PERMISSION_DELETE: &str = "file.delete";
+
+#[derive(Clone, Debug, Default)]
+struct SftpPermissions(Vec<String>);
+
+impl SftpPermissions {
+    fn allows(&self, key: &str) -> bool {
+        self.0.iter().any(|granted| granted == "*" || granted == key)
+    }
 }
 
 struct SftpServerInstance {
@@ -39,6 +54,7 @@ impl SshServer for SftpServerInstance {
         SftpSession {
             config: self.config.clone(),
             server_id: None,
+            permissions: SftpPermissions::default(),
             handles: Arc::new(Mutex::new(HashMap::new())),
             next_handle_id: Arc::new(Mutex::new(0u64)),
             channel_buffers: HashMap::new(),
@@ -52,6 +68,7 @@ impl SshServer for SftpServerInstance {
 struct SftpSession {
     config: DaemonConfig,
     server_id: Option<u64>,
+    permissions: SftpPermissions,
     handles: Arc<Mutex<HashMap<String, SftpHandle>>>,
     next_handle_id: Arc<Mutex<u64>>,
     channel_buffers: HashMap<ChannelId, Vec<u8>>,
@@ -150,6 +167,52 @@ impl SftpSession {
         self.volume_root()?.walk(&relative, false)
     }
 
+    /// Opens a file for SSH_FXP_OPEN, enforcing the user's permissions:
+    /// reading needs `file.read`; writing to (or truncating) an existing file
+    /// needs `file.update`; creating a new file needs `file.create`.
+    fn open_checked(&self, requested: &str, pflags: u32) -> std::io::Result<std::fs::File> {
+        let read = pflags & 0x01 != 0;
+        let writes = pflags & (0x02 | 0x04 | 0x08 | 0x10) != 0;
+        let create = pflags & 0x08 != 0;
+        let exclusive = pflags & 0x20 != 0;
+        let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+
+        if read && !self.permissions.allows(PERMISSION_READ) {
+            return Err(denied());
+        }
+
+        let mode = OpenMode {
+            read,
+            write: pflags & 0x02 != 0,
+            append: pflags & 0x04 != 0,
+            truncate: pflags & 0x10 != 0,
+            ..OpenMode::default()
+        };
+        let (parent, name) = self.resolve_parent(requested)?;
+
+        if !writes {
+            return parent.open_file(&name, mode);
+        }
+
+        if create && parent.try_stat(&name)?.is_none() {
+            if !self.permissions.allows(PERMISSION_CREATE) {
+                return Err(denied());
+            }
+            // O_EXCL: only a file this request creates is covered by `file.create`.
+            match parent.open_file(&name, OpenMode { create_new: true, ..mode }) {
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && !exclusive => {}
+                result => return result,
+            }
+        } else if create && exclusive {
+            return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+        }
+
+        if !self.permissions.allows(PERMISSION_UPDATE) {
+            return Err(denied());
+        }
+        parent.open_file(&name, mode)
+    }
+
     async fn alloc_handle(&self, handle: SftpHandle) -> String {
         let mut id = self.next_handle_id.lock().await;
         let key = format!("h{}", *id);
@@ -230,6 +293,7 @@ const SSH_FXP_READDIR: u8 = 12;
 const SSH_FXP_REMOVE: u8 = 13;
 const SSH_FXP_MKDIR: u8 = 14;
 const SSH_FXP_RMDIR: u8 = 15;
+const SSH_FXP_READLINK: u8 = 19;
 const SSH_FXP_REALPATH: u8 = 16;
 const SSH_FXP_STAT: u8 = 17;
 const SSH_FXP_RENAME: u8 = 18;
@@ -432,6 +496,25 @@ impl SftpSession {
             };
         }
 
+        macro_rules! require {
+            ($($key:expr),+) => {
+                if !($(self.permissions.allows($key))&&+) {
+                    return Some(status_packet(id, SSH_FX_PERMISSION_DENIED, "Permission denied"));
+                }
+            };
+        }
+
+        match pkt_type {
+            SSH_FXP_STAT | SSH_FXP_LSTAT | SSH_FXP_FSTAT | SSH_FXP_OPENDIR | SSH_FXP_READDIR
+            | SSH_FXP_READLINK => require!(PERMISSION_READ),
+            SSH_FXP_SETSTAT | SSH_FXP_FSETSTAT => require!(PERMISSION_UPDATE),
+            SSH_FXP_MKDIR => require!(PERMISSION_CREATE),
+            SSH_FXP_REMOVE | SSH_FXP_RMDIR => require!(PERMISSION_DELETE),
+            // Renaming always produces a new name (it never replaces).
+            SSH_FXP_RENAME => require!(PERMISSION_UPDATE, PERMISSION_CREATE),
+            _ => {}
+        }
+
         let response = match pkt_type {
             SSH_FXP_REALPATH => {
                 let resolved = sftp_realpath(reader.read_str().unwrap_or("/"));
@@ -549,18 +632,7 @@ impl SftpSession {
                     malformed!()
                 };
 
-                let mode = OpenMode {
-                    read: pflags & 0x01 != 0,
-                    write: pflags & 0x02 != 0,
-                    append: pflags & 0x04 != 0,
-                    create: pflags & 0x08 != 0,
-                    truncate: pflags & 0x10 != 0,
-                    create_new: pflags & 0x08 != 0 && pflags & 0x20 != 0,
-                    ..OpenMode::default()
-                };
-                let opened = self
-                    .resolve_parent(path_str)
-                    .and_then(|(parent, name)| parent.open_file(&name, mode));
+                let opened = self.open_checked(path_str, pflags);
 
                 match opened {
                     Ok(file) => {
@@ -714,6 +786,7 @@ impl Handler for SftpSession {
             Ok(auth) => {
                 info!(server_id = auth.server_id, "SFTP session authenticated");
                 self.server_id = Some(auth.server_id);
+                self.permissions = SftpPermissions(auth.permissions);
                 Ok(Auth::Accept)
             }
             Err(error) => {
@@ -883,6 +956,7 @@ mod tests {
         SftpSession {
             config: DaemonConfig::load().unwrap(),
             server_id: Some(104),
+            permissions: SftpPermissions(vec!["*".to_string()]),
             handles: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             next_handle_id: Arc::new(tokio::sync::Mutex::new(0)),
             channel_buffers: HashMap::new(),
@@ -1251,5 +1325,97 @@ mod tests {
         assert_ne!(status, Some(SSH_FX_OK), "rename must not replace");
         assert_ne!(path_request(&mut session, SSH_FXP_RMDIR, "/a").await, Some(SSH_FX_OK));
         assert_eq!(sftp_realpath("/a/../../b/./c"), "/b/c");
+    }
+
+    fn session_with(root: &Path, permissions: &[&str]) -> SftpSession {
+        let mut session = test_session(root);
+        session.permissions = SftpPermissions(permissions.iter().map(|key| key.to_string()).collect());
+        session
+    }
+
+    async fn rename_request(session: &mut SftpSession, from: &str, to: &str) -> Option<u32> {
+        request(session, SSH_FXP_RENAME, |p| {
+            write_string(p, from.as_bytes());
+            write_string(p, to.as_bytes());
+        })
+        .await
+        .1
+    }
+
+    async fn setstat_request(session: &mut SftpSession, path: &str) -> Option<u32> {
+        request(session, SSH_FXP_SETSTAT, |p| {
+            write_string(p, path.as_bytes());
+            write_u32(p, 0x04);
+            write_u32(p, 0o600);
+        })
+        .await
+        .1
+    }
+
+    #[tokio::test]
+    async fn sftp_enforces_granular_file_permissions() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join("dir")).unwrap();
+        fs::write(root.join("existing.txt"), "keep").unwrap();
+        let denied = Some(SSH_FX_PERMISSION_DENIED);
+        const WRITE: u32 = 0x02;
+        const CREATE_TRUNC: u32 = 0x02 | 0x08 | 0x10;
+
+        // No permissions (or only legacy/unknown keys): nothing works.
+        let mut none = session_with(root, &["file.sftp", "files.manage", "control.console"]);
+        assert_eq!(path_request(&mut none, SSH_FXP_STAT, "/existing.txt").await, denied);
+        assert_eq!(
+            request(&mut none, SSH_FXP_OPENDIR, |p| write_string(p, b"/")).await.1,
+            denied
+        );
+        assert!(open_request(&mut none, "/existing.txt", 0x01).await.is_none());
+        assert!(open_request(&mut none, "/existing.txt", CREATE_TRUNC).await.is_none());
+        assert!(open_request(&mut none, "/new.txt", CREATE_TRUNC).await.is_none());
+        assert_eq!(path_request(&mut none, SSH_FXP_MKDIR, "/d2").await, denied);
+        assert_eq!(path_request(&mut none, SSH_FXP_REMOVE, "/existing.txt").await, denied);
+        assert_eq!(path_request(&mut none, SSH_FXP_RMDIR, "/dir").await, denied);
+        assert_eq!(rename_request(&mut none, "/existing.txt", "/x").await, denied);
+        assert_eq!(setstat_request(&mut none, "/existing.txt").await, denied);
+
+        // Read only.
+        let mut reader = session_with(root, &["file.read"]);
+        assert_eq!(
+            request(&mut reader, SSH_FXP_STAT, |p| write_string(p, b"/existing.txt")).await.0,
+            SSH_FXP_ATTRS
+        );
+        assert!(open_request(&mut reader, "/existing.txt", 0x01).await.is_some());
+        assert!(open_request(&mut reader, "/existing.txt", 0x01 | WRITE).await.is_none());
+
+        // Create without update: new files only, never existing ones.
+        let mut creator = session_with(root, &["file.create"]);
+        assert!(open_request(&mut creator, "/new.txt", CREATE_TRUNC).await.is_some());
+        assert!(open_request(&mut creator, "/existing.txt", CREATE_TRUNC).await.is_none());
+        assert!(open_request(&mut creator, "/existing.txt", WRITE).await.is_none());
+        assert_eq!(path_request(&mut creator, SSH_FXP_MKDIR, "/made").await, Some(SSH_FX_OK));
+        assert_eq!(setstat_request(&mut creator, "/new.txt").await, denied);
+        assert_eq!(rename_request(&mut creator, "/new.txt", "/renamed").await, denied);
+        assert_eq!(fs::read_to_string(root.join("existing.txt")).unwrap(), "keep");
+
+        // Update without create: existing files only; renames need both.
+        let mut updater = session_with(root, &["file.update"]);
+        assert!(open_request(&mut updater, "/existing.txt", WRITE).await.is_some());
+        assert!(open_request(&mut updater, "/brand-new.txt", CREATE_TRUNC).await.is_none());
+        assert!(!root.join("brand-new.txt").exists());
+        assert_eq!(setstat_request(&mut updater, "/existing.txt").await, Some(SSH_FX_OK));
+        assert_eq!(rename_request(&mut updater, "/new.txt", "/renamed").await, denied);
+        assert_eq!(path_request(&mut updater, SSH_FXP_REMOVE, "/new.txt").await, denied);
+
+        let mut mover = session_with(root, &["file.update", "file.create"]);
+        assert_eq!(rename_request(&mut mover, "/new.txt", "/renamed").await, Some(SSH_FX_OK));
+
+        // Delete.
+        let mut deleter = session_with(root, &["file.delete"]);
+        assert_eq!(path_request(&mut deleter, SSH_FXP_REMOVE, "/renamed").await, Some(SSH_FX_OK));
+        assert_eq!(path_request(&mut deleter, SSH_FXP_RMDIR, "/made").await, Some(SSH_FX_OK));
+
+        // Wildcard grants everything.
+        let mut owner = session_with(root, &["*"]);
+        assert!(open_request(&mut owner, "/existing.txt", CREATE_TRUNC).await.is_some());
     }
 }

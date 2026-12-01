@@ -26,6 +26,8 @@ const CONTAINER_USER: &str = "1000:1000";
 const CONTAINER_PIDS_LIMIT: u32 = 4096;
 const MIN_INSTALL_MEMORY_MIB: u64 = 2048;
 const INSTALL_LOG: &str = "install.log";
+/// Largest volume file the config parser will load and rewrite.
+const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Maximum number of servers preparing to start (pull, permissions, install)
 /// at the same time. Without a limit a node reboot would pull and start every
@@ -1063,7 +1065,7 @@ fn validate_config_relative_path(relative_path: &str) -> Result<()> {
 fn read_volume_file(volume_path: &Path, relative_path: &str) -> Result<Option<String>> {
     validate_config_relative_path(relative_path)?;
 
-    let mut file = match volume_fs::open(volume_path, Path::new(relative_path), OpenMode::read()) {
+    let file = match volume_fs::open(volume_path, Path::new(relative_path), OpenMode::read()) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
@@ -1074,9 +1076,35 @@ fn read_volume_file(volume_path: &Path, relative_path: &str) -> Result<Option<St
         }
     };
 
+    // The volume belongs to the tenant: never load an arbitrarily large file
+    // into the daemon's memory.
+    let size = file
+        .metadata()
+        .with_context(|| format!("failed to read {relative_path}"))?
+        .len();
+
+    if size > MAX_CONFIG_FILE_BYTES {
+        warn!(
+            path = relative_path,
+            size,
+            limit = MAX_CONFIG_FILE_BYTES,
+            "refusing to parse an oversized config file"
+        );
+        bail!(
+            "{relative_path} is too large to be updated ({size} bytes, limit {MAX_CONFIG_FILE_BYTES} bytes)."
+        );
+    }
+
     let mut contents = String::new();
-    file.read_to_string(&mut contents)
+    // `take` also bounds a file that grows after the size check.
+    file.take(MAX_CONFIG_FILE_BYTES + 1)
+        .read_to_string(&mut contents)
         .with_context(|| format!("failed to read {relative_path}"))?;
+
+    if contents.len() as u64 > MAX_CONFIG_FILE_BYTES {
+        warn!(path = relative_path, "config file grew past the size limit while being read");
+        bail!("{relative_path} is too large to be updated (limit {MAX_CONFIG_FILE_BYTES} bytes).");
+    }
 
     Ok(Some(contents))
 }
@@ -1924,6 +1952,41 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "# host: comment\nlisteners:\n- query_port: 25600\n  motd: hi\n  host: 0.0.0.0:25600\n"
         );
+    }
+
+    #[tokio::test]
+    async fn config_parser_refuses_oversized_files() {
+        let tempdir = tempdir().unwrap();
+        let registry = ServerRegistry::new(tempdir.path().join("skyportd.db"));
+        registry.initialize().unwrap();
+        let path = tempdir.path().join("server.properties");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(super::MAX_CONFIG_FILE_BYTES + 1).unwrap();
+        drop(file);
+
+        let mut server = sample_server();
+        server.cargo.config_files =
+            r#"{"server.properties":{"parser":"properties","find":{"server-port":"1"}}}"#
+                .to_string();
+
+        let error = apply_config_file_actions(&registry, &server, tempdir.path())
+            .await
+            .expect_err("oversized file must be refused")
+            .to_string();
+
+        assert!(error.contains("too large"), "{error}");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            super::MAX_CONFIG_FILE_BYTES + 1,
+            "the file must be left untouched"
+        );
+
+        // Right at the limit is still accepted.
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(super::MAX_CONFIG_FILE_BYTES)
+            .unwrap();
+        assert!(super::read_volume_file(tempdir.path(), "server.properties").unwrap().is_some());
     }
 
     #[tokio::test]

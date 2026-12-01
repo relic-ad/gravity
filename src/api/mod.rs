@@ -2509,6 +2509,95 @@ mod tests {
         let _ = socket.close(None).await;
     }
 
+    fn ws_token_with(config: &DaemonConfig, server_id: u64, exp: u64, permissions: &[&str]) -> String {
+        let payload = WsTokenPayload {
+            daemon_uuid: config.daemon.uuid.clone(),
+            exp,
+            panel_version: "1.0.0-alpha2".to_string(),
+            permissions: permissions.iter().map(|key| key.to_string()).collect(),
+            protocol_version: PROTOCOL_VERSION,
+            server_id,
+        };
+        let payload_hex = hex_encode(serde_json::to_string(&payload).unwrap().as_bytes());
+        let signature = hmac::sign(
+            &hmac::Key::new(hmac::HMAC_SHA256, b"ws-secret"),
+            payload_hex.as_bytes(),
+        );
+
+        format!("{payload_hex}.{}", hex_encode(signature.as_ref()))
+    }
+
+    async fn spawn_ws_test_server(registry: &ServerRegistry, config: &DaemonConfig) -> std::net::SocketAddr {
+        let (config_tx, config_rx) = watch::channel(config.clone());
+        let state = ApiState {
+            config_rx,
+            config_tx,
+            server_registry: registry.clone(),
+        };
+        let router = Router::new()
+            .route("/api/daemon/servers/{server_id}/ws", get(server_ws))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        address
+    }
+
+    #[tokio::test]
+    async fn websocket_enforces_token_expiry_on_the_live_socket() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let directory = tempdir().unwrap();
+        let registry = ServerRegistry::new(directory.path().join("registry.db"));
+        registry.initialize().unwrap();
+        let server = sample_managed_server();
+        registry.upsert_server(&server).unwrap();
+        let config = ws_test_config(server.node_id);
+        let address = spawn_ws_test_server(&registry, &config).await;
+
+        let url = format!(
+            "ws://{address}/api/daemon/servers/{}/ws?uuid={}&panel_version=1.0.0-alpha2&protocol_version={PROTOCOL_VERSION}",
+            server.id, config.daemon.uuid
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let auth = |token: String| Message::Text(json!({"event": "auth", "args": [token]}).to_string().into());
+
+        let short_lived = ws_token_with(&config, server.id, current_unix_timestamp() + 2, &["*"]);
+        socket.send(auth(short_lived)).await.unwrap();
+
+        let mut events = Vec::new();
+        while let Some((event, _)) = next_ws_event(&mut socket, Duration::from_secs(5)).await {
+            let done = event == "token expired";
+            events.push(event);
+            if done {
+                break;
+            }
+        }
+        assert_eq!(events.first().map(String::as_str), Some("auth success"));
+        let expiring = events.iter().position(|event| event == "token expiring");
+        let expired = events.iter().position(|event| event == "token expired");
+        assert!(expiring.is_some(), "no expiring warning: {events:?}");
+        assert!(expired > expiring, "no expiry event after the warning: {events:?}");
+
+        // Privileged events are refused once the token has expired.
+        socket
+            .send(Message::Text(json!({"event": "send command", "args": ["say hi"]}).to_string().into()))
+            .await
+            .unwrap();
+        let (event, _) = next_ws_event(&mut socket, Duration::from_secs(2)).await.unwrap();
+        assert_eq!(event, "jwt error");
+
+        // A fresh token re-authorizes the same socket.
+        let fresh = ws_token_with(&config, server.id, current_unix_timestamp() + 600, &["*"]);
+        socket.send(auth(fresh)).await.unwrap();
+        let (event, _) = next_ws_event(&mut socket, Duration::from_secs(2)).await.unwrap();
+        assert_eq!(event, "auth success");
+
+        let _ = socket.close(None).await;
+    }
+
     #[tokio::test]
     async fn upload_stream_is_written_to_disk_in_chunks() {
         let directory = tempdir().unwrap();

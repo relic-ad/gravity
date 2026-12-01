@@ -52,6 +52,14 @@ pub(super) async fn handle_server_ws(
 ) {
     let mut authenticated = false;
     let mut token_permissions: Vec<String> = Vec::new();
+    // Expiry of the token the socket is currently authorized with.
+    let mut token_exp: Option<u64> = None;
+    let mut expiring_sent = false;
+    // While unauthenticated (fresh socket or expired token) the client must
+    // (re-)authenticate before this instant or the socket is closed.
+    let mut auth_deadline: Option<time::Instant> = Some(time::Instant::now() + WS_AUTH_GRACE);
+    let mut expiry_check = time::interval(Duration::from_secs(1));
+    expiry_check.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut stats_subscribed = false;
     let mut last_id = 0_u64;
     let mut last_status: Option<String> = None;
@@ -147,6 +155,43 @@ pub(super) async fn handle_server_ws(
                     }
                 }
             }
+            _ = expiry_check.tick(), if token_exp.is_some() || auth_deadline.is_some() => {
+                if let Some(deadline) = auth_deadline {
+                    if time::Instant::now() >= deadline {
+                        let _ = send_ws_event(&mut socket, "jwt error", vec![Value::String("The websocket was not authenticated in time.".to_string())]).await;
+                        let _ = socket.send(Message::Close(None)).await;
+                        return;
+                    }
+                }
+
+                let Some(exp) = token_exp else {
+                    continue;
+                };
+
+                match token_expiry_action(unix_now(), exp, expiring_sent) {
+                    TokenExpiryAction::None => {}
+                    TokenExpiryAction::Expiring => {
+                        expiring_sent = true;
+
+                        if send_ws_event(&mut socket, "token expiring", Vec::new()).await.is_err() {
+                            return;
+                        }
+                    }
+                    TokenExpiryAction::Expired => {
+                        // Stop every privileged stream and event until the
+                        // client authenticates again with a fresh token.
+                        authenticated = false;
+                        token_permissions.clear();
+                        stats_subscribed = false;
+                        token_exp = None;
+                        auth_deadline = Some(time::Instant::now() + WS_AUTH_GRACE);
+
+                        if send_ws_event(&mut socket, "token expired", Vec::new()).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(Message::Close(_))) | None => return,
@@ -177,6 +222,9 @@ pub(super) async fn handle_server_ws(
                                 Ok(payload) => {
                                     authenticated = true;
                                     token_permissions = payload.permissions;
+                                    token_exp = Some(payload.exp);
+                                    expiring_sent = false;
+                                    auth_deadline = None;
 
                                     if send_ws_event(&mut socket, "auth success", Vec::new()).await.is_err() {
                                         return;
@@ -243,6 +291,38 @@ pub(super) async fn handle_server_ws(
             }
         }
     }
+}
+
+/// How long a socket may stay unauthenticated (after connecting or after its
+/// token expired) before it is closed.
+const WS_AUTH_GRACE: Duration = Duration::from_secs(30);
+
+/// "token expiring" is sent this many seconds before the token expires so the
+/// client can fetch a new one and re-authenticate without interruption.
+const WS_TOKEN_EXPIRING_WINDOW_SECS: u64 = 60;
+
+#[derive(Debug, PartialEq, Eq)]
+enum TokenExpiryAction {
+    None,
+    Expiring,
+    Expired,
+}
+
+fn token_expiry_action(now: u64, exp: u64, expiring_sent: bool) -> TokenExpiryAction {
+    if now >= exp {
+        TokenExpiryAction::Expired
+    } else if !expiring_sent && exp - now <= WS_TOKEN_EXPIRING_WINDOW_SECS {
+        TokenExpiryAction::Expiring
+    } else {
+        TokenExpiryAction::None
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(u64::MAX)
 }
 
 pub(super) async fn send_ws_event(socket: &mut WebSocket, event: &str, args: Vec<Value>) -> Result<()> {
@@ -522,6 +602,15 @@ mod tests {
 
     fn perms(keys: &[&str]) -> Vec<String> {
         keys.iter().map(|key| key.to_string()).collect()
+    }
+
+    #[test]
+    fn token_expiry_warns_once_then_expires() {
+        assert_eq!(token_expiry_action(1_000, 2_000, false), TokenExpiryAction::None);
+        assert_eq!(token_expiry_action(1_940, 2_000, false), TokenExpiryAction::Expiring);
+        assert_eq!(token_expiry_action(1_950, 2_000, true), TokenExpiryAction::None);
+        assert_eq!(token_expiry_action(2_000, 2_000, true), TokenExpiryAction::Expired);
+        assert_eq!(token_expiry_action(2_500, 2_000, false), TokenExpiryAction::Expired);
     }
 
     #[test]

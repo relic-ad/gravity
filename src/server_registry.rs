@@ -228,6 +228,8 @@ pub struct ManagedServerRecord {
     pub updated_at: String,
     pub docker_image: Option<String>,
     pub allocation: ManagedServerAllocation,
+    #[serde(default)]
+    pub allocations: Vec<ManagedServerAllocation>,
     pub interconnects: Vec<ManagedServerInterconnect>,
     pub firewall_rules: Vec<ManagedServerFirewallRule>,
     pub workflows: Vec<ManagedServerWorkflow>,
@@ -292,6 +294,29 @@ pub struct ManagedServerAllocation {
     pub bind_ip: String,
     pub port: u64,
     pub ip_alias: Option<String>,
+}
+
+impl ManagedServerRecord {
+    /// Returns the primary allocation followed by any extra allocations, deduplicated by `(bind_ip, port)`.
+    pub fn effective_allocations(&self) -> Vec<&ManagedServerAllocation> {
+        let mut seen = std::collections::HashSet::new();
+
+        std::iter::once(&self.allocation)
+            .chain(&self.allocations)
+            .filter(|allocation| seen.insert((allocation.bind_ip.as_str(), allocation.port)))
+            .collect()
+    }
+
+    /// Returns sorted `(bind_ip, port)` endpoints for all effective allocations.
+    pub fn normalized_endpoints(&self) -> Vec<(&str, u64)> {
+        let mut endpoints: Vec<(&str, u64)> = self
+            .effective_allocations()
+            .into_iter()
+            .map(|allocation| (allocation.bind_ip.as_str(), allocation.port))
+            .collect();
+        endpoints.sort_unstable();
+        endpoints
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -399,6 +424,7 @@ impl ServerRegistry {
                 variables_json TEXT NOT NULL,
                 definition_json TEXT NOT NULL,
                 allocation_json TEXT NOT NULL DEFAULT '{}',
+                allocations_json TEXT NOT NULL DEFAULT '[]',
                 firewall_rules_json TEXT NOT NULL DEFAULT '[]',
                 interconnects_json TEXT NOT NULL DEFAULT '[]',
                 workflows_json TEXT NOT NULL DEFAULT '[]',
@@ -465,7 +491,7 @@ impl ServerRegistry {
                 install_script, install_container, install_entrypoint,
                 features_json, docker_images_json, file_denylist_json, file_hidden_list_json,
                 requires_privileged,
-                variables_json, definition_json, allocation_json, firewall_rules_json, interconnects_json, workflows_json, container_id, last_error
+                variables_json, definition_json, allocation_json, allocations_json, firewall_rules_json, interconnects_json, workflows_json, container_id, last_error
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8,
@@ -476,7 +502,7 @@ impl ServerRegistry {
                 ?24, ?25, ?26,
                 ?27, ?28, ?29, ?30,
                 ?31,
-                ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39
+                ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40
             )
             ON CONFLICT(id) DO UPDATE SET
                 node_id = excluded.node_id,
@@ -512,6 +538,7 @@ impl ServerRegistry {
                 variables_json = excluded.variables_json,
                 definition_json = excluded.definition_json,
                 allocation_json = excluded.allocation_json,
+                allocations_json = excluded.allocations_json,
                 firewall_rules_json = excluded.firewall_rules_json,
                 interconnects_json = excluded.interconnects_json,
                 workflows_json = excluded.workflows_json,
@@ -553,6 +580,7 @@ impl ServerRegistry {
                 serde_json::to_string(&server.cargo.variables)?,
                 serde_json::to_string(&server.cargo.definition)?,
                 serde_json::to_string(&server.allocation)?,
+                serde_json::to_string(&server.allocations)?,
                 serde_json::to_string(&server.firewall_rules)?,
                 serde_json::to_string(&server.interconnects)?,
                 serde_json::to_string(&server.workflows)?,
@@ -774,6 +802,16 @@ impl ServerRegistry {
 
         if !existing_columns
             .iter()
+            .any(|column| column == "allocations_json")
+        {
+            connection.execute(
+                "ALTER TABLE servers ADD COLUMN allocations_json TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )?;
+        }
+
+        if !existing_columns
+            .iter()
             .any(|column| column == "firewall_rules_json")
         {
             connection.execute(
@@ -866,7 +904,7 @@ SELECT
     startup_command, config_files, config_startup, config_logs, config_stop,
     install_script, install_container, install_entrypoint,
     features_json, docker_images_json, file_denylist_json, file_hidden_list_json,
-    variables_json, requires_privileged, definition_json, allocation_json, firewall_rules_json, interconnects_json, workflows_json, container_id, last_error
+    variables_json, requires_privileged, definition_json, allocation_json, allocations_json, firewall_rules_json, interconnects_json, workflows_json, container_id, last_error
 FROM servers
 "#;
 
@@ -881,11 +919,12 @@ fn map_server_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ManagedServerReco
         updated_at: row.get(6)?,
         docker_image: row.get(7)?,
         allocation: parse_json(row.get::<_, String>(33)?)?,
-        firewall_rules: parse_json(row.get::<_, String>(34)?)?,
-        interconnects: parse_json(row.get::<_, String>(35)?)?,
-        workflows: parse_json(row.get::<_, String>(36)?)?,
-        container_id: row.get(37)?,
-        last_error: row.get(38)?,
+        allocations: parse_json(row.get::<_, String>(34)?)?,
+        firewall_rules: parse_json(row.get::<_, String>(35)?)?,
+        interconnects: parse_json(row.get::<_, String>(36)?)?,
+        workflows: parse_json(row.get::<_, String>(37)?)?,
+        container_id: row.get(38)?,
+        last_error: row.get(39)?,
         user: ManagedServerUser {
             id: row.get(8)?,
             name: row.get(9)?,
@@ -987,6 +1026,7 @@ mod tests {
                 port: 25565,
                 ip_alias: None,
             },
+            allocations: vec![],
             firewall_rules: vec![],
             interconnects: vec![],
             workflows: vec![],
@@ -1281,6 +1321,20 @@ mod tests {
                 port: 25565,
                 ip_alias: Some("play.example.com".to_string()),
             },
+            allocations: vec![
+                ManagedServerAllocation {
+                    id: 77,
+                    bind_ip: "0.0.0.0".to_string(),
+                    port: 25565,
+                    ip_alias: Some("play.example.com".to_string()),
+                },
+                ManagedServerAllocation {
+                    id: 78,
+                    bind_ip: "0.0.0.0".to_string(),
+                    port: 25566,
+                    ip_alias: Some("play.example.com".to_string()),
+                },
+            ],
             firewall_rules: vec![],
             interconnects: vec![],
             workflows: vec![],
@@ -1320,6 +1374,8 @@ mod tests {
         assert_eq!(stored.status, "installing");
         assert_eq!(stored.container_id.as_deref(), Some("container-123"));
         assert_eq!(stored.last_error.as_deref(), Some("oops"));
+        assert_eq!(stored.allocations.len(), 2);
+        assert_eq!(stored.allocations[1].port, 25566);
 
         let updated = ManagedServerRecord {
             name: "Updated Survival".to_string(),

@@ -272,6 +272,8 @@ struct ServerPayload {
     updated_at: String,
     docker_image: Option<String>,
     allocation: ServerAllocationPayload,
+    #[serde(default)]
+    allocations: Vec<ServerAllocationPayload>,
     user: ServerUserPayload,
     limits: ServerLimitsPayload,
     cargo: ServerCargoPayload,
@@ -324,6 +326,17 @@ struct ServerAllocationPayload {
     bind_ip: String,
     port: u64,
     ip_alias: Option<String>,
+}
+
+impl From<ServerAllocationPayload> for ManagedServerAllocation {
+    fn from(payload: ServerAllocationPayload) -> Self {
+        Self {
+            id: payload.id,
+            bind_ip: payload.bind_ip,
+            port: payload.port,
+            ip_alias: payload.ip_alias,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -708,12 +721,13 @@ async fn sync_server(
         created_at: payload.server.created_at,
         updated_at: payload.server.updated_at,
         docker_image: payload.server.docker_image,
-        allocation: ManagedServerAllocation {
-            id: payload.server.allocation.id,
-            bind_ip: payload.server.allocation.bind_ip,
-            port: payload.server.allocation.port,
-            ip_alias: payload.server.allocation.ip_alias,
-        },
+        allocation: payload.server.allocation.into(),
+        allocations: payload
+            .server
+            .allocations
+            .into_iter()
+            .map(Into::into)
+            .collect(),
         firewall_rules: payload
             .server
             .firewall_rules
@@ -1521,6 +1535,7 @@ fn server_requires_recreate(existing: &ManagedServerRecord, server: &ManagedServ
     existing.limits != server.limits
         || existing.allocation != server.allocation
         || existing.docker_image != server.docker_image
+        || existing.normalized_endpoints() != server.normalized_endpoints()
 }
 
 /// A stats sample older than this is not trusted.
@@ -3286,11 +3301,23 @@ public class Run {
         updated_limits.limits.memory_mib = 2048;
         let mut updated_allocation = sample_managed_server();
         updated_allocation.allocation.port = 25566;
+        let mut updated_extra_allocation = sample_managed_server();
+        updated_extra_allocation.allocations.push(ManagedServerAllocation {
+            id: 2,
+            bind_ip: "0.0.0.0".to_string(),
+            port: 25567,
+            ip_alias: None,
+        });
+        let mut legacy_primary_only = sample_managed_server();
+        legacy_primary_only.allocations = vec![legacy_primary_only.allocation.clone()];
         let mut updated_docker_image = sample_managed_server();
         updated_docker_image.docker_image = Some("ghcr.io/skyportsh/yolks:java_21".to_string());
 
         assert!(server_requires_recreate(&existing, &updated_limits));
         assert!(server_requires_recreate(&existing, &updated_allocation));
+        assert!(server_requires_recreate(&existing, &updated_extra_allocation));
+        assert!(server_requires_recreate(&updated_extra_allocation, &existing));
+        assert!(!server_requires_recreate(&existing, &legacy_primary_only));
         assert!(server_requires_recreate(&existing, &updated_docker_image));
         assert!(!server_requires_recreate(
             &existing,
@@ -3437,6 +3464,7 @@ public class Run {
                 port: 25565,
                 ip_alias: None,
             },
+            allocations: vec![],
             firewall_rules: vec![],
             interconnects: vec![],
             workflows: vec![],

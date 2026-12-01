@@ -583,10 +583,10 @@ async fn start_runtime_container(
     fix_volume_permissions(&volume_path).await;
     remove_container(&runtime_container_name(server.id)).await?;
 
-    // Release the port if a stale container from a different server is
-    // still holding it. This can happen when a previous server was
+    // Release ports if stale containers from a different server are
+    // still holding them. This can happen when a previous server was
     // removed from the panel but its container wasn't cleaned up.
-    release_port_if_occupied(server.allocation.port).await;
+    release_server_ports_if_occupied(server).await;
 
     registry.append_console_message(
         server.id,
@@ -612,7 +612,7 @@ async fn start_runtime_container(
                 "system",
                 "Port conflict detected. Cleaning up stale containers and retrying...",
             )?;
-            release_port_if_occupied(server.allocation.port).await;
+            release_server_ports_if_occupied(server).await;
             time::sleep(Duration::from_secs(2)).await;
 
             let mut retry_command = docker_command();
@@ -1250,14 +1250,17 @@ fn runtime_container_run_args(
         "--cap-drop=ALL".to_string(),
         "--security-opt=no-new-privileges".to_string(),
         format!("--pids-limit={CONTAINER_PIDS_LIMIT}"),
-        // Docker publishes TCP only unless told otherwise, and many games use UDP.
-        "-p".to_string(),
-        published_port(server, "tcp"),
-        "-p".to_string(),
-        published_port(server, "udp"),
         "--memory".to_string(),
         format!("{}m", server.limits.memory_mib),
     ];
+
+    // Docker publishes TCP only unless told otherwise, and many games use UDP.
+    for allocation in server.effective_allocations() {
+        for protocol in ["tcp", "udp"] {
+            args.push("-p".to_string());
+            args.push(published_port(allocation, protocol));
+        }
+    }
 
     if server.limits.cpu_limit > 0 {
         args.push("--cpus".to_string());
@@ -1274,9 +1277,10 @@ fn runtime_container_run_args(
     args
 }
 
-fn published_port(server: &ManagedServerRecord, protocol: &str) -> String {
-    let allocation = &server.allocation;
-
+fn published_port(
+    allocation: &crate::server_registry::ManagedServerAllocation,
+    protocol: &str,
+) -> String {
     format!(
         "{}:{}:{}/{protocol}",
         allocation.bind_ip, allocation.port, allocation.port
@@ -1530,6 +1534,16 @@ async fn remove_container(name: &str) -> Result<()> {
         .await;
 
     Ok(())
+}
+
+async fn release_server_ports_if_occupied(server: &ManagedServerRecord) {
+    let mut seen_ports = std::collections::HashSet::new();
+
+    for allocation in server.effective_allocations() {
+        if seen_ports.insert(allocation.port) {
+            release_port_if_occupied(allocation.port).await;
+        }
+    }
 }
 
 /// Find and force-remove any Docker container that has bound the given
@@ -2010,6 +2024,43 @@ mod tests {
     }
 
     #[test]
+    fn runtime_container_publishes_extra_allocations_without_duplicates() {
+        let mut server = sample_server();
+        server.allocations = vec![
+            server.allocation.clone(),
+            crate::server_registry::ManagedServerAllocation {
+                id: 2,
+                bind_ip: "0.0.0.0".to_string(),
+                port: 25566,
+                ip_alias: None,
+            },
+            crate::server_registry::ManagedServerAllocation {
+                id: 3,
+                bind_ip: "127.0.0.1".to_string(),
+                port: 25567,
+                ip_alias: None,
+            },
+        ];
+
+        let args = runtime_container_run_args(&server, Path::new("/tmp/server"), "image");
+
+        for expected in [
+            "0.0.0.0:25565:25565/tcp",
+            "0.0.0.0:25565:25565/udp",
+            "0.0.0.0:25566:25566/tcp",
+            "0.0.0.0:25566:25566/udp",
+            "127.0.0.1:25567:25567/tcp",
+            "127.0.0.1:25567:25567/udp",
+        ] {
+            let count = args
+                .windows(2)
+                .filter(|pair| pair[0] == "-p" && pair[1] == expected)
+                .count();
+            assert_eq!(count, 1, "expected exactly one -p {expected}");
+        }
+    }
+
+    #[test]
     fn install_container_keeps_only_the_capabilities_apt_needs() {
         let mut server = sample_server();
         server.limits.memory_mib = 512;
@@ -2168,6 +2219,7 @@ mod tests {
                 port: 25565,
                 ip_alias: None,
             },
+            allocations: vec![],
             firewall_rules: vec![],
             interconnects: vec![],
             workflows: vec![],

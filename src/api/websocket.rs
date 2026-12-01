@@ -684,7 +684,7 @@ mod tests {
                 "exp": unix_now() + 600,
                 "panel_version": "test",
                 "permissions": ["*"],
-                "protocol_version": 1,
+                "protocol_version": crate::configuration::PROTOCOL_VERSION,
                 "server_id": 7,
             })
             .to_string()
@@ -694,10 +694,10 @@ mod tests {
         let signature = hex_encode(tag.as_ref());
 
         let valid = format!("{payload_hex}.{signature}");
-        assert!(authenticate_ws_event(Some("secret"), &event(&valid), 7, "daemon", 1).is_ok());
+        assert!(authenticate_ws_event(Some("secret"), &event(&valid), 7, "daemon", crate::configuration::PROTOCOL_VERSION).is_ok());
         // Upper-case hex encodes the same signature bytes.
         let upper = format!("{payload_hex}.{}", signature.to_uppercase());
-        assert!(authenticate_ws_event(Some("secret"), &event(&upper), 7, "daemon", 1).is_ok());
+        assert!(authenticate_ws_event(Some("secret"), &event(&upper), 7, "daemon", crate::configuration::PROTOCOL_VERSION).is_ok());
 
         let mut tampered = signature.clone();
         tampered.replace_range(0..2, if &signature[0..2] == "00" { "01" } else { "00" });
@@ -707,9 +707,9 @@ mod tests {
             format!("{payload_hex}.zz"),
             format!("{payload_hex}."),
         ] {
-            assert!(authenticate_ws_event(Some("secret"), &event(&bad), 7, "daemon", 1).is_err());
+            assert!(authenticate_ws_event(Some("secret"), &event(&bad), 7, "daemon", crate::configuration::PROTOCOL_VERSION).is_err());
         }
-        assert!(authenticate_ws_event(Some("other"), &event(&valid), 7, "daemon", 1).is_err());
+        assert!(authenticate_ws_event(Some("other"), &event(&valid), 7, "daemon", crate::configuration::PROTOCOL_VERSION).is_err());
     }
 
     #[test]

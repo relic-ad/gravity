@@ -8,7 +8,7 @@ use tracing::info;
 use crate::config::{DaemonConfig, NodeSection};
 
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub(crate) const PROTOCOL_VERSION: u32 = 1;
+pub(crate) const PROTOCOL_VERSION: u32 = 2;
 const ORANGE: &str = "\x1b[38;2;240;90;36m";
 const ORANGE_DARK: &str = "\x1b[38;2;217;36;0m";
 const GRAY: &str = "\x1b[38;2;120;120;120m";

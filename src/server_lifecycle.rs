@@ -8,7 +8,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 use serde_json::json;
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::select;
 use tokio::sync::{Mutex, Semaphore, watch};
@@ -16,6 +15,7 @@ use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+use crate::bounded_lines::BoundedLines;
 use crate::config::{DaemonConfig, managed_server_volume_path};
 use crate::docker::{DockerOutput, docker_command, running_runtime_containers};
 use crate::server_registry::{ManagedServerCargo, ManagedServerRecord, ServerRegistry};
@@ -678,8 +678,8 @@ async fn wait_for_startup(
     let mut child = command.spawn().context("failed to follow runtime logs")?;
     let stdout = child.stdout.take().context("missing runtime stdout")?;
     let stderr = child.stderr.take().context("missing runtime stderr")?;
-    let mut stdout_lines = BufReader::new(stdout).lines();
-    let mut stderr_lines = BufReader::new(stderr).lines();
+    let mut stdout_lines = BoundedLines::new(stdout);
+    let mut stderr_lines = BoundedLines::new(stderr);
     let mut stdout_open = true;
     let mut stderr_open = true;
 
@@ -856,8 +856,8 @@ async fn follow_runtime_logs(
         .context("failed to follow runtime logs after startup")?;
     let stdout = child.stdout.take().context("missing runtime log stdout")?;
     let stderr = child.stderr.take().context("missing runtime log stderr")?;
-    let mut stdout_lines = BufReader::new(stdout).lines();
-    let mut stderr_lines = BufReader::new(stderr).lines();
+    let mut stdout_lines = BoundedLines::new(stdout);
+    let mut stderr_lines = BoundedLines::new(stderr);
     let mut stdout_open = true;
     let mut stderr_open = true;
 
@@ -1693,8 +1693,9 @@ async fn run_streaming_command(
     let mut child = command.spawn().context("failed to spawn docker command")?;
     let stdout = child.stdout.take().context("missing child stdout")?;
     let stderr = child.stderr.take().context("missing child stderr")?;
-    let mut stdout_lines = BufReader::new(stdout).lines();
-    let mut stderr_lines = BufReader::new(stderr).lines();
+    let mut stdout_lines = BoundedLines::new(stdout);
+    let mut stderr_lines = BoundedLines::new(stderr);
+    let mut stderr_open = true;
 
     loop {
         select! {
@@ -1703,7 +1704,7 @@ async fn run_streaming_command(
                 return child.wait().await.context("failed to stop docker command");
             }
             line = stdout_lines.next_line() => {
-                match line.context("failed to read command stdout")? {
+                match tolerate_invalid_utf8(line).context("failed to read command stdout")? {
                     Some(line) => {
                         registry.append_console_message(server_id, source, &line)?;
                         if let Some(volume_path) = install_log_volume {
@@ -1713,12 +1714,15 @@ async fn run_streaming_command(
                     None => break,
                 }
             }
-            line = stderr_lines.next_line() => {
-                if let Some(line) = line.context("failed to read command stderr")? {
-                    registry.append_console_message(server_id, source, &line)?;
-                    if let Some(volume_path) = install_log_volume {
-                        append_install_log(volume_path, source, &line)?;
+            line = stderr_lines.next_line(), if stderr_open => {
+                match tolerate_invalid_utf8(line).context("failed to read command stderr")? {
+                    Some(line) => {
+                        registry.append_console_message(server_id, source, &line)?;
+                        if let Some(volume_path) = install_log_volume {
+                            append_install_log(volume_path, source, &line)?;
+                        }
                     }
+                    None => stderr_open = false,
                 }
             }
         }

@@ -616,7 +616,9 @@ fn build_router(state: ApiState) -> Router {
         // Target transfer receive authenticates via a single-use transfer token and streams large archives.
         .route(
             "/api/daemon/servers/{server_id}/transfer/receive",
-            post(receive_transfer).layer(DefaultBodyLimit::disable()),
+            post(receive_transfer)
+                .layer(DefaultBodyLimit::disable())
+                .get(receive_transfer_status),
         )
         // WebSocket upgrades authenticate inside WS frames (`authorize_ws`), not via Bearer header.
         .route("/api/daemon/servers/{server_id}/ws", get(server_ws))

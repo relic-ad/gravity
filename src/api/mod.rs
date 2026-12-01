@@ -913,6 +913,7 @@ async fn delete_server(
     }
 
     forget_resource_snapshot(server_id);
+    crate::firewall::forget_server_firewall_lock(server_id);
 
     if deleted {
         info!(server_id, "server state deleted");
@@ -1556,17 +1557,16 @@ async fn handle_synced_server_update(
     existing: Option<&ManagedServerRecord>,
     server: &ManagedServerRecord,
 ) -> Result<()> {
-    let Some(existing) = existing else {
-        return Ok(());
-    };
+    let requires_recreate = existing.is_some_and(|prev| server_requires_recreate(prev, server));
 
-    if !server_requires_recreate(existing, server) {
-        return Ok(());
-    }
-
-    if existing.status == "offline" {
+    if requires_recreate && existing.is_some_and(|prev| prev.status == "offline") {
         remove_runtime_and_install_containers(server.id).await?;
-        registry.set_server_runtime(server.id, "offline", None, existing.last_error.as_deref())?;
+        registry.set_server_runtime(
+            server.id,
+            "offline",
+            None,
+            existing.and_then(|prev| prev.last_error.as_deref()),
+        )?;
         registry.append_console_message(
             server.id,
             "system",
@@ -1576,11 +1576,19 @@ async fn handle_synced_server_update(
         return Ok(());
     }
 
-    registry.append_console_message(
-        server.id,
-        "system",
-        "Server settings were updated and queued. They will apply on the next restart or start.",
-    )?;
+    if requires_recreate {
+        registry.append_console_message(
+            server.id,
+            "system",
+            "Server settings were updated and queued. They will apply on the next restart or start.",
+        )?;
+    }
+
+    if matches!(container_is_running(server.id).await, Ok(true)) {
+        crate::firewall::sync_server_firewall(server).await;
+    } else {
+        crate::firewall::cleanup_server_firewall(server.id).await;
+    }
 
     Ok(())
 }
@@ -2034,6 +2042,7 @@ async fn graceful_stop(
     final_status: &str,
 ) -> Result<()> {
     if !container_is_running(server.id).await? {
+        crate::firewall::cleanup_server_firewall(server.id).await;
         if server.status != "offline" {
             registry.set_server_runtime(server.id, "offline", None, None)?;
             registry.append_console_message(
@@ -2114,6 +2123,7 @@ fn stop_completion_message(final_status: &str) -> &'static str {
 
 async fn kill_server(registry: &ServerRegistry, server: &ManagedServerRecord) -> Result<()> {
     if !container_is_running(server.id).await? {
+        crate::firewall::cleanup_server_firewall(server.id).await;
         // Only set offline if not already offline to avoid spamming console
         // when the panel sends repeated kill signals.
         if server.status != "offline" {
@@ -2286,6 +2296,7 @@ pub async fn container_is_running(server_id: u64) -> Result<bool> {
 }
 
 async fn remove_runtime_and_install_containers(server_id: u64) -> Result<()> {
+    crate::firewall::cleanup_server_firewall(server_id).await;
     remove_container(&runtime_container_name(server_id)).await?;
     remove_container(&install_container_name(server_id)).await?;
 

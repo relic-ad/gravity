@@ -200,6 +200,8 @@ impl HeartbeatService {
                     "removing orphaned server not found on panel"
                 );
                 let _ = self.server_registry.delete_server(server.id);
+                crate::firewall::cleanup_server_firewall(server.id).await;
+                crate::firewall::forget_server_firewall_lock(server.id);
                 crate::api::forget_resource_snapshot(server.id);
             }
         }

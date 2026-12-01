@@ -3,6 +3,7 @@ mod app;
 mod bounded_lines;
 mod config;
 mod docker;
+mod firewall;
 mod http;
 mod configuration;
 mod logging;

@@ -297,6 +297,8 @@ async fn reconcile_server(
                     return Ok(());
                 }
 
+                crate::firewall::sync_server_firewall(&server).await;
+
                 if server.status == "starting" {
                     // The daemon went away while the server was booting:
                     // resume waiting for the startup marker.
@@ -319,6 +321,7 @@ async fn reconcile_server(
         }
         "stopping" => {
             if !runtime_container_is_running(&server).await? {
+                crate::firewall::cleanup_server_firewall(server.id).await;
                 set_runtime_state(&registry, &config, server.id, "offline", None, None).await?;
             }
         }
@@ -622,6 +625,7 @@ async fn start_runtime_container(
     // above belong to the daemon and must be handed over to the container user.
     fix_volume_permissions(&volume_path).await;
     remove_container(&runtime_container_name(server.id)).await?;
+    crate::firewall::cleanup_server_firewall(server.id).await;
 
     // Release ports if stale containers from a different server are
     // still holding them. This can happen when a previous server was
@@ -665,6 +669,7 @@ async fn start_runtime_container(
             if retry_output.status.success() {
                 let container_id = String::from_utf8_lossy(&retry_output.stdout).trim().to_string();
                 connect_interconnect_networks(registry, server, &container_id).await;
+                crate::firewall::sync_server_firewall(server).await;
                 set_runtime_state(registry, config, server.id, "starting", Some(&container_id), None).await?;
                 return Ok(Some(container_id));
             }
@@ -684,6 +689,7 @@ async fn start_runtime_container(
     let container_id = String::from_utf8_lossy(&output.stdout).trim().to_string();
 
     connect_interconnect_networks(registry, server, &container_id).await;
+    crate::firewall::sync_server_firewall(server).await;
 
     set_runtime_state(
         registry,
@@ -778,6 +784,7 @@ async fn wait_for_startup(
 
                         if !runtime_container_is_running(server).await? {
                             let _ = child.wait().await;
+                            crate::firewall::cleanup_server_firewall(server.id).await;
                             let message = "Server exited before startup completed.";
                             registry.append_console_message(server.id, "system", message)?;
                             set_runtime_state(registry, config, server.id, "offline", None, Some(message)).await?;
@@ -815,6 +822,7 @@ async fn wait_for_startup(
         if !stdout_open && !stderr_open {
             if !runtime_container_is_running(server).await? {
                 let _ = child.wait().await;
+                crate::firewall::cleanup_server_firewall(server.id).await;
                 let message = "Server exited before startup completed.";
                 registry.append_console_message(server.id, "system", message)?;
                 set_runtime_state(registry, config, server.id, "offline", None, Some(message))
@@ -918,6 +926,7 @@ async fn follow_runtime_logs(
 
                         if !runtime_container_is_running(&server).await? {
                             let _ = child.wait().await;
+                            crate::firewall::cleanup_server_firewall(server.id).await;
                             return Ok(());
                         }
                     }
@@ -933,6 +942,7 @@ async fn follow_runtime_logs(
 
                         if !runtime_container_is_running(&server).await? {
                             let _ = child.wait().await;
+                            crate::firewall::cleanup_server_firewall(server.id).await;
                             return Ok(());
                         }
                     }
@@ -944,6 +954,7 @@ async fn follow_runtime_logs(
         if !stdout_open && !stderr_open {
             if !runtime_container_is_running(&server).await? {
                 let _ = child.wait().await;
+                crate::firewall::cleanup_server_firewall(server.id).await;
                 return Ok(());
             }
 

@@ -2599,6 +2599,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn websocket_rejects_unknown_servers_and_bad_tokens_identically() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let directory = tempdir().unwrap();
+        let registry = ServerRegistry::new(directory.path().join("registry.db"));
+        registry.initialize().unwrap();
+        let server = sample_managed_server();
+        registry.upsert_server(&server).unwrap();
+        let config = ws_test_config(server.node_id);
+        let address = spawn_ws_test_server(&registry, &config).await;
+
+        // (server id in the URL, daemon uuid in the URL, token)
+        let cases = [
+            (999_u64, config.daemon.uuid.clone(), ws_token(&config, 999)),
+            (server.id, "not-this-daemon".to_string(), ws_token(&config, server.id)),
+            (server.id, config.daemon.uuid.clone(), "00.00".to_string()),
+            (999_u64, config.daemon.uuid.clone(), "00.00".to_string()),
+        ];
+
+        let mut responses = Vec::new();
+        for (server_id, uuid, token) in cases {
+            let url = format!(
+                "ws://{address}/api/daemon/servers/{server_id}/ws?uuid={uuid}&panel_version=1.0.0-alpha2&protocol_version={PROTOCOL_VERSION}",
+            );
+            // The upgrade itself never reveals whether the server exists.
+            let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+            socket
+                .send(Message::Text(json!({"event": "auth", "args": [token]}).to_string().into()))
+                .await
+                .unwrap();
+            responses.push(next_ws_event(&mut socket, Duration::from_secs(2)).await.unwrap());
+            let _ = socket.close(None).await;
+        }
+
+        for response in &responses {
+            assert_eq!(response.0, "jwt error");
+            assert_eq!(response.1, vec![Value::String("Authentication failed.".to_string())]);
+        }
+        assert!(registry.get_server(999).unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn upload_stream_is_written_to_disk_in_chunks() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("upload.bin");

@@ -1,52 +1,108 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use axum::extract::ws::{Message, WebSocket};
 use ring::hmac;
 use serde_json::{Value, json};
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::sync::watch;
+use tracing::debug;
+
+use crate::config::DaemonConfig;
 use tokio::time::{self, MissedTickBehavior};
 
 use crate::server_registry::{ConsoleMessageRecord, ManagedServerRecord, ServerRegistry};
 use super::{
-    ApiErrorResponse, ApiState, PowerSignal, WsAuthorizationQuery, WsClientEvent, WsTokenPayload,
+    ApiState, PowerSignal, WsAuthorizationQuery, WsClientEvent, WsTokenPayload,
     apply_power_signal, current_resource_snapshot, ensure_compatible_request,
     load_managed_server, send_command_to_server,
 };
 use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use axum::extract::ws::WebSocketUpgrade;
-use http::StatusCode;
 use axum::Json;
+
+/// The only error an unauthenticated client ever sees. Unknown servers,
+/// foreign servers, protocol or identity mismatches and bad tokens all look
+/// the same so the endpoint cannot be used to enumerate servers.
+const WS_AUTH_FAILED: &str = "Authentication failed.";
 
 pub(super) async fn server_ws(
     ws: WebSocketUpgrade,
     Path(server_id): Path<u64>,
     Query(query): Query<WsAuthorizationQuery>,
     State(state): State<ApiState>,
-) -> std::result::Result<Response, (StatusCode, Json<ApiErrorResponse>)> {
-    let config = state.config_rx.borrow().clone();
-
-    ensure_compatible_request(&config, &query.uuid, query.protocol_version)?;
-    load_managed_server(&state.server_registry, &config, server_id)?;
-
-    Ok(ws.on_upgrade(move |socket| {
+) -> Response {
+    // Nothing about the server or this daemon is checked before the client
+    // authenticates: see `authorize_ws`.
+    ws.on_upgrade(move |socket| {
         handle_server_ws(
             socket,
             state.server_registry,
+            state.config_rx,
             server_id,
-            config.panel.daemon_callback_token,
             query.uuid,
             query.protocol_version,
         )
-    }))
+    })
+}
+
+/// Validates the request identity, the server and the auth token. Every
+/// failure is reported with the same generic message; the reason is logged.
+fn authorize_ws(
+    registry: &ServerRegistry,
+    config: &DaemonConfig,
+    event: &WsClientEvent,
+    server_id: u64,
+    request_uuid: &str,
+    request_protocol_version: u32,
+) -> Result<WsTokenPayload> {
+    let result = (|| -> Result<WsTokenPayload> {
+        ensure_compatible_request(config, request_uuid, request_protocol_version)
+            .map_err(|(_, Json(error))| anyhow!(error.message))?;
+        let payload = authenticate_ws_event(
+            config.panel.daemon_callback_token.as_deref(),
+            event,
+            server_id,
+            request_uuid,
+            request_protocol_version,
+        )?;
+        load_managed_server(registry, config, server_id)
+            .map_err(|(_, Json(error))| anyhow!(error.message))?;
+
+        Ok(payload)
+    })();
+
+    result.map_err(|error| {
+        debug!(server_id, error = %error, "websocket authentication failed");
+        anyhow!(WS_AUTH_FAILED)
+    })
+}
+
+/// Receives from a subscription that only exists once authenticated.
+async fn recv_console(
+    receiver: &mut Option<broadcast::Receiver<ConsoleMessageRecord>>,
+) -> std::result::Result<ConsoleMessageRecord, RecvError> {
+    match receiver {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn status_changed(
+    receiver: &mut Option<watch::Receiver<Option<String>>>,
+) -> std::result::Result<(), watch::error::RecvError> {
+    match receiver {
+        Some(receiver) => receiver.changed().await,
+        None => std::future::pending().await,
+    }
 }
 
 pub(super) async fn handle_server_ws(
     mut socket: WebSocket,
     registry: ServerRegistry,
+    config_rx: watch::Receiver<DaemonConfig>,
     server_id: u64,
-    expected_token: Option<String>,
     request_uuid: String,
     request_protocol_version: u32,
 ) {
@@ -64,21 +120,18 @@ pub(super) async fn handle_server_ws(
     let mut last_id = 0_u64;
     let mut last_status: Option<String> = None;
 
-    // Live console lines are pushed by the registry; nothing is polled.
-    let mut console_rx = registry.subscribe_console(server_id);
+    // Live console lines and status changes are pushed by the registry;
+    // nothing is polled. Both are subscribed only after authentication so an
+    // anonymous client cannot probe or allocate anything for a server id.
+    let mut console_rx: Option<broadcast::Receiver<ConsoleMessageRecord>> = None;
+    let mut status_rx: Option<watch::Receiver<Option<String>>> = None;
 
     let mut stats_interval = time::interval(Duration::from_secs(2));
     stats_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    // Status changes are pushed by the registry; nothing is polled.
-    let mut status_rx = match registry.subscribe_status(server_id) {
-        Ok(receiver) => receiver,
-        Err(_) => return,
-    };
-
     loop {
         tokio::select! {
-            message = console_rx.recv(), if authenticated => {
+            message = recv_console(&mut console_rx), if authenticated => {
                 match message {
                     Ok(message) => {
                         if message.id > last_id {
@@ -133,13 +186,13 @@ pub(super) async fn handle_server_ws(
                     return;
                 }
             }
-            changed = status_rx.changed(), if authenticated => {
+            changed = status_changed(&mut status_rx), if authenticated => {
                 // The channel closes when the server is deleted.
                 if changed.is_err() {
                     return;
                 }
 
-                let Some(status) = status_rx.borrow_and_update().clone() else {
+                let Some(status) = status_rx.as_mut().and_then(|receiver| receiver.borrow_and_update().clone()) else {
                     continue;
                 };
 
@@ -212,8 +265,11 @@ pub(super) async fn handle_server_ws(
                         };
 
                         if event.event == "auth" {
-                            match authenticate_ws_event(
-                                expected_token.as_deref(),
+                            let config = config_rx.borrow().clone();
+
+                            match authorize_ws(
+                                &registry,
+                                &config,
                                 &event,
                                 server_id,
                                 &request_uuid,
@@ -233,7 +289,7 @@ pub(super) async fn handle_server_ws(
                                     // Subscribe first so a change right after the read
                                     // below is still delivered.
                                     match registry.subscribe_status(server_id) {
-                                        Ok(receiver) => status_rx = receiver,
+                                        Ok(receiver) => status_rx = Some(receiver),
                                         Err(_) => return,
                                     }
 
@@ -248,7 +304,7 @@ pub(super) async fn handle_server_ws(
                                     // Start from the live edge: history is only sent when
                                     // the client asks for it with "send logs". (Replaying
                                     // from id 0 used to stream the whole history.)
-                                    console_rx = registry.subscribe_console(server_id);
+                                    console_rx = Some(registry.subscribe_console(server_id));
                                     last_id = registry.latest_console_id(server_id);
                                 }
                                 Err(error) => {

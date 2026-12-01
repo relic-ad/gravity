@@ -19,7 +19,9 @@ use crate::server_registry::{ManagedServerRecord, ManagedServerWorkflow, Managed
 
 /// Tracks per-workflow state between ticks.
 struct WorkflowState {
-    last_run: u64,
+    /// workflow_id -> when the daemon first saw it. A schedule trigger waits a
+    /// full interval from here before its first run.
+    first_seen: HashMap<u64, u64>,
     last_server_status: Option<String>,
     cooldowns: HashMap<u64, u64>, // workflow_id -> last_trigger_time
 }
@@ -89,7 +91,7 @@ impl WorkflowService {
 
                         let state = Arc::clone(states.entry(server.id).or_insert_with(|| {
                             Arc::new(Mutex::new(WorkflowState {
-                                last_run: 0,
+                                first_seen: HashMap::new(),
                                 last_server_status: Some(server.status.clone()),
                                 cooldowns: HashMap::new(),
                             }))
@@ -355,9 +357,10 @@ async fn evaluate_workflow(
     // Check if any trigger fires
     let mut triggered = false;
     let now = WorkflowState::now_secs();
+    state.first_seen.entry(workflow.id).or_insert(now);
 
     for trigger in &triggers {
-        if check_trigger(trigger, server, state, now)? {
+        if check_trigger(trigger, workflow.id, server, state, now)? {
             triggered = true;
             break;
         }
@@ -413,28 +416,13 @@ async fn evaluate_workflow(
 
 fn check_trigger(
     trigger: &ManagedServerWorkflowStep,
+    workflow_id: u64,
     server: &ManagedServerRecord,
     state: &WorkflowState,
     now: u64,
 ) -> Result<bool> {
     match trigger.kind.as_str() {
-        "schedule" => {
-            let interval_mins: u64 = trigger
-                .config
-                .get("interval")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
-            if interval_mins == 0 {
-                return Ok(false);
-            }
-            let interval_secs = interval_mins * 60;
-            let last = state.last_run;
-            if now - last >= interval_secs {
-                Ok(true)
-            } else {
-                Ok(false)
-            }
-        }
+        "schedule" => Ok(schedule_due(trigger, workflow_id, state, now)),
         "state_change" => {
             let target = trigger.config.get("target_state").map(|s| s.as_str()).unwrap_or("");
             let prev = state.last_server_status.as_deref().unwrap_or("");
@@ -462,6 +450,34 @@ fn check_trigger(
         }
         _ => Ok(false),
     }
+}
+
+/// Whether a schedule trigger is due: a full interval has passed since the
+/// workflow last ran (any trigger) or, before its first run, since the daemon
+/// first saw it.
+fn schedule_due(
+    trigger: &ManagedServerWorkflowStep,
+    workflow_id: u64,
+    state: &WorkflowState,
+    now: u64,
+) -> bool {
+    let interval_mins: u64 = trigger
+        .config
+        .get("interval")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if interval_mins == 0 {
+        return false;
+    }
+
+    let last = state
+        .cooldowns
+        .get(&workflow_id)
+        .or_else(|| state.first_seen.get(&workflow_id))
+        .copied()
+        .unwrap_or(now);
+
+    now.saturating_sub(last) >= interval_mins.saturating_mul(60)
 }
 
 fn check_condition(
@@ -651,6 +667,35 @@ async fn execute_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schedule_triggers_fire_once_per_interval() {
+        let trigger = ManagedServerWorkflowStep {
+            id: "t".to_string(),
+            step_type: "trigger".to_string(),
+            kind: "schedule".to_string(),
+            config: [("interval".to_string(), "10".to_string())].into(),
+        };
+        let mut state = WorkflowState {
+            first_seen: HashMap::from([(7, 1_000)]),
+            last_server_status: None,
+            cooldowns: HashMap::new(),
+        };
+
+        // Not before a full interval since the workflow was first seen.
+        assert!(!schedule_due(&trigger, 7, &state, 1_005));
+        assert!(!schedule_due(&trigger, 7, &state, 1_599));
+        assert!(schedule_due(&trigger, 7, &state, 1_600));
+
+        // After running, the next tick (5s later) must not fire again.
+        state.cooldowns.insert(7, 1_600);
+        assert!(!schedule_due(&trigger, 7, &state, 1_605));
+        assert!(!schedule_due(&trigger, 7, &state, 2_199));
+        assert!(schedule_due(&trigger, 7, &state, 2_200));
+
+        // Unknown workflow: waits a full interval rather than firing.
+        assert!(!schedule_due(&trigger, 8, &state, 5_000));
+    }
 
     #[tokio::test]
     async fn a_stalled_server_does_not_block_others_or_pile_up() {

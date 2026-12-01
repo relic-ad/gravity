@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
@@ -519,9 +520,26 @@ impl ApiService {
     }
 }
 
-fn start_server(spec: ListenerSpec, state: ApiState) -> Result<RunningServer> {
-    let handle = Handle::new();
-    let app = Router::new()
+/// Maximum request body size buffered by JSON/API extractors after auth.
+/// Covers 2 MiB editor writes (with JSON escaping overhead) and server sync payloads.
+const MAX_API_JSON_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Rejects unauthenticated daemon HTTP requests before body extractors (`Json<T>`)
+/// can buffer or parse the request body.
+async fn require_bearer_auth(
+    State(state): State<ApiState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let config = state.config_rx.borrow().clone();
+    if let Err(error) = authorize_request(&config, request.headers()) {
+        return error.into_response();
+    }
+    next.run(request).await
+}
+
+fn build_router(state: ApiState) -> Router {
+    let authenticated_routes = Router::new()
         .route("/api/daemon/configuration/sync", post(sync_configuration))
         .route("/api/daemon/servers/sync", post(sync_server))
         .route("/api/daemon/servers/{server_id}", delete(delete_server))
@@ -565,19 +583,37 @@ fn start_server(spec: ListenerSpec, state: ApiState) -> Result<RunningServer> {
         )
         .route(
             "/api/daemon/servers/{server_id}/files/upload",
-            post(upload_server_file),
+            // `upload_server_file` streams `axum::body::Body` directly to disk and
+            // enforces `MAX_UPLOAD_BYTES` + disk quota in `stream_body_to_file`.
+            post(upload_server_file).layer(DefaultBodyLimit::disable()),
         )
         .route("/api/daemon/servers/{server_id}/power", post(power_server))
         .route("/api/daemon/servers/{server_id}/backups", post(handle_backup))
         .route("/api/daemon/servers/{server_id}/transfer", post(handle_transfer))
-        .route("/api/daemon/servers/{server_id}/backups/{backup_uuid}/download", get(download_backup))
+        .route(
+            "/api/daemon/servers/{server_id}/backups/{backup_uuid}/download",
+            get(download_backup),
+        )
         .route(
             "/api/daemon/servers/{server_id}/install-log",
             get(download_install_log),
         )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_bearer_auth,
+        ));
+
+    Router::new()
+        .merge(authenticated_routes)
+        // WebSocket upgrades authenticate inside WS frames (`authorize_ws`), not via Bearer header.
         .route("/api/daemon/servers/{server_id}/ws", get(server_ws))
-        .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024 * 1100)) // 1.1 GB (backup uploads + overhead)
-        .with_state(state);
+        .layer(DefaultBodyLimit::max(MAX_API_JSON_BODY_BYTES))
+        .with_state(state)
+}
+
+fn start_server(spec: ListenerSpec, state: ApiState) -> Result<RunningServer> {
+    let handle = Handle::new();
+    let app = build_router(state);
     let server_handle = handle.clone();
     let server_spec = spec.clone();
 
@@ -3615,5 +3651,189 @@ public class Run {
         let parsed: Value = serde_json::from_str(actual).expect("valid websocket json");
 
         assert_eq!(parsed, expected);
+    }
+
+    async fn spawn_api_test_server(
+        registry: &ServerRegistry,
+        config: &DaemonConfig,
+    ) -> std::net::SocketAddr {
+        let (config_tx, config_rx) = watch::channel(config.clone());
+        let state = ApiState {
+            config_rx,
+            config_tx,
+            server_registry: registry.clone(),
+        };
+        let router = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        address
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_requests_are_rejected_before_json_body_parsing_or_buffering() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let directory = tempdir().unwrap();
+        let registry = ServerRegistry::new(directory.path().join("registry.db"));
+        registry.initialize().unwrap();
+        let config = ws_test_config(1);
+        let address = spawn_api_test_server(&registry, &config).await;
+        let client = reqwest::Client::new();
+        let sync_url = format!("http://{address}/api/daemon/servers/sync");
+
+        // Missing Authorization header + invalid JSON must fail with 401 (not 400 from Json<T>).
+        let missing_auth = client
+            .post(&sync_url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body("{not valid json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_auth.status(), StatusCode::UNAUTHORIZED);
+
+        // Invalid Bearer token + oversized body (> MAX_API_JSON_BODY_BYTES) must fail with 401
+        // before Json<T> buffers or checks the body limit (which would otherwise return 413).
+        let oversized_body = vec![b' '; MAX_API_JSON_BODY_BYTES + 1024];
+        let invalid_auth = client
+            .post(&sync_url)
+            .bearer_auth("wrong-token")
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(oversized_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid_auth.status(), StatusCode::UNAUTHORIZED);
+
+        // Declared 1.1 GB Content-Length with invalid token must immediately reject with 401
+        // without waiting for or buffering the body.
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let raw_request = concat!(
+            "POST /api/daemon/servers/sync HTTP/1.1\r\n",
+            "Host: localhost\r\n",
+            "Authorization: Bearer wrong-token\r\n",
+            "Content-Type: application/json\r\n",
+            "Content-Length: 1153433600\r\n",
+            "Connection: close\r\n\r\n",
+            "{\"partial\":"
+        );
+        stream.write_all(raw_request.as_bytes()).await.unwrap();
+        let mut response_buf = vec![0u8; 4096];
+        let read = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut response_buf))
+            .await
+            .expect("server should reject unauthenticated huge request immediately")
+            .unwrap();
+        let response_text = String::from_utf8_lossy(&response_buf[..read]);
+        assert!(
+            response_text.starts_with("HTTP/1.1 401 Unauthorized"),
+            "unexpected response: {response_text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_json_payload_on_regular_endpoints_returns_413() {
+        let directory = tempdir().unwrap();
+        let registry = ServerRegistry::new(directory.path().join("registry.db"));
+        registry.initialize().unwrap();
+        let config = ws_test_config(1);
+        let address = spawn_api_test_server(&registry, &config).await;
+        let client = reqwest::Client::new();
+
+        let padding = "x".repeat(MAX_API_JSON_BODY_BYTES + 1024);
+        let oversized_json = format!(r#"{{"uuid":"{}","pad":"{padding}"}}"#, config.daemon.uuid);
+
+        let sync_response = client
+            .post(format!("http://{address}/api/daemon/servers/sync"))
+            .bearer_auth("ws-secret")
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(oversized_json.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sync_response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let write_response = client
+            .put(format!("http://{address}/api/daemon/servers/1/files/contents"))
+            .bearer_auth("ws-secret")
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(oversized_json)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(write_response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn upload_route_allows_streaming_past_json_body_limit() {
+        let directory = tempdir().unwrap();
+        let registry = ServerRegistry::new(directory.path().join("registry.db"));
+        registry.initialize().unwrap();
+
+        let mut server = sample_managed_server();
+        server.id = 987_654_321;
+        registry.upsert_server(&server).unwrap();
+
+        let volume_path = resolve_volume_path(&server).unwrap();
+        let _ = std::fs::remove_dir_all(&volume_path);
+
+        let config = ws_test_config(server.node_id);
+        let address = spawn_api_test_server(&registry, &config).await;
+        let client = reqwest::Client::new();
+
+        let payload_len = MAX_API_JSON_BODY_BYTES + 1024;
+        let upload_url = format!(
+            "http://{address}/api/daemon/servers/{}/files/upload?uuid={}&panel_version=1.0.0-alpha2&protocol_version={PROTOCOL_VERSION}&name=large.bin",
+            server.id, config.daemon.uuid
+        );
+        let response = client
+            .post(upload_url)
+            .bearer_auth("ws-secret")
+            .body(vec![b'a'; payload_len])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            std::fs::metadata(volume_path.join("large.bin")).unwrap().len(),
+            payload_len as u64
+        );
+
+        let _ = std::fs::remove_dir_all(&volume_path);
+    }
+
+    #[tokio::test]
+    async fn websocket_route_allows_http_upgrade_without_bearer_header() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let directory = tempdir().unwrap();
+        let registry = ServerRegistry::new(directory.path().join("registry.db"));
+        registry.initialize().unwrap();
+        let server = sample_managed_server();
+        registry.upsert_server(&server).unwrap();
+
+        let config = ws_test_config(server.node_id);
+        let address = spawn_api_test_server(&registry, &config).await;
+
+        let url = format!(
+            "ws://{address}/api/daemon/servers/{}/ws?uuid={}&panel_version=1.0.0-alpha2&protocol_version={PROTOCOL_VERSION}",
+            server.id, config.daemon.uuid
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        socket
+            .send(Message::Text(
+                json!({"event": "auth", "args": [ws_token(&config, server.id)]})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+        let (event, _) = next_ws_event(&mut socket, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(event, "auth success");
+        let _ = socket.close(None).await;
     }
 }

@@ -97,9 +97,10 @@ struct SftpServerInstance {
 impl SshServer for SftpServerInstance {
     type Handler = SftpSession;
 
-    fn new_client(&mut self, _peer_addr: Option<std::net::SocketAddr>) -> Self::Handler {
+    fn new_client(&mut self, peer_addr: Option<std::net::SocketAddr>) -> Self::Handler {
         SftpSession {
             config: self.config.clone(),
+            peer_ip: peer_addr.map(|address| address.ip().to_canonical()),
             server_id: None,
             permissions: SftpPermissions::default(),
             session_slot: None,
@@ -116,6 +117,8 @@ impl SshServer for SftpServerInstance {
 
 struct SftpSession {
     config: DaemonConfig,
+    /// Address of the SSH client, sent to the panel for brute-force throttling.
+    peer_ip: Option<std::net::IpAddr>,
     server_id: Option<u64>,
     permissions: SftpPermissions,
     session_slot: Option<SessionSlot>,
@@ -300,10 +303,13 @@ fn permission_denied() -> std::io::Error {
     )
 }
 
+/// Asks the panel to authenticate an SFTP login. Any non-2xx response is a
+/// failure; the panel's message is deliberately not interpreted.
 async fn authenticate_sftp(
     config: &DaemonConfig,
     username: &str,
     password: &str,
+    remote_ip: Option<std::net::IpAddr>,
 ) -> Result<SftpAuthResponse> {
     let panel_url = config.panel.url.trim_end_matches('/');
     let daemon_secret = config
@@ -316,10 +322,7 @@ async fn authenticate_sftp(
     let response = client
         .post(format!("{panel_url}/api/daemon/sftp/auth"))
         .bearer_auth(daemon_secret)
-        .json(&serde_json::json!({
-            "username": username,
-            "password": password,
-        }))
+        .json(&sftp_auth_body(username, password, remote_ip))
         .timeout(Duration::from_secs(10))
         .send()
         .await
@@ -333,6 +336,23 @@ async fn authenticate_sftp(
         .json::<SftpAuthResponse>()
         .await
         .context("invalid auth response from panel")
+}
+
+fn sftp_auth_body(
+    username: &str,
+    password: &str,
+    remote_ip: Option<std::net::IpAddr>,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "username": username,
+        "password": password,
+    });
+
+    if let Some(ip) = remote_ip {
+        body["remote_ip"] = serde_json::Value::String(ip.to_string());
+    }
+
+    body
 }
 
 // SFTP packet type constants
@@ -849,7 +869,7 @@ impl Handler for SftpSession {
         user: &str,
         password: &str,
     ) -> std::result::Result<Auth, Self::Error> {
-        match authenticate_sftp(&self.config, user, password).await {
+        match authenticate_sftp(&self.config, user, password, self.peer_ip).await {
             Ok(auth) => {
                 // Release a slot held from an earlier login on this connection first.
                 self.session_slot = None;
@@ -1051,6 +1071,7 @@ mod tests {
     fn test_session(root: &Path) -> SftpSession {
         SftpSession {
             config: DaemonConfig::load().unwrap(),
+            peer_ip: None,
             server_id: Some(104),
             permissions: SftpPermissions(vec!["*".to_string()]),
             session_slot: None,
@@ -1104,31 +1125,39 @@ mod tests {
         .2
     }
 
-    #[tokio::test]
-    async fn authenticate_sftp_uses_daemon_secret_bearer_token() {
-        let captured_auth: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let captured_clone = Arc::clone(&captured_auth);
+    type Captured = Arc<Mutex<Option<(String, serde_json::Value)>>>;
 
+    async fn spawn_auth_panel(status: axum::http::StatusCode) -> (String, Captured) {
+        let captured: Captured = Arc::new(Mutex::new(None));
         let app = Router::new()
             .route(
                 "/api/daemon/sftp/auth",
                 post(
-                    |State(state): State<Arc<Mutex<Option<String>>>>, headers: HeaderMap| async move {
+                    move |State(state): State<Captured>,
+                          headers: HeaderMap,
+                          Json(body): Json<serde_json::Value>| async move {
                         let auth = headers
                             .get(axum::http::header::AUTHORIZATION)
                             .and_then(|v| v.to_str().ok())
                             .unwrap_or("")
                             .to_string();
-                        *state.lock().unwrap() = Some(auth);
-                        Json(serde_json::json!({
-                            "server_id": 104,
-                            "user_id": 180,
-                            "permissions": ["file.sftp"]
-                        }))
+                        *state.lock().unwrap() = Some((auth, body));
+                        if status.is_success() {
+                            (
+                                status,
+                                Json(serde_json::json!({
+                                    "server_id": 104,
+                                    "user_id": 180,
+                                    "permissions": ["file.sftp"]
+                                })),
+                            )
+                        } else {
+                            (status, Json(serde_json::json!({"message": "Invalid credentials."})))
+                        }
                     },
                 ),
             )
-            .with_state(captured_clone);
+            .with_state(Arc::clone(&captured));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1136,21 +1165,58 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
+        (format!("http://{addr}"), captured)
+    }
+
+    fn auth_config(url: String) -> DaemonConfig {
         let mut config = DaemonConfig::load().unwrap();
-        config.panel.url = format!("http://{addr}");
+        config.panel.url = url;
         config.panel.daemon_secret = Some("expected-daemon-secret".to_string());
         config.panel.daemon_callback_token = Some("wrong-callback-token".to_string());
+        config
+    }
 
-        let auth = authenticate_sftp(&config, "player@example.com.104", "pw")
+    #[tokio::test]
+    async fn authenticate_sftp_uses_daemon_secret_bearer_token_and_sends_remote_ip() {
+        let (url, captured) = spawn_auth_panel(axum::http::StatusCode::OK).await;
+        let config = auth_config(url);
+        let peer: std::net::IpAddr = "203.0.113.9".parse().unwrap();
+
+        let auth = authenticate_sftp(&config, "player@example.com.104", "pw", Some(peer))
             .await
             .unwrap();
 
         assert_eq!(auth.server_id, 104);
         assert_eq!(auth.user_id, 180);
+        let (header, body) = captured.lock().unwrap().clone().unwrap();
+        assert_eq!(header, "Bearer expected-daemon-secret");
         assert_eq!(
-            captured_auth.lock().unwrap().as_deref(),
-            Some("Bearer expected-daemon-secret")
+            body,
+            serde_json::json!({
+                "username": "player@example.com.104",
+                "password": "pw",
+                "remote_ip": "203.0.113.9",
+            })
         );
+
+        // IPv4-mapped IPv6 peers are reported as plain IPv4, without a port.
+        let mapped: std::net::SocketAddr = "[::ffff:198.51.100.7]:50022".parse().unwrap();
+        assert_eq!(mapped.ip().to_canonical().to_string(), "198.51.100.7");
+        assert!(sftp_auth_body("u", "p", None).get("remote_ip").is_none());
+    }
+
+    #[tokio::test]
+    async fn authenticate_sftp_treats_any_non_success_status_as_failure() {
+        for status in [
+            axum::http::StatusCode::FORBIDDEN,
+            axum::http::StatusCode::UNAUTHORIZED,
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            let (url, _) = spawn_auth_panel(status).await;
+            let config = auth_config(url);
+            assert!(authenticate_sftp(&config, "u", "p", None).await.is_err());
+        }
     }
 
     #[test]

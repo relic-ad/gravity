@@ -445,11 +445,24 @@ struct PendingDirectory {
 }
 
 fn unpack_tar_gz(reader: impl Read, staging: &Dir, limit: u64) -> Result<u64> {
+    unpack_tar_gz_cancellable(reader, staging, limit, None)
+}
+
+pub(super) fn unpack_tar_gz_cancellable(
+    reader: impl Read,
+    staging: &Dir,
+    limit: u64,
+    cancel_token: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<u64> {
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(reader));
     let mut allowance = Allowance::new(limit);
     let mut directories = Vec::new();
 
     for entry in archive.entries().context("The backup could not be read.")? {
+        if cancel_token.is_some_and(|token| token.is_cancelled()) {
+            bail!("Transfer was cancelled.");
+        }
+
         let mut entry = entry.context("The backup could not be read.")?;
         let path = entry.path().context("The backup could not be read.")?.into_owned();
         let components = tar_member_components(&path)?;
@@ -512,6 +525,16 @@ fn unpack_tar_gz(reader: impl Read, staging: &Dir, limit: u64) -> Result<u64> {
             )
             .with_context(|| format!("failed to restore {display}"))?;
 
+        let mut check_and_consume = |bytes: u64| -> std::io::Result<()> {
+            if cancel_token.is_some_and(|token| token.is_cancelled()) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "Transfer was cancelled.",
+                ));
+            }
+            allowance.consume(bytes)
+        };
+
         if kind.is_hard_link() {
             // Copied rather than linked; the source is resolved inside the
             // staging directory only.
@@ -524,10 +547,10 @@ fn unpack_tar_gz(reader: impl Read, staging: &Dir, limit: u64) -> Result<u64> {
                 .parent_of(&path_of(&link_components))
                 .and_then(|(directory, file)| directory.open_file(&file, OpenMode::read()))
                 .with_context(|| format!("failed to restore {display}"))?;
-            volume_fs::copy_counted(&mut source, &mut target, &mut |bytes| allowance.consume(bytes))
+            volume_fs::copy_counted(&mut source, &mut target, &mut check_and_consume)
                 .map_err(|error| quota_or(error, &display))?;
         } else if kind.is_file() || kind == tar::EntryType::Continuous {
-            volume_fs::copy_counted(&mut entry, &mut target, &mut |bytes| allowance.consume(bytes))
+            volume_fs::copy_counted(&mut entry, &mut target, &mut check_and_consume)
                 .map_err(|error| quota_or(error, &display))?;
         } else {
             // Devices, FIFOs and other special members are not restored.

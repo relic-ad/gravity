@@ -896,6 +896,7 @@ mod tests {
             config_rx,
             config_tx,
             server_registry: registry.clone(),
+            transfers: super::super::transfers::TransferManager::new(),
         };
         let router = axum::Router::new()
             .route("/api/daemon/servers/{server_id}/ws", axum::routing::get(server_ws))

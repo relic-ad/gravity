@@ -54,6 +54,7 @@ impl DaemonApp {
         let (config_updates, config_rx) = watch::channel(self.config.clone());
         let server_registry = ServerRegistry::new_default()?;
         server_registry.initialize()?;
+        crate::api::cleanup_orphaned_transfers();
 
         info!(db_path = %server_registry.db_path().display(), "server registry initialized");
 

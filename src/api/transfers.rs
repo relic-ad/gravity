@@ -1,0 +1,2857 @@
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::fs::OpenOptions;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::Json;
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use futures_util::StreamExt;
+use ring::digest::{Context as DigestContext, SHA256};
+use serde::Deserialize;
+use tokio::io::AsyncWriteExt;
+use tokio_util::io::ReaderStream;
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+
+use crate::config::{DaemonConfig, managed_server_volume_path, project_root};
+use crate::configuration::PROTOCOL_VERSION;
+use crate::docker::DockerOutput;
+use crate::quota::QUOTA_EXCEEDED_MESSAGE;
+use crate::server_registry::{ManagedServerRecord, ServerRegistry};
+use crate::volume_fs::{self, Dir, EntryKind, MAX_TREE_DEPTH, OpenMode, STAGING_DIR_NAME, StagingDir};
+
+use super::backups::unpack_tar_gz_cancellable;
+use super::{
+    ApiErrorResponse, ApiState, ApiSuccessResponse, ServerPayload, authorize_request,
+    build_managed_server_from_payload, constant_time_eq, container_is_running,
+    ensure_compatible_request, error_response, internal_error, load_managed_server,
+    remove_runtime_and_install_containers, send_command_to_server,
+};
+
+const DEFAULT_TOKEN_TTL_SECONDS: u64 = 3600;
+const MAX_TOKEN_TTL_SECONDS: u64 = 86_400;
+const MIN_TRANSFER_TOKEN_LEN: usize = 32;
+const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+const TRANSFER_HTTP_TIMEOUT: Duration = Duration::from_secs(7200);
+const TRANSFER_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+static GLOBAL_TRANSFER_MANAGER: LazyLock<TransferManager> = LazyLock::new(TransferManager::new);
+
+#[derive(Clone, Default)]
+pub struct TransferManager {
+    inner: Arc<Mutex<TransferState>>,
+    #[cfg(test)]
+    root_override: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct TransferState {
+    outbound: HashMap<u64, OutboundTransfer>,
+    incoming: HashMap<u64, IncomingTransfer>,
+}
+
+enum OutboundPhase {
+    Archiving,
+    Ready {
+        archive_path: PathBuf,
+        archive_size: u64,
+        archive_sha256: String,
+    },
+    Pushing {
+        archive_path: PathBuf,
+    },
+}
+
+struct OutboundTransfer {
+    server_id: u64,
+    cancel_token: CancellationToken,
+    phase: OutboundPhase,
+}
+
+struct IncomingTransfer {
+    server_id: u64,
+    token_hash: [u8; 32],
+    token_used: bool,
+    expires_at: Instant,
+    expected_size: u64,
+    archive_sha256: String,
+    server_record: ManagedServerRecord,
+    cancel_token: CancellationToken,
+    in_flight: bool,
+    registered_in_registry: bool,
+    volume_path: PathBuf,
+}
+
+struct ReadyOutbound {
+    archive_path: PathBuf,
+    archive_size: u64,
+    archive_sha256: String,
+    cancel_token: CancellationToken,
+}
+
+struct ClaimedIncoming {
+    expected_size: u64,
+    archive_sha256: String,
+    server_record: ManagedServerRecord,
+    cancel_token: CancellationToken,
+    volume_path: PathBuf,
+}
+
+struct CancelPlan {
+    outbound_archive: Option<PathBuf>,
+    removed_incoming_volume: Option<PathBuf>,
+    should_delete_incoming_registry: bool,
+}
+
+impl TransferManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn shared() -> Self {
+        GLOBAL_TRANSFER_MANAGER.clone()
+    }
+
+    #[cfg(test)]
+    pub fn with_root(root: PathBuf) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(TransferState::default())),
+            root_override: Some(root),
+        }
+    }
+
+    fn volume_path_for(&self, server_id: u64) -> Result<PathBuf> {
+        #[cfg(test)]
+        if let Some(root) = &self.root_override {
+            return Ok(root.join("volumes").join(server_id.to_string()));
+        }
+        managed_server_volume_path(server_id)
+    }
+
+    fn transfers_dir(&self) -> Result<PathBuf> {
+        #[cfg(test)]
+        if let Some(root) = &self.root_override {
+            return Ok(root.join("transfers"));
+        }
+        Ok(project_root()?.join("transfers"))
+    }
+
+    pub fn has_active_server_transfer(&self, server_id: u64) -> bool {
+        let state = self.lock();
+        state
+            .outbound
+            .values()
+            .any(|entry| entry.server_id == server_id && !entry.cancel_token.is_cancelled())
+            || state
+                .incoming
+                .values()
+                .any(|entry| entry.server_id == server_id && entry.in_flight)
+    }
+
+    /// Marks any unfinalized incoming transfers for `server_id` as finalized so
+    /// a late `cancel` cannot delete a live synced server.
+    pub fn mark_server_finalized(&self, server_id: u64) {
+        let mut state = self.lock();
+        state
+            .incoming
+            .retain(|_, entry| entry.server_id != server_id || entry.in_flight);
+    }
+
+    fn begin_outbound_archive(
+        &self,
+        server_id: u64,
+        transfer_id: u64,
+    ) -> std::result::Result<CancellationToken, (StatusCode, String)> {
+        let mut guard = self.lock();
+        if guard
+            .outbound
+            .values()
+            .any(|entry| entry.server_id == server_id && !entry.cancel_token.is_cancelled())
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "A transfer is already in progress for this server.".to_string(),
+            ));
+        }
+
+        let cancel_token = CancellationToken::new();
+        guard.outbound.insert(
+            transfer_id,
+            OutboundTransfer {
+                server_id,
+                cancel_token: cancel_token.clone(),
+                phase: OutboundPhase::Archiving,
+            },
+        );
+        Ok(cancel_token)
+    }
+
+    fn mark_outbound_ready(
+        &self,
+        transfer_id: u64,
+        archive_path: PathBuf,
+        archive_size: u64,
+        archive_sha256: String,
+    ) -> bool {
+        let mut guard = self.lock();
+        let Some(entry) = guard.outbound.get_mut(&transfer_id) else {
+            return false;
+        };
+        if entry.cancel_token.is_cancelled() {
+            return false;
+        }
+        entry.phase = OutboundPhase::Ready {
+            archive_path,
+            archive_size,
+            archive_sha256,
+        };
+        true
+    }
+
+    fn begin_outbound_push(
+        &self,
+        server_id: u64,
+        transfer_id: u64,
+    ) -> std::result::Result<ReadyOutbound, (StatusCode, String)> {
+        let mut guard = self.lock();
+        let entry = guard.outbound.get_mut(&transfer_id).ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                "No archived transfer found for this transfer ID.".to_string(),
+            )
+        })?;
+
+        if entry.server_id != server_id {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Transfer ID does not belong to this server.".to_string(),
+            ));
+        }
+
+        if entry.cancel_token.is_cancelled() {
+            return Err((
+                StatusCode::CONFLICT,
+                "Transfer has already been cancelled.".to_string(),
+            ));
+        }
+
+        let (archive_path, archive_size, archive_sha256) = match &entry.phase {
+            OutboundPhase::Ready {
+                archive_path,
+                archive_size,
+                archive_sha256,
+            } => (
+                archive_path.clone(),
+                *archive_size,
+                archive_sha256.clone(),
+            ),
+            OutboundPhase::Archiving => {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "Transfer archive is still being created.".to_string(),
+                ));
+            }
+            OutboundPhase::Pushing { .. } => {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "Transfer push is already in progress.".to_string(),
+                ));
+            }
+        };
+
+        entry.phase = OutboundPhase::Pushing {
+            archive_path: archive_path.clone(),
+        };
+
+        Ok(ReadyOutbound {
+            archive_path,
+            archive_size,
+            archive_sha256,
+            cancel_token: entry.cancel_token.clone(),
+        })
+    }
+
+    fn remove_outbound(&self, transfer_id: u64) {
+        self.lock().outbound.remove(&transfer_id);
+    }
+
+    fn register_incoming(
+        &self,
+        transfer_id: u64,
+        incoming: IncomingTransfer,
+    ) -> std::result::Result<(), (StatusCode, String)> {
+        let mut guard = self.lock();
+        let now = Instant::now();
+        guard.incoming.retain(|_, entry| {
+            entry.in_flight || entry.registered_in_registry || entry.expires_at > now
+        });
+
+        if guard
+            .incoming
+            .values()
+            .any(|entry| entry.server_id == incoming.server_id && !entry.cancel_token.is_cancelled())
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "An incoming transfer is already prepared for this server.".to_string(),
+            ));
+        }
+
+        guard.incoming.insert(transfer_id, incoming);
+        Ok(())
+    }
+
+    fn authenticate_and_claim_incoming(
+        &self,
+        server_id: u64,
+        transfer_id: u64,
+        provided_hash: &[u8; 32],
+        now: Instant,
+    ) -> Option<ClaimedIncoming> {
+        let mut guard = self.lock();
+        let entry = guard.incoming.get_mut(&transfer_id)?;
+        let token_matches = constant_time_eq(provided_hash, &entry.token_hash);
+
+        if entry.server_id != server_id
+            || entry.cancel_token.is_cancelled()
+            || entry.expires_at < now
+            || entry.token_used
+            || !token_matches
+        {
+            return None;
+        }
+
+        // Single-use token: mark consumed immediately once authenticated.
+        entry.token_used = true;
+        entry.in_flight = true;
+
+        Some(ClaimedIncoming {
+            expected_size: entry.expected_size,
+            archive_sha256: entry.archive_sha256.clone(),
+            server_record: entry.server_record.clone(),
+            cancel_token: entry.cancel_token.clone(),
+            volume_path: entry.volume_path.clone(),
+        })
+    }
+
+    fn mark_incoming_registered(
+        &self,
+        transfer_id: u64,
+        cancel_token: &CancellationToken,
+    ) -> bool {
+        let mut guard = self.lock();
+        if cancel_token.is_cancelled() {
+            return false;
+        }
+        let Some(entry) = guard.incoming.get_mut(&transfer_id) else {
+            return false;
+        };
+        entry.registered_in_registry = true;
+        entry.in_flight = false;
+        true
+    }
+
+    fn finish_incoming_failure(&self, transfer_id: u64) {
+        let mut guard = self.lock();
+        if let Some(entry) = guard.incoming.get_mut(&transfer_id) {
+            entry.in_flight = false;
+            if !entry.registered_in_registry {
+                guard.incoming.remove(&transfer_id);
+            }
+        }
+    }
+
+    fn cancel(&self, server_id: u64, transfer_id: u64) -> CancelPlan {
+        let mut guard = self.lock();
+        let mut plan = CancelPlan {
+            outbound_archive: None,
+            removed_incoming_volume: None,
+            should_delete_incoming_registry: false,
+        };
+
+        if let Some(outbound) = guard.outbound.remove(&transfer_id) {
+            if outbound.server_id == server_id {
+                outbound.cancel_token.cancel();
+                match outbound.phase {
+                    OutboundPhase::Ready { archive_path, .. }
+                    | OutboundPhase::Pushing { archive_path } => {
+                        plan.outbound_archive = Some(archive_path);
+                    }
+                    OutboundPhase::Archiving => {}
+                }
+            } else {
+                guard.outbound.insert(transfer_id, outbound);
+            }
+        }
+
+        if let Some(incoming) = guard.incoming.remove(&transfer_id) {
+            if incoming.server_id == server_id {
+                incoming.cancel_token.cancel();
+                if incoming.registered_in_registry {
+                    plan.should_delete_incoming_registry = true;
+                    plan.removed_incoming_volume = Some(incoming.volume_path.clone());
+                }
+            } else {
+                guard.incoming.insert(transfer_id, incoming);
+            }
+        }
+
+        plan
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, TransferState> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+pub fn has_active_transfer(server_id: u64) -> bool {
+    TransferManager::shared().has_active_server_transfer(server_id)
+}
+
+/// Removes orphaned transfer archives, temporary archive files, and stale
+/// staging directories left behind by a previous daemon crash or restart.
+pub fn cleanup_orphaned_transfers() {
+    let Ok(root) = project_root() else {
+        return;
+    };
+    cleanup_orphaned_transfers_in(&root);
+}
+
+pub(super) fn cleanup_orphaned_transfers_in(root: &Path) {
+    let transfers_dir = root.join("transfers");
+    if transfers_dir.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&transfers_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    let _ = volume_fs::remove_dir_tree(&path);
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+
+    let staging_root = root.join("volumes").join(STAGING_DIR_NAME);
+    if staging_root.is_dir() {
+        if let Ok(dir) = Dir::open(&staging_root) {
+            if let Ok(entries) = dir.entries() {
+                for (name, _) in entries {
+                    let _ = dir.remove_tree(&name);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TransferEnvelope {
+    transfer_id: u64,
+    #[allow(dead_code)]
+    panel_version: String,
+    protocol_version: u32,
+    uuid: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum TransferAction {
+    Archive,
+    Prepare(PrepareTransferPayload),
+    Push(PushTransferPayload),
+    Cancel,
+}
+
+#[derive(Debug, Deserialize)]
+struct PrepareTransferPayload {
+    transfer_token: String,
+    #[serde(default)]
+    token_ttl_seconds: Option<u64>,
+    expected_size: u64,
+    archive_sha256: String,
+    server: ServerPayload,
+}
+
+#[derive(Debug, Deserialize)]
+struct PushTransferPayload {
+    transfer_token: String,
+    target_url: String,
+    target_protocol_version: u32,
+}
+
+pub(super) async fn handle_transfer(
+    AxumPath(server_id): AxumPath<u64>,
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(raw): Json<serde_json::Value>,
+) -> std::result::Result<Json<ApiSuccessResponse>, (StatusCode, Json<ApiErrorResponse>)> {
+    let config = state.config_rx.borrow().clone();
+    authorize_request(&config, &headers)?;
+
+    let envelope: TransferEnvelope = serde_json::from_value(raw.clone()).map_err(|error| {
+        error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("Invalid transfer request payload: {error}"),
+        )
+    })?;
+    ensure_compatible_request(&config, &envelope.uuid, envelope.protocol_version)?;
+
+    let action: TransferAction = serde_json::from_value(raw).map_err(|error| {
+        error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("Invalid transfer action payload: {error}"),
+        )
+    })?;
+
+    match action {
+        TransferAction::Archive => {
+            handle_archive_action(server_id, state, config, envelope.transfer_id).await
+        }
+        TransferAction::Prepare(payload) => {
+            handle_prepare_action(server_id, state, config, envelope.transfer_id, payload).await
+        }
+        TransferAction::Push(payload) => {
+            handle_push_action(server_id, state, config, envelope.transfer_id, payload).await
+        }
+        TransferAction::Cancel => {
+            handle_cancel_action(server_id, state, envelope.transfer_id).await
+        }
+    }
+}
+
+struct ArchiveTaskParams {
+    registry: ServerRegistry,
+    transfers: TransferManager,
+    config: DaemonConfig,
+    server: ManagedServerRecord,
+    previous_status: String,
+    transfer_id: u64,
+    volume_path: PathBuf,
+    transfers_dir: PathBuf,
+    cancel_token: CancellationToken,
+}
+
+async fn handle_archive_action(
+    server_id: u64,
+    state: ApiState,
+    config: DaemonConfig,
+    transfer_id: u64,
+) -> std::result::Result<Json<ApiSuccessResponse>, (StatusCode, Json<ApiErrorResponse>)> {
+    let server = load_managed_server(&state.server_registry, &config, server_id)?;
+    let volume_path = state
+        .transfers
+        .volume_path_for(server_id)
+        .map_err(internal_error)?;
+    let transfers_dir = state.transfers.transfers_dir().map_err(internal_error)?;
+
+    let cancel_token = state
+        .transfers
+        .begin_outbound_archive(server_id, transfer_id)
+        .map_err(|(status, message)| error_response(status, message))?;
+
+    let previous_status = server.status.clone();
+    if let Err(error) = state
+        .server_registry
+        .set_server_runtime(server_id, "transferring", None, None)
+    {
+        state.transfers.remove_outbound(transfer_id);
+        return Err(internal_error(error));
+    }
+
+    info!(server_id, transfer_id, "starting transfer archive");
+    let _ = state.server_registry.append_console_message(
+        server_id,
+        "system",
+        "Transfer started. Stopping server and archiving files...",
+    );
+
+    let params = ArchiveTaskParams {
+        registry: state.server_registry.clone(),
+        transfers: state.transfers.clone(),
+        config,
+        server,
+        previous_status,
+        transfer_id,
+        volume_path,
+        transfers_dir,
+        cancel_token,
+    };
+
+    tokio::spawn(async move {
+        if let Err(error) = run_archive_task(params).await {
+            warn!(server_id, transfer_id, error = %error, "transfer archive task ended with error");
+        }
+    });
+
+    Ok(Json(ApiSuccessResponse { ok: true }))
+}
+
+async fn run_archive_task(params: ArchiveTaskParams) -> Result<()> {
+    let ArchiveTaskParams {
+        registry,
+        transfers,
+        config,
+        server,
+        previous_status,
+        transfer_id,
+        volume_path,
+        transfers_dir,
+        cancel_token,
+    } = params;
+    let server_id = server.id;
+
+    if !matches!(previous_status.as_str(), "offline" | "install_failed") {
+        if let Err(error) = stop_container_for_transfer(&registry, &server, &cancel_token).await {
+            if cancel_token.is_cancelled() {
+                cleanup_outbound_source(&registry, &transfers, server_id, transfer_id, None);
+                return Ok(());
+            }
+
+            let message = format!("Failed to stop server before transfer: {error}");
+            cleanup_outbound_source(&registry, &transfers, server_id, transfer_id, None);
+            let _ = registry.append_console_message(server_id, "system", &message);
+            let _ = notify_transfer_status(TransferStatusUpdate {
+                config: &config,
+                server_id,
+                transfer_id,
+                status: "failed",
+                progress: 0,
+                archive_size: 0,
+                archive_sha256: None,
+                error: Some(&message),
+            })
+            .await;
+            return Err(error);
+        }
+    }
+
+    if cancel_token.is_cancelled() {
+        cleanup_outbound_source(&registry, &transfers, server_id, transfer_id, None);
+        return Ok(());
+    }
+
+    let archive_token = cancel_token.clone();
+    let archive_result = tokio::task::spawn_blocking(move || {
+        create_transfer_archive(&volume_path, &transfers_dir, transfer_id, &archive_token)
+    })
+    .await
+    .context("transfer archive task panicked")?;
+
+    match archive_result {
+        Ok((archive_path, size, sha256)) => {
+            if cancel_token.is_cancelled()
+                || !transfers.mark_outbound_ready(
+                    transfer_id,
+                    archive_path.clone(),
+                    size,
+                    sha256.clone(),
+                )
+            {
+                cleanup_outbound_source(
+                    &registry,
+                    &transfers,
+                    server_id,
+                    transfer_id,
+                    Some(&archive_path),
+                );
+                return Ok(());
+            }
+
+            let _ = registry.append_console_message(
+                server_id,
+                "system",
+                &format!("Archive complete ({size} bytes). Ready for transfer."),
+            );
+
+            if let Err(error) = notify_transfer_status(TransferStatusUpdate {
+                config: &config,
+                server_id,
+                transfer_id,
+                status: "transferring",
+                progress: 50,
+                archive_size: size,
+                archive_sha256: Some(&sha256),
+                error: None,
+            })
+            .await
+            {
+                warn!(server_id, transfer_id, error = %error, "failed to notify panel after archiving");
+                cleanup_outbound_source(
+                    &registry,
+                    &transfers,
+                    server_id,
+                    transfer_id,
+                    Some(&archive_path),
+                );
+                return Err(error);
+            }
+        }
+        Err(error) => {
+            if cancel_token.is_cancelled() {
+                cleanup_outbound_source(&registry, &transfers, server_id, transfer_id, None);
+                return Ok(());
+            }
+
+            let message = format!("Failed to create transfer archive: {error}");
+            cleanup_outbound_source(&registry, &transfers, server_id, transfer_id, None);
+            let _ = registry.append_console_message(server_id, "system", &message);
+            let _ = notify_transfer_status(TransferStatusUpdate {
+                config: &config,
+                server_id,
+                transfer_id,
+                status: "failed",
+                progress: 0,
+                archive_size: 0,
+                archive_sha256: None,
+                error: Some(&message),
+            })
+            .await;
+            return Err(error);
+        }
+    }
+
+    Ok(())
+}
+
+async fn handle_prepare_action(
+    server_id: u64,
+    state: ApiState,
+    config: DaemonConfig,
+    transfer_id: u64,
+    payload: PrepareTransferPayload,
+) -> std::result::Result<Json<ApiSuccessResponse>, (StatusCode, Json<ApiErrorResponse>)> {
+    let configured_node_id = config.panel.node_id.ok_or_else(|| {
+        error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "This daemon is not enrolled to a node yet.".to_string(),
+        )
+    })?;
+
+    if payload.server.id != server_id {
+        return Err(error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Server payload ID does not match the request path.".to_string(),
+        ));
+    }
+
+    if payload.server.node_id != configured_node_id {
+        return Err(error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "The server does not belong to this node.".to_string(),
+        ));
+    }
+
+    let transfer_token = payload.transfer_token.trim();
+    if transfer_token.len() < MIN_TRANSFER_TOKEN_LEN {
+        return Err(error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "A valid transfer token is required.".to_string(),
+        ));
+    }
+
+    let archive_sha256 = normalize_sha256_hex(&payload.archive_sha256).ok_or_else(|| {
+        error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "A valid 64-character SHA-256 checksum is required.".to_string(),
+        )
+    })?;
+
+    if state
+        .server_registry
+        .get_server(server_id)
+        .map_err(internal_error)?
+        .is_some()
+    {
+        return Err(error_response(
+            StatusCode::CONFLICT,
+            "A server with this ID already exists on the target node.".to_string(),
+        ));
+    }
+
+    let volume_path = state
+        .transfers
+        .volume_path_for(server_id)
+        .map_err(internal_error)?;
+    if volume_has_existing_files(&volume_path).map_err(internal_error)? {
+        return Err(error_response(
+            StatusCode::CONFLICT,
+            "Target server volume directory already exists and is not empty.".to_string(),
+        ));
+    }
+
+    let mut server_record = build_managed_server_from_payload(payload.server);
+    server_record.status = "offline".to_string();
+    server_record.container_id = None;
+    server_record.last_error = None;
+
+    let ttl = payload
+        .token_ttl_seconds
+        .unwrap_or(DEFAULT_TOKEN_TTL_SECONDS)
+        .clamp(60, MAX_TOKEN_TTL_SECONDS);
+    let token_hash = sha256_bytes(transfer_token.as_bytes());
+    let expected_size = payload.expected_size;
+
+    state
+        .transfers
+        .register_incoming(
+            transfer_id,
+            IncomingTransfer {
+                server_id,
+                token_hash,
+                token_used: false,
+                expires_at: Instant::now() + Duration::from_secs(ttl),
+                expected_size,
+                archive_sha256,
+                server_record,
+                cancel_token: CancellationToken::new(),
+                in_flight: false,
+                registered_in_registry: false,
+                volume_path,
+            },
+        )
+        .map_err(|(status, message)| error_response(status, message))?;
+
+    info!(server_id, transfer_id, expected_size, "target daemon prepared for transfer");
+
+    Ok(Json(ApiSuccessResponse { ok: true }))
+}
+
+struct PushTaskParams {
+    registry: ServerRegistry,
+    transfers: TransferManager,
+    config: DaemonConfig,
+    server_id: u64,
+    transfer_id: u64,
+    archive_path: PathBuf,
+    archive_size: u64,
+    archive_sha256: String,
+    target_url: String,
+    transfer_token: String,
+    cancel_token: CancellationToken,
+}
+
+async fn handle_push_action(
+    server_id: u64,
+    state: ApiState,
+    config: DaemonConfig,
+    transfer_id: u64,
+    payload: PushTransferPayload,
+) -> std::result::Result<Json<ApiSuccessResponse>, (StatusCode, Json<ApiErrorResponse>)> {
+    let _server = load_managed_server(&state.server_registry, &config, server_id)?;
+
+    if payload.target_protocol_version != PROTOCOL_VERSION {
+        return Err(error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "Target protocol version v{} is incompatible with v{PROTOCOL_VERSION}.",
+                payload.target_protocol_version
+            ),
+        ));
+    }
+
+    let target_url = payload.target_url.trim();
+    if !is_valid_transfer_target_url(target_url) {
+        return Err(error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid transfer target URL.".to_string(),
+        ));
+    }
+
+    let transfer_token = payload.transfer_token.trim();
+    if transfer_token.len() < MIN_TRANSFER_TOKEN_LEN {
+        return Err(error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "A valid transfer token is required.".to_string(),
+        ));
+    }
+
+    let ready = state
+        .transfers
+        .begin_outbound_push(server_id, transfer_id)
+        .map_err(|(status, message)| error_response(status, message))?;
+
+    let params = PushTaskParams {
+        registry: state.server_registry.clone(),
+        transfers: state.transfers.clone(),
+        config,
+        server_id,
+        transfer_id,
+        archive_path: ready.archive_path,
+        archive_size: ready.archive_size,
+        archive_sha256: ready.archive_sha256,
+        target_url: target_url.to_string(),
+        transfer_token: transfer_token.to_string(),
+        cancel_token: ready.cancel_token,
+    };
+
+    tokio::spawn(async move {
+        run_push_task(params).await;
+    });
+
+    Ok(Json(ApiSuccessResponse { ok: true }))
+}
+
+async fn run_push_task(params: PushTaskParams) {
+    let _ = params.registry.append_console_message(
+        params.server_id,
+        "system",
+        "Streaming archive to target node...",
+    );
+
+    let push_result = stream_archive_to_target(&params).await;
+
+    let _ = std::fs::remove_file(&params.archive_path);
+    params.transfers.remove_outbound(params.transfer_id);
+
+    if params.cancel_token.is_cancelled() {
+        restore_transferring_status_offline(&params.registry, params.server_id);
+        return;
+    }
+
+    match push_result {
+        Ok(()) => {
+            let _ = params.registry.append_console_message(
+                params.server_id,
+                "system",
+                "Transfer archive uploaded to target node.",
+            );
+
+            if let Err(error) = notify_transfer_status(TransferStatusUpdate {
+                config: &params.config,
+                server_id: params.server_id,
+                transfer_id: params.transfer_id,
+                status: "completed",
+                progress: 100,
+                archive_size: params.archive_size,
+                archive_sha256: Some(&params.archive_sha256),
+                error: None,
+            })
+            .await
+            {
+                warn!(
+                    server_id = params.server_id,
+                    transfer_id = params.transfer_id,
+                    error = %error,
+                    "failed to notify panel of completed transfer"
+                );
+                restore_transferring_status_offline(&params.registry, params.server_id);
+            }
+        }
+        Err(error) => {
+            let message = format!("Transfer upload failed: {error}");
+            warn!(
+                server_id = params.server_id,
+                transfer_id = params.transfer_id,
+                error = %message,
+                "transfer push failed"
+            );
+            restore_transferring_status_offline(&params.registry, params.server_id);
+            let _ = params
+                .registry
+                .append_console_message(params.server_id, "system", &message);
+            let _ = notify_transfer_status(TransferStatusUpdate {
+                config: &params.config,
+                server_id: params.server_id,
+                transfer_id: params.transfer_id,
+                status: "failed",
+                progress: 0,
+                archive_size: 0,
+                archive_sha256: None,
+                error: Some(&message),
+            })
+            .await;
+        }
+    }
+}
+
+async fn stream_archive_to_target(params: &PushTaskParams) -> Result<()> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(TRANSFER_CONNECT_TIMEOUT)
+        .timeout(TRANSFER_HTTP_TIMEOUT)
+        .build()
+        .context("failed to build transfer HTTP client")?;
+
+    let file = tokio::fs::File::open(&params.archive_path)
+        .await
+        .with_context(|| format!("failed to open archive {}", params.archive_path.display()))?;
+
+    let reader_stream = ReaderStream::with_capacity(file, STREAM_CHUNK_SIZE);
+    let progress_cancel = params.cancel_token.clone();
+    let mut bytes_sent = 0_u64;
+    let mut last_reported_progress = 50_u8;
+    let mut last_report_at = Instant::now();
+    let config_for_progress = params.config.clone();
+    let archive_size = params.archive_size;
+    let server_id = params.server_id;
+    let transfer_id = params.transfer_id;
+
+    let body_stream = reader_stream.map(move |chunk_res| {
+        if progress_cancel.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Transfer was cancelled.",
+            ));
+        }
+
+        let chunk = chunk_res?;
+        bytes_sent = bytes_sent.saturating_add(chunk.len() as u64);
+
+        if archive_size > 0 {
+            let pct = 50_u8.saturating_add(
+                ((bytes_sent.min(archive_size) * 45) / archive_size) as u8,
+            );
+            let pct = pct.min(95);
+
+            if pct >= last_reported_progress.saturating_add(5)
+                && last_report_at.elapsed() >= Duration::from_secs(1)
+            {
+                last_reported_progress = pct;
+                last_report_at = Instant::now();
+                let cfg = config_for_progress.clone();
+                tokio::spawn(async move {
+                    let _ = notify_transfer_status(TransferStatusUpdate {
+                        config: &cfg,
+                        server_id,
+                        transfer_id,
+                        status: "transferring",
+                        progress: pct,
+                        archive_size,
+                        archive_sha256: None,
+                        error: None,
+                    })
+                    .await;
+                });
+            }
+        }
+
+        Ok(chunk)
+    });
+
+    let request = client
+        .post(&params.target_url)
+        .bearer_auth(&params.transfer_token)
+        .header("X-Skyport-Transfer-Id", params.transfer_id.to_string())
+        .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+        .header(reqwest::header::CONTENT_TYPE, "application/gzip")
+        .header(reqwest::header::CONTENT_LENGTH, params.archive_size)
+        .body(reqwest::Body::wrap_stream(body_stream));
+
+    let response = tokio::select! {
+        _ = params.cancel_token.cancelled() => bail!("Transfer was cancelled."),
+        res = request.send() => res.context("failed to send archive to target daemon")?,
+    };
+
+    if response.status().is_redirection() {
+        bail!(
+            "Target daemon responded with an unexpected HTTP redirect ({}).",
+            response.status()
+        );
+    }
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let body_text = response.text().await.unwrap_or_default();
+        let detail = serde_json::from_str::<serde_json::Value>(&body_text)
+            .ok()
+            .and_then(|val| val["message"].as_str().map(str::to_string))
+            .filter(|msg| !msg.is_empty())
+            .unwrap_or_else(|| format!("Target daemon returned HTTP {status}."));
+        bail!("{detail}");
+    }
+
+    Ok(())
+}
+
+struct ReceiveTransferParams<'a> {
+    state: &'a ApiState,
+    transfer_id: u64,
+    server_id: u64,
+    claimed: ClaimedIncoming,
+    headers: &'a HeaderMap,
+    body: Body,
+}
+
+pub(super) async fn receive_transfer(
+    AxumPath(server_id): AxumPath<u64>,
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    body: Body,
+) -> std::result::Result<Json<ApiSuccessResponse>, (StatusCode, Json<ApiErrorResponse>)> {
+    let proto_version = headers
+        .get("X-Skyport-Protocol-Version")
+        .and_then(|val| val.to_str().ok())
+        .and_then(|val| val.trim().parse::<u32>().ok());
+    if proto_version != Some(PROTOCOL_VERSION) {
+        return Err(error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Incompatible transfer protocol version.".to_string(),
+        ));
+    }
+
+    let provided_token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|val| val.to_str().ok())
+        .and_then(|val| val.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| {
+            error_response(
+                StatusCode::UNAUTHORIZED,
+                "Missing transfer authorization token.".to_string(),
+            )
+        })?;
+
+    let transfer_id = headers
+        .get("X-Skyport-Transfer-Id")
+        .and_then(|val| val.to_str().ok())
+        .and_then(|val| val.trim().parse::<u64>().ok())
+        .ok_or_else(|| {
+            error_response(
+                StatusCode::UNAUTHORIZED,
+                "Missing or invalid transfer identifier.".to_string(),
+            )
+        })?;
+
+    let provided_hash = sha256_bytes(provided_token.as_bytes());
+    let claimed = state
+        .transfers
+        .authenticate_and_claim_incoming(server_id, transfer_id, &provided_hash, Instant::now())
+        .ok_or_else(|| {
+            error_response(
+                StatusCode::UNAUTHORIZED,
+                "Invalid or expired transfer token.".to_string(),
+            )
+        })?;
+
+    let result = execute_receive_and_extract(ReceiveTransferParams {
+        state: &state,
+        transfer_id,
+        server_id,
+        claimed,
+        headers: &headers,
+        body,
+    })
+    .await;
+
+    match result {
+        Ok(()) => Ok(Json(ApiSuccessResponse { ok: true })),
+        Err((status, err)) => {
+            state.transfers.finish_incoming_failure(transfer_id);
+            Err((status, err))
+        }
+    }
+}
+
+async fn execute_receive_and_extract(
+    params: ReceiveTransferParams<'_>,
+) -> std::result::Result<(), (StatusCode, Json<ApiErrorResponse>)> {
+    let ReceiveTransferParams {
+        state,
+        transfer_id,
+        server_id,
+        claimed,
+        headers,
+        body,
+    } = params;
+    let ClaimedIncoming {
+        expected_size,
+        archive_sha256,
+        server_record,
+        cancel_token,
+        volume_path,
+    } = claimed;
+
+    if state
+        .server_registry
+        .get_server(server_id)
+        .map_err(internal_error)?
+        .is_some()
+    {
+        return Err(error_response(
+            StatusCode::CONFLICT,
+            "A server with this ID already exists on the target node.".to_string(),
+        ));
+    }
+
+    if let Some(declared_len) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        if declared_len != expected_size {
+            return Err(error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Transfer archive size does not match expected size.".to_string(),
+            ));
+        }
+    }
+
+    let volumes_parent = volume_path
+        .parent()
+        .ok_or_else(|| internal_error(anyhow!("volume path has no parent")))?;
+    std::fs::create_dir_all(volumes_parent).map_err(|e| internal_error(e.into()))?;
+
+    let staging = StagingDir::new(&volume_path).map_err(|e| internal_error(e.into()))?;
+    let archive_name = OsStr::new(".incoming-transfer.tar.gz");
+    let archive_std = staging
+        .dir()
+        .open_file(archive_name, OpenMode::overwrite())
+        .map_err(|e| internal_error(e.into()))?;
+    let mut archive_file = tokio::fs::File::from_std(archive_std);
+
+    let mut digest = DigestContext::new(&SHA256);
+    let mut received = 0_u64;
+    let mut stream = body.into_data_stream();
+
+    while let Some(chunk_res) = stream.next().await {
+        if cancel_token.is_cancelled() {
+            return Err(error_response(
+                StatusCode::CONFLICT,
+                "Transfer was cancelled.".to_string(),
+            ));
+        }
+
+        let chunk = chunk_res.map_err(|error| {
+            error_response(
+                StatusCode::BAD_REQUEST,
+                format!("Failed to read transfer stream: {error}"),
+            )
+        })?;
+
+        received = received.saturating_add(chunk.len() as u64);
+        if received > expected_size {
+            return Err(error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Transfer archive exceeds expected size.".to_string(),
+            ));
+        }
+
+        digest.update(&chunk);
+        archive_file.write_all(&chunk).await.map_err(|error| {
+            internal_error(anyhow!("failed to write transfer archive: {error}"))
+        })?;
+    }
+
+    archive_file
+        .flush()
+        .await
+        .map_err(|error| internal_error(anyhow!("failed to flush transfer archive: {error}")))?;
+    drop(archive_file);
+
+    if cancel_token.is_cancelled() {
+        return Err(error_response(
+            StatusCode::CONFLICT,
+            "Transfer was cancelled.".to_string(),
+        ));
+    }
+
+    if received != expected_size {
+        return Err(error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Transfer archive size does not match expected size.".to_string(),
+        ));
+    }
+
+    let computed_sha256 = hex_encode(digest.finish().as_ref());
+    if !constant_time_eq(computed_sha256.as_bytes(), archive_sha256.as_bytes()) {
+        return Err(error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Transfer archive SHA-256 checksum mismatch.".to_string(),
+        ));
+    }
+
+    let disk_limit = if server_record.limits.disk_mib > 0 {
+        server_record.limits.disk_mib.saturating_mul(1024 * 1024)
+    } else {
+        u64::MAX
+    };
+
+    let volume_path_clone = volume_path.clone();
+    let cancel_clone = cancel_token.clone();
+
+    let unpack_res = tokio::task::spawn_blocking(move || {
+        extract_staging_into_volume(
+            staging,
+            archive_name,
+            &volume_path_clone,
+            disk_limit,
+            &cancel_clone,
+        )
+    })
+    .await
+    .map_err(|e| internal_error(anyhow!("failed to join transfer unpack task: {e}")))?;
+
+    if let Err(error) = unpack_res {
+        let msg = error.to_string();
+        if msg == QUOTA_EXCEEDED_MESSAGE
+            || msg.contains("unsafe path")
+            || msg.contains("cannot be read")
+        {
+            return Err(error_response(StatusCode::UNPROCESSABLE_ENTITY, msg));
+        }
+        if cancel_token.is_cancelled() {
+            return Err(error_response(
+                StatusCode::CONFLICT,
+                "Transfer was cancelled.".to_string(),
+            ));
+        }
+        return Err(error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("Failed to extract transfer archive: {error:#}"),
+        ));
+    }
+
+    if state
+        .server_registry
+        .get_server(server_id)
+        .map_err(internal_error)?
+        .is_some()
+    {
+        let _ = volume_fs::remove_dir_tree(&volume_path);
+        return Err(error_response(
+            StatusCode::CONFLICT,
+            "A server with this ID already exists on the target node.".to_string(),
+        ));
+    }
+
+    state
+        .server_registry
+        .upsert_server(&server_record)
+        .map_err(|e| {
+            let _ = volume_fs::remove_dir_tree(&volume_path);
+            internal_error(e)
+        })?;
+
+    if !state
+        .transfers
+        .mark_incoming_registered(transfer_id, &cancel_token)
+    {
+        let _ = state.server_registry.delete_server(server_id);
+        let _ = volume_fs::remove_dir_tree(&volume_path);
+        return Err(error_response(
+            StatusCode::CONFLICT,
+            "Transfer was cancelled.".to_string(),
+        ));
+    }
+
+    info!(
+        server_id,
+        transfer_id, received, "transfer received and unpacked on target node"
+    );
+
+    Ok(())
+}
+
+fn extract_staging_into_volume(
+    staging: StagingDir,
+    archive_name: &OsStr,
+    volume_path: &Path,
+    disk_limit: u64,
+    cancel_token: &CancellationToken,
+) -> Result<()> {
+    let extracted_name = OsStr::new("extracted");
+    staging.dir().create_dir(extracted_name, 0o755)?;
+    let extracted_dir = staging.dir().open_dir(extracted_name)?;
+    let archive_file = staging.dir().open_file(archive_name, OpenMode::read())?;
+
+    unpack_tar_gz_cancellable(archive_file, &extracted_dir, disk_limit, Some(cancel_token))?;
+
+    if cancel_token.is_cancelled() {
+        bail!("Transfer was cancelled.");
+    }
+
+    let (Some(volumes_parent), Some(volume_name)) =
+        (volume_path.parent(), volume_path.file_name())
+    else {
+        bail!("Target volume path is invalid.");
+    };
+
+    let volumes_dir = Dir::open(volumes_parent)
+        .with_context(|| format!("failed to open {}", volumes_parent.display()))?;
+
+    let created_volume = match volumes_dir.try_stat(volume_name)? {
+        Some(stat) if stat.kind != EntryKind::Dir => {
+            bail!("Target server volume path is not a directory.");
+        }
+        Some(_) => false,
+        None => {
+            volumes_dir
+                .create_dir(volume_name, 0o755)
+                .with_context(|| format!("failed to create {}", volume_path.display()))?;
+            true
+        }
+    };
+
+    let move_result = (|| -> Result<()> {
+        let target_root = volumes_dir
+            .open_dir(volume_name)
+            .with_context(|| format!("failed to open {}", volume_path.display()))?;
+
+        if !target_root.entries()?.is_empty() {
+            bail!("Target server volume directory already exists and is not empty.");
+        }
+
+        for (name, _) in extracted_dir.entries()? {
+            if cancel_token.is_cancelled() {
+                bail!("Transfer was cancelled.");
+            }
+            extracted_dir
+                .move_entry_exdev_safe(&name, &target_root, &name)
+                .with_context(|| format!("failed to move {}", name.to_string_lossy()))?;
+        }
+        Ok(())
+    })();
+
+    if let Err(error) = move_result {
+        if created_volume {
+            let _ = volume_fs::remove_dir_tree(volume_path);
+        }
+        return Err(error);
+    }
+
+    Ok(())
+}
+
+async fn handle_cancel_action(
+    server_id: u64,
+    state: ApiState,
+    transfer_id: u64,
+) -> std::result::Result<Json<ApiSuccessResponse>, (StatusCode, Json<ApiErrorResponse>)> {
+    info!(server_id, transfer_id, "transfer cancel requested");
+
+    let plan = state.transfers.cancel(server_id, transfer_id);
+
+    if let Some(archive_path) = plan.outbound_archive {
+        let _ = std::fs::remove_file(&archive_path);
+    } else if let Ok(transfers_dir) = state.transfers.transfers_dir() {
+        let fallback_archive = transfers_dir.join(format!("transfer-{transfer_id}.tar.gz"));
+        let _ = std::fs::remove_file(&fallback_archive);
+    }
+
+    if plan.should_delete_incoming_registry {
+        let _ = state.server_registry.delete_server(server_id);
+        if let Some(volume_path) = plan.removed_incoming_volume {
+            let _ = volume_fs::remove_dir_tree(&volume_path);
+        }
+        let _ = remove_runtime_and_install_containers(server_id).await;
+    } else {
+        restore_transferring_status_offline(&state.server_registry, server_id);
+    }
+
+    let _ = state.server_registry.append_console_message(
+        server_id,
+        "system",
+        "Transfer has been cancelled.",
+    );
+
+    Ok(Json(ApiSuccessResponse { ok: true }))
+}
+
+fn cleanup_outbound_source(
+    registry: &ServerRegistry,
+    transfers: &TransferManager,
+    server_id: u64,
+    transfer_id: u64,
+    archive_path: Option<&Path>,
+) {
+    if let Some(path) = archive_path {
+        let _ = std::fs::remove_file(path);
+    }
+    transfers.remove_outbound(transfer_id);
+    restore_transferring_status_offline(registry, server_id);
+}
+
+fn restore_transferring_status_offline(registry: &ServerRegistry, server_id: u64) {
+    if registry
+        .get_server_status(server_id)
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("transferring")
+    {
+        let _ = registry.set_server_runtime(server_id, "offline", None, None);
+    }
+}
+
+async fn stop_container_for_transfer(
+    registry: &ServerRegistry,
+    server: &ManagedServerRecord,
+    cancel_token: &CancellationToken,
+) -> Result<()> {
+    let running = match container_is_running(server.id).await {
+        Ok(running) => running,
+        Err(error) => {
+            warn!(
+                server_id = server.id,
+                error = %error,
+                "could not inspect container before transfer; skipping stop"
+            );
+            return Ok(());
+        }
+    };
+
+    if !running {
+        let _ = remove_runtime_and_install_containers(server.id).await;
+        return Ok(());
+    }
+
+    let stop_command = server.cargo.config_stop.trim();
+    if !stop_command.is_empty() {
+        let _ = send_command_to_server(registry, server, stop_command).await;
+        for _ in 0..15 {
+            if cancel_token.is_cancelled() {
+                bail!("Transfer was cancelled.");
+            }
+            if !container_is_running(server.id).await.unwrap_or(false) {
+                remove_runtime_and_install_containers(server.id).await?;
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    if cancel_token.is_cancelled() {
+        bail!("Transfer was cancelled.");
+    }
+
+    let output = crate::docker::docker_command()
+        .arg("stop")
+        .arg("-t")
+        .arg("10")
+        .arg(super::runtime_container_name(server.id))
+        .docker_output()
+        .await
+        .context("failed to issue docker stop")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if !stderr.is_empty() {
+            bail!("{stderr}");
+        }
+    }
+
+    remove_runtime_and_install_containers(server.id).await?;
+    Ok(())
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    defused: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            defused: false,
+        }
+    }
+
+    fn defuse(&mut self) {
+        self.defused = true;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if !self.defused {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+struct HashingWriter<W> {
+    inner: W,
+    digest: DigestContext,
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.digest.update(&buf[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct CancellableReader<'a, R> {
+    inner: R,
+    cancel_token: &'a CancellationToken,
+}
+
+impl<R: Read> Read for CancellableReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancel_token.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Transfer was cancelled.",
+            ));
+        }
+        self.inner.read(buf)
+    }
+}
+
+pub(super) fn create_transfer_archive(
+    volume_path: &Path,
+    transfers_dir: &Path,
+    transfer_id: u64,
+    cancel_token: &CancellationToken,
+) -> Result<(PathBuf, u64, String)> {
+    std::fs::create_dir_all(transfers_dir)
+        .with_context(|| format!("failed to create {}", transfers_dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(transfers_dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let archive_path = transfers_dir.join(format!("transfer-{transfer_id}.tar.gz"));
+    let temp_path = transfers_dir.join(format!(
+        ".tmp-transfer-{transfer_id}-{:016x}.tar.gz",
+        rand::random::<u64>()
+    ));
+
+    let temp_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+        .with_context(|| format!("failed to create temp archive {}", temp_path.display()))?;
+    let mut guard = TempFileGuard::new(temp_path.clone());
+
+    let hashing_writer = HashingWriter {
+        inner: temp_file,
+        digest: DigestContext::new(&SHA256),
+    };
+    let encoder = GzEncoder::new(hashing_writer, Compression::fast());
+    let mut builder = tar::Builder::new(encoder);
+    builder.follow_symlinks(false);
+
+    match Dir::open(volume_path) {
+        Ok(root) => append_dir_entries(&mut builder, &root, Path::new(""), cancel_token, 0)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to open volume {}", volume_path.display()));
+        }
+    }
+
+    let encoder = builder.into_inner()?;
+    let mut hashing_writer = encoder.finish()?;
+    hashing_writer.flush()?;
+    hashing_writer.inner.sync_all()?;
+
+    if cancel_token.is_cancelled() {
+        bail!("Transfer was cancelled.");
+    }
+
+    let HashingWriter {
+        inner: temp_file,
+        digest,
+    } = hashing_writer;
+    let sha256_hex = hex_encode(digest.finish().as_ref());
+    let archive_size = temp_file.metadata()?.len();
+    drop(temp_file);
+
+    std::fs::rename(&temp_path, &archive_path).with_context(|| {
+        format!(
+            "failed to rename {} to {}",
+            temp_path.display(),
+            archive_path.display()
+        )
+    })?;
+    guard.defuse();
+
+    Ok((archive_path, archive_size, sha256_hex))
+}
+
+fn append_dir_entries<W: Write>(
+    builder: &mut tar::Builder<W>,
+    dir: &Dir,
+    prefix: &Path,
+    cancel_token: &CancellationToken,
+    depth: usize,
+) -> Result<()> {
+    if depth > MAX_TREE_DEPTH {
+        bail!("the volume directory tree is too deep");
+    }
+
+    if cancel_token.is_cancelled() {
+        bail!("Transfer was cancelled.");
+    }
+
+    let mut entries = dir.entries()?;
+    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+    for (name, stat) in entries {
+        if cancel_token.is_cancelled() {
+            bail!("Transfer was cancelled.");
+        }
+
+        let rel_path = prefix.join(&name);
+
+        match stat.kind {
+            EntryKind::Dir => {
+                let child = dir.open_dir(&name)?;
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Directory);
+                header.set_size(0);
+                header.set_mode(stat.mode & 0o777);
+                header.set_uid(u64::from(stat.uid));
+                header.set_gid(u64::from(stat.gid));
+                header.set_mtime(stat.mtime.max(0) as u64);
+                header.set_cksum();
+                builder.append_data(&mut header, &rel_path, io::empty())?;
+
+                append_dir_entries(builder, &child, &rel_path, cancel_token, depth + 1)?;
+            }
+            EntryKind::File => {
+                let file = dir.open_file(&name, OpenMode::read())?;
+                let fstat = volume_fs::fd_stat(&file)?;
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_size(fstat.size);
+                header.set_mode(fstat.mode & 0o777);
+                header.set_uid(u64::from(fstat.uid));
+                header.set_gid(u64::from(fstat.gid));
+                header.set_mtime(fstat.mtime.max(0) as u64);
+                header.set_cksum();
+
+                let reader = CancellableReader {
+                    inner: file.take(fstat.size),
+                    cancel_token,
+                };
+                builder.append_data(&mut header, &rel_path, reader)?;
+            }
+            EntryKind::Symlink => {
+                let link_target = dir.read_link(&name)?;
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_size(0);
+                header.set_mode(0o777);
+                header.set_uid(u64::from(stat.uid));
+                header.set_gid(u64::from(stat.gid));
+                header.set_mtime(stat.mtime.max(0) as u64);
+                builder.append_link(&mut header, &rel_path, Path::new(&link_target))?;
+            }
+            EntryKind::Other => {}
+        }
+    }
+
+    Ok(())
+}
+
+struct TransferStatusUpdate<'a> {
+    config: &'a DaemonConfig,
+    server_id: u64,
+    transfer_id: u64,
+    status: &'a str,
+    progress: u8,
+    archive_size: u64,
+    archive_sha256: Option<&'a str>,
+    error: Option<&'a str>,
+}
+
+async fn notify_transfer_status(update: TransferStatusUpdate<'_>) -> Result<()> {
+    let panel_url = update.config.panel.url.trim_end_matches('/');
+    let daemon_secret = update
+        .config
+        .panel
+        .daemon_secret
+        .as_deref()
+        .context("missing daemon secret")?;
+
+    let response = crate::http::client()
+        .post(format!(
+            "{panel_url}/api/daemon/servers/{}/runtime",
+            update.server_id
+        ))
+        .bearer_auth(daemon_secret)
+        .json(&serde_json::json!({
+            "uuid": update.config.daemon.uuid,
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocol_version": PROTOCOL_VERSION,
+            "status": null,
+            "transfer_id": update.transfer_id,
+            "transfer_status": update.status,
+            "transfer_progress": update.progress,
+            "transfer_archive_size": update.archive_size,
+            "transfer_archive_sha256": update.archive_sha256,
+            "transfer_error": update.error,
+        }))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await?;
+
+    if !response.status().is_success() {
+        bail!("Panel runtime callback returned HTTP {}", response.status());
+    }
+
+    Ok(())
+}
+
+fn volume_has_existing_files(volume_path: &Path) -> Result<bool> {
+    match Dir::open(volume_path) {
+        Ok(dir) => Ok(!dir.entries()?.is_empty()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn is_valid_transfer_target_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https")
+        && parsed.host_str().is_some()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.fragment().is_none()
+}
+
+fn normalize_sha256_hex(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let digest = ring::digest::digest(&SHA256, bytes);
+    let mut out = [0_u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::symlink;
+    use std::sync::Arc;
+
+    use axum::extract::State as AxumState;
+    use axum::routing::post;
+    use axum::{Json as AxumJson, Router};
+    use serde_json::{Value, json};
+    use tempfile::tempdir;
+    use tokio::sync::{Mutex as AsyncMutex, watch};
+
+    use super::*;
+    use crate::config::{
+        DaemonSection, DockerSection, LogFormat, LoggingSection, PanelSection, RuntimeSection,
+    };
+    use crate::server_registry::{
+        ManagedServerAllocation, ManagedServerCargo, ManagedServerLimits, ManagedServerUser,
+    };
+
+    fn test_config(node_id: u64, daemon_uuid: &str, panel_url: &str) -> DaemonConfig {
+        DaemonConfig {
+            daemon: DaemonSection {
+                name: format!("node-{node_id}"),
+                uuid: daemon_uuid.to_string(),
+                tick_interval: Duration::from_secs(30),
+                shutdown_timeout: Duration::from_secs(30),
+                allow_private_webhooks: false,
+            },
+            panel: PanelSection {
+                url: panel_url.to_string(),
+                configuration_token: None,
+                daemon_secret: Some("panel-daemon-secret".to_string()),
+                daemon_callback_token: Some(format!("callback-token-{node_id}")),
+                node_id: Some(node_id),
+            },
+            logging: LoggingSection {
+                level: "info".to_string(),
+                format: LogFormat::Pretty,
+            },
+            runtime: RuntimeSection { worker_threads: 1 },
+            node: None,
+            docker: DockerSection::default(),
+        }
+    }
+
+    fn test_server_record(server_id: u64, node_id: u64, disk_mib: u64, status: &str) -> ManagedServerRecord {
+        ManagedServerRecord {
+            id: server_id,
+            node_id,
+            name: format!("Server {server_id}"),
+            status: status.to_string(),
+            volume_path: format!("volumes/{server_id}"),
+            created_at: "2026-12-01T00:00:00Z".to_string(),
+            updated_at: "2026-12-01T00:00:00Z".to_string(),
+            docker_image: None,
+            allocation: ManagedServerAllocation {
+                id: node_id * 100 + 1,
+                bind_ip: "0.0.0.0".to_string(),
+                port: 25565,
+                ip_alias: None,
+            },
+            allocations: vec![ManagedServerAllocation {
+                id: node_id * 100 + 1,
+                bind_ip: "0.0.0.0".to_string(),
+                port: 25565,
+                ip_alias: None,
+            }],
+            interconnects: vec![],
+            firewall_rules: vec![],
+            workflows: vec![],
+            container_id: None,
+            last_error: None,
+            user: ManagedServerUser {
+                id: 1,
+                name: "Test".to_string(),
+                email: "test@example.com".to_string(),
+            },
+            limits: ManagedServerLimits {
+                memory_mib: 1024,
+                cpu_limit: 100,
+                disk_mib,
+            },
+            cargo: ManagedServerCargo {
+                id: 1,
+                name: "Paper".to_string(),
+                slug: "paper".to_string(),
+                source_type: "pterodactyl".to_string(),
+                startup_command: "java -jar server.jar".to_string(),
+                config_files: "{}".to_string(),
+                config_startup: "{}".to_string(),
+                config_logs: "{}".to_string(),
+                config_stop: "stop".to_string(),
+                install_script: None,
+                install_container: None,
+                install_entrypoint: None,
+                requires_privileged: false,
+                features: vec![],
+                docker_images: BTreeMap::new(),
+                file_denylist: vec![],
+                file_hidden_list: vec![],
+                variables: vec![],
+                definition: Value::Null,
+            },
+        }
+    }
+
+    fn test_server_payload_json(server_id: u64, node_id: u64, disk_mib: u64) -> Value {
+        json!({
+            "id": server_id,
+            "node_id": node_id,
+            "name": format!("Server {server_id}"),
+            "status": "offline",
+            "volume_path": format!("volumes/{server_id}"),
+            "created_at": "2026-12-01T00:00:00Z",
+            "updated_at": "2026-12-01T00:00:00Z",
+            "docker_image": null,
+            "allocation": {
+                "id": node_id * 100 + 1,
+                "bind_ip": "0.0.0.0",
+                "port": 25565,
+                "ip_alias": null
+            },
+            "allocations": [{
+                "id": node_id * 100 + 1,
+                "bind_ip": "0.0.0.0",
+                "port": 25565,
+                "ip_alias": null
+            }],
+            "user": {
+                "id": 1,
+                "name": "Test",
+                "email": "test@example.com"
+            },
+            "limits": {
+                "memory_mib": 1024,
+                "cpu_limit": 100,
+                "disk_mib": disk_mib
+            },
+            "cargo": {
+                "id": 1,
+                "name": "Paper",
+                "slug": "paper",
+                "source_type": "pterodactyl",
+                "startup_command": "java -jar server.jar",
+                "config_files": "{}",
+                "config_startup": "{}",
+                "config_logs": "{}",
+                "config_stop": "stop",
+                "install_script": null,
+                "install_container": null,
+                "install_entrypoint": null,
+                "requires_privileged": false,
+                "features": [],
+                "docker_images": {},
+                "file_denylist": [],
+                "file_hidden_list": [],
+                "variables": [],
+                "definition": null
+            },
+            "firewall_rules": [],
+            "interconnects": [],
+            "workflows": []
+        })
+    }
+
+    async fn spawn_daemon_router(
+        root: &Path,
+        config: DaemonConfig,
+    ) -> (std::net::SocketAddr, ServerRegistry, TransferManager) {
+        let registry = ServerRegistry::new(root.join("registry.db"));
+        registry.initialize().unwrap();
+        let (config_tx, config_rx) = watch::channel(config);
+        let transfers = TransferManager::with_root(root.to_path_buf());
+        let state = ApiState {
+            config_rx,
+            config_tx,
+            server_registry: registry.clone(),
+            transfers: transfers.clone(),
+        };
+        let router = super::super::build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        (addr, registry, transfers)
+    }
+
+    #[test]
+    fn create_transfer_archive_preserves_symlinks_without_following_and_computes_sha256() {
+        let root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let secret = outside.path().join("host-secret.txt");
+        std::fs::write(&secret, "TOP_SECRET_HOST_DATA").unwrap();
+        std::fs::create_dir_all(outside.path().join("etc_dir")).unwrap();
+        std::fs::write(outside.path().join("etc_dir/shadow"), "shadow").unwrap();
+
+        let volume = root.path().join("volumes/1");
+        let transfers = root.path().join("transfers");
+        std::fs::create_dir_all(volume.join("world")).unwrap();
+        std::fs::write(volume.join("server.properties"), "motd=Skyport\n").unwrap();
+        std::fs::write(volume.join("world/level.dat"), b"level-bytes").unwrap();
+        symlink(&secret, volume.join("secret-link")).unwrap();
+        symlink(outside.path().join("etc_dir"), volume.join("dir-link")).unwrap();
+        symlink(Path::new("../../etc/passwd"), volume.join("rel-link")).unwrap();
+        symlink(Path::new("../nonexistent-target"), volume.join("dangling-link")).unwrap();
+
+        let cancel = CancellationToken::new();
+        let (archive_path, size, sha256) =
+            create_transfer_archive(&volume, &transfers, 42, &cancel).unwrap();
+
+        assert!(archive_path.exists());
+        assert_eq!(std::fs::metadata(&archive_path).unwrap().len(), size);
+        assert_eq!(sha256.len(), 64);
+
+        let raw_bytes = std::fs::read(&archive_path).unwrap();
+        assert_eq!(hex_encode(&sha256_bytes(&raw_bytes)), sha256);
+
+        // No temp files remain in transfers/.
+        let transfer_entries: Vec<_> = std::fs::read_dir(&transfers)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(transfer_entries, vec!["transfer-42.tar.gz"]);
+
+        // Inspect tar entries: symlinks are stored as symlinks, outside contents never read.
+        let file = std::fs::File::open(&archive_path).unwrap();
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+        let mut seen = Vec::new();
+        for entry in tar.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let path = entry.path().unwrap().to_string_lossy().into_owned();
+            let kind = entry.header().entry_type();
+            if kind.is_symlink() {
+                let target = entry.link_name().unwrap().unwrap().to_string_lossy().into_owned();
+                seen.push((path, "symlink".to_string(), target));
+            } else if kind.is_file() {
+                let mut content = String::new();
+                entry.read_to_string(&mut content).unwrap();
+                assert!(!content.contains("TOP_SECRET_HOST_DATA"));
+                assert!(!content.contains("shadow"));
+                seen.push((path, "file".to_string(), content));
+            }
+        }
+
+        assert!(seen.iter().any(|(p, k, _)| p == "secret-link" && k == "symlink"));
+        assert!(seen.iter().any(|(p, k, _)| p == "dir-link" && k == "symlink"));
+        assert!(seen.iter().any(|(p, k, t)| p == "rel-link" && k == "symlink" && t == "../../etc/passwd"));
+        assert!(seen.iter().any(|(p, k, t)| p == "dangling-link" && k == "symlink" && t == "../nonexistent-target"));
+        assert!(seen.iter().any(|(p, k, c)| p == "server.properties" && k == "file" && c == "motd=Skyport\n"));
+        assert!(!seen.iter().any(|(p, _, _)| p.contains("dir-link/shadow")));
+    }
+
+    #[test]
+    fn create_transfer_archive_aborts_on_cancellation_and_leaves_no_files() {
+        let root = tempdir().unwrap();
+        let volume = root.path().join("volumes/1");
+        let transfers = root.path().join("transfers");
+        std::fs::create_dir_all(&volume).unwrap();
+        std::fs::write(volume.join("data.bin"), vec![1u8; 1024]).unwrap();
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let err = create_transfer_archive(&volume, &transfers, 99, &cancel).unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+        assert_eq!(std::fs::read_dir(&transfers).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn cleanup_orphaned_transfers_removes_stale_archives_and_staging_dirs() {
+        let root = tempdir().unwrap();
+        let transfers_dir = root.path().join("transfers");
+        let staging_dir = root.path().join("volumes").join(STAGING_DIR_NAME).join("stage-deadbeef");
+        std::fs::create_dir_all(&transfers_dir).unwrap();
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        std::fs::write(transfers_dir.join("transfer-1.tar.gz"), b"orphan").unwrap();
+        std::fs::write(transfers_dir.join(".tmp-transfer-2-abcd.tar.gz"), b"partial").unwrap();
+        std::fs::write(staging_dir.join(".incoming-transfer.tar.gz"), b"staged").unwrap();
+
+        cleanup_orphaned_transfers_in(root.path());
+
+        assert_eq!(std::fs::read_dir(&transfers_dir).unwrap().count(), 0);
+        assert_eq!(
+            std::fs::read_dir(root.path().join("volumes").join(STAGING_DIR_NAME))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn power_actions_are_rejected_while_server_is_transferring() {
+        let root = tempdir().unwrap();
+        let uuid = "550e8400-e29b-41d4-a716-446655440001";
+        let config = test_config(1, uuid, "http://127.0.0.1:9");
+        let (addr, registry, _) = spawn_daemon_router(root.path(), config).await;
+
+        let server = test_server_record(10, 1, 1024, "transferring");
+        registry.upsert_server(&server).unwrap();
+
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}/api/daemon/servers/10/power"))
+            .bearer_auth("callback-token-1")
+            .json(&json!({
+                "uuid": uuid,
+                "panel_version": "1.0.0-alpha2",
+                "protocol_version": PROTOCOL_VERSION,
+                "signal": "start"
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = resp.json().await.unwrap();
+        assert!(body["message"].as_str().unwrap().contains("transfer is in progress"));
+    }
+
+    #[tokio::test]
+    async fn target_receive_enforces_tokens_checksums_zip_slip_quota_and_live_server_protection() {
+        let src_root = tempdir().unwrap();
+        let dst_root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let dst_uuid = "550e8400-e29b-41d4-a716-446655440002";
+        let config = test_config(2, dst_uuid, "http://127.0.0.1:9");
+        let (dst_addr, dst_registry, _) = spawn_daemon_router(dst_root.path(), config).await;
+        let client = reqwest::Client::new();
+
+        // Prepare a valid archive.
+        let src_vol = src_root.path().join("volumes/20");
+        std::fs::create_dir_all(&src_vol).unwrap();
+        std::fs::write(src_vol.join("hello.txt"), "world").unwrap();
+        let (_, archive_size, archive_sha) = create_transfer_archive(
+            &src_vol,
+            &src_root.path().join("transfers"),
+            501,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let archive_bytes = std::fs::read(src_root.path().join("transfers/transfer-501.tar.gz")).unwrap();
+
+        // 1. Refuse clobbering an already-live server on target node.
+        dst_registry
+            .upsert_server(&test_server_record(99, 2, 1024, "offline"))
+            .unwrap();
+        let clash_resp = client
+            .post(format!("http://{dst_addr}/api/daemon/servers/99/transfer"))
+            .bearer_auth("callback-token-2")
+            .json(&json!({
+                "action": "prepare",
+                "transfer_id": 500,
+                "panel_version": "1.0.0-alpha2",
+                "protocol_version": PROTOCOL_VERSION,
+                "uuid": dst_uuid,
+                "transfer_token": "a".repeat(64),
+                "expected_size": archive_size,
+                "archive_sha256": archive_sha,
+                "server": test_server_payload_json(99, 2, 1024),
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(clash_resp.status(), reqwest::StatusCode::CONFLICT);
+
+        // 2. Prepare server 20 cleanly.
+        let token = "tok_0123456789abcdef0123456789abcdef0123456789abcdef";
+        let prep_resp = client
+            .post(format!("http://{dst_addr}/api/daemon/servers/20/transfer"))
+            .bearer_auth("callback-token-2")
+            .json(&json!({
+                "action": "prepare",
+                "transfer_id": 501,
+                "panel_version": "1.0.0-alpha2",
+                "protocol_version": PROTOCOL_VERSION,
+                "uuid": dst_uuid,
+                "transfer_token": token,
+                "expected_size": archive_size,
+                "archive_sha256": archive_sha,
+                "server": test_server_payload_json(20, 2, 1024),
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(prep_resp.status(), reqwest::StatusCode::OK);
+
+        // 3. Missing or mismatched protocol header must fail closed with 422 without burning token.
+        let missing_proto_resp = client
+            .post(format!("http://{dst_addr}/api/daemon/servers/20/transfer/receive"))
+            .bearer_auth(token)
+            .header("X-Skyport-Transfer-Id", "501")
+            .body(archive_bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_proto_resp.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+
+        let wrong_proto_resp = client
+            .post(format!("http://{dst_addr}/api/daemon/servers/20/transfer/receive"))
+            .bearer_auth(token)
+            .header("X-Skyport-Transfer-Id", "501")
+            .header("X-Skyport-Protocol-Version", (PROTOCOL_VERSION + 1).to_string())
+            .body(archive_bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_proto_resp.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Invalid token must be rejected without burning the real token.
+        let bad_tok_resp = client
+            .post(format!("http://{dst_addr}/api/daemon/servers/20/transfer/receive"))
+            .bearer_auth("wrong-token")
+            .header("X-Skyport-Transfer-Id", "501")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .body(archive_bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_tok_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Wrong server_id must be rejected.
+        let wrong_srv_resp = client
+            .post(format!("http://{dst_addr}/api/daemon/servers/21/transfer/receive"))
+            .bearer_auth(token)
+            .header("X-Skyport-Transfer-Id", "501")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .body(archive_bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_srv_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // 4. Valid token with tampered body -> checksum mismatch (422) & single-use token consumed.
+        let mut tampered = archive_bytes.clone();
+        tampered[0] ^= 0xff;
+        let bad_sum_resp = client
+            .post(format!("http://{dst_addr}/api/daemon/servers/20/transfer/receive"))
+            .bearer_auth(token)
+            .header("X-Skyport-Transfer-Id", "501")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .body(tampered)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_sum_resp.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(dst_registry.get_server(20).unwrap().is_none());
+        assert!(!dst_root.path().join("volumes/20").exists());
+
+        // 5. Reusing the single-use token must fail with 401.
+        let reuse_resp = client
+            .post(format!("http://{dst_addr}/api/daemon/servers/20/transfer/receive"))
+            .bearer_auth(token)
+            .header("X-Skyport-Transfer-Id", "501")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .body(archive_bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reuse_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // 6. Zip-slip / traversal archive must be rejected safely.
+        let evil_archive_path = src_root.path().join("evil.tar.gz");
+        {
+            let encoder = GzEncoder::new(
+                std::fs::File::create(&evil_archive_path).unwrap(),
+                Compression::fast(),
+            );
+            let mut builder = tar::Builder::new(encoder);
+            let mut header = tar::Header::new_old();
+            let p = b"../escaped.txt";
+            header.as_old_mut().name[..p.len()].copy_from_slice(p);
+            header.set_size(4);
+            header.set_mode(0o644);
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_cksum();
+            builder.append(&header, &b"evil"[..]).unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let evil_bytes = std::fs::read(&evil_archive_path).unwrap();
+        let evil_sha = hex_encode(&sha256_bytes(&evil_bytes));
+        let evil_token = "evil_0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        client
+            .post(format!("http://{dst_addr}/api/daemon/servers/22/transfer"))
+            .bearer_auth("callback-token-2")
+            .json(&json!({
+                "action": "prepare",
+                "transfer_id": 502,
+                "panel_version": "1.0.0-alpha2",
+                "protocol_version": PROTOCOL_VERSION,
+                "uuid": dst_uuid,
+                "transfer_token": evil_token,
+                "expected_size": evil_bytes.len() as u64,
+                "archive_sha256": evil_sha,
+                "server": test_server_payload_json(22, 2, 1024),
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        let evil_resp = client
+            .post(format!("http://{dst_addr}/api/daemon/servers/22/transfer/receive"))
+            .bearer_auth(evil_token)
+            .header("X-Skyport-Transfer-Id", "502")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .body(evil_bytes)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(evil_resp.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(dst_registry.get_server(22).unwrap().is_none());
+        assert!(!outside.path().join("escaped.txt").exists());
+        assert!(!dst_root.path().join("volumes/escaped.txt").exists());
+
+        // 7. Quota enforcement: 1 MiB limit rejects > 1 MiB unpacked archive.
+        let bomb_vol = src_root.path().join("volumes/23");
+        std::fs::create_dir_all(&bomb_vol).unwrap();
+        std::fs::write(bomb_vol.join("big.bin"), vec![0u8; 2 * 1024 * 1024]).unwrap();
+        let (bomb_path, bomb_size, bomb_sha) = create_transfer_archive(
+            &bomb_vol,
+            &src_root.path().join("transfers"),
+            503,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let bomb_bytes = std::fs::read(&bomb_path).unwrap();
+        let bomb_token = "bomb_0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        client
+            .post(format!("http://{dst_addr}/api/daemon/servers/23/transfer"))
+            .bearer_auth("callback-token-2")
+            .json(&json!({
+                "action": "prepare",
+                "transfer_id": 503,
+                "panel_version": "1.0.0-alpha2",
+                "protocol_version": PROTOCOL_VERSION,
+                "uuid": dst_uuid,
+                "transfer_token": bomb_token,
+                "expected_size": bomb_size,
+                "archive_sha256": bomb_sha,
+                "server": test_server_payload_json(23, 2, 1),
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        let bomb_resp = client
+            .post(format!("http://{dst_addr}/api/daemon/servers/23/transfer/receive"))
+            .bearer_auth(bomb_token)
+            .header("X-Skyport-Transfer-Id", "503")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .body(bomb_bytes)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bomb_resp.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        let bomb_json: Value = bomb_resp.json().await.unwrap();
+        assert_eq!(bomb_json["message"], QUOTA_EXCEEDED_MESSAGE);
+        assert!(dst_registry.get_server(23).unwrap().is_none());
+        assert!(!dst_root.path().join("volumes/23").exists());
+    }
+
+    #[tokio::test]
+    async fn target_cancel_removes_unfinalized_server_but_preserves_finalized_server() {
+        let src_root = tempdir().unwrap();
+        let dst_root = tempdir().unwrap();
+        let dst_uuid = "550e8400-e29b-41d4-a716-446655440003";
+        let config = test_config(2, dst_uuid, "http://127.0.0.1:9");
+        let (dst_addr, dst_registry, _) = spawn_daemon_router(dst_root.path(), config).await;
+        let client = reqwest::Client::new();
+
+        let src_vol = src_root.path().join("volumes/30");
+        std::fs::create_dir_all(&src_vol).unwrap();
+        std::fs::write(src_vol.join("data.txt"), "payload").unwrap();
+        let (archive_path, archive_size, archive_sha) = create_transfer_archive(
+            &src_vol,
+            &src_root.path().join("transfers"),
+            601,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let archive_bytes = std::fs::read(&archive_path).unwrap();
+
+        // Unfinalized receive -> cancel removes server & volume.
+        let tok1 = "tok1_0123456789abcdef0123456789abcdef0123456789abcdef";
+        client
+            .post(format!("http://{dst_addr}/api/daemon/servers/30/transfer"))
+            .bearer_auth("callback-token-2")
+            .json(&json!({
+                "action": "prepare",
+                "transfer_id": 601,
+                "panel_version": "1.0.0-alpha2",
+                "protocol_version": PROTOCOL_VERSION,
+                "uuid": dst_uuid,
+                "transfer_token": tok1,
+                "expected_size": archive_size,
+                "archive_sha256": archive_sha,
+                "server": test_server_payload_json(30, 2, 1024),
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        client
+            .post(format!("http://{dst_addr}/api/daemon/servers/30/transfer/receive"))
+            .bearer_auth(tok1)
+            .header("X-Skyport-Transfer-Id", "601")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .body(archive_bytes.clone())
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        assert!(dst_registry.get_server(30).unwrap().is_some());
+        assert!(dst_root.path().join("volumes/30/data.txt").exists());
+
+        client
+            .post(format!("http://{dst_addr}/api/daemon/servers/30/transfer"))
+            .bearer_auth("callback-token-2")
+            .json(&json!({
+                "action": "cancel",
+                "transfer_id": 601,
+                "panel_version": "1.0.0-alpha2",
+                "protocol_version": PROTOCOL_VERSION,
+                "uuid": dst_uuid,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        assert!(dst_registry.get_server(30).unwrap().is_none());
+        assert!(!dst_root.path().join("volumes/30").exists());
+
+        // Finalized via /servers/sync -> late cancel must NOT delete the live server.
+        let tok2 = "tok2_0123456789abcdef0123456789abcdef0123456789abcdef";
+        client
+            .post(format!("http://{dst_addr}/api/daemon/servers/31/transfer"))
+            .bearer_auth("callback-token-2")
+            .json(&json!({
+                "action": "prepare",
+                "transfer_id": 602,
+                "panel_version": "1.0.0-alpha2",
+                "protocol_version": PROTOCOL_VERSION,
+                "uuid": dst_uuid,
+                "transfer_token": tok2,
+                "expected_size": archive_size,
+                "archive_sha256": archive_sha,
+                "server": test_server_payload_json(31, 2, 1024),
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        client
+            .post(format!("http://{dst_addr}/api/daemon/servers/31/transfer/receive"))
+            .bearer_auth(tok2)
+            .header("X-Skyport-Transfer-Id", "602")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .body(archive_bytes)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        client
+            .post(format!("http://{dst_addr}/api/daemon/servers/sync"))
+            .bearer_auth("callback-token-2")
+            .json(&json!({
+                "uuid": dst_uuid,
+                "panel_version": "1.0.0-alpha2",
+                "protocol_version": PROTOCOL_VERSION,
+                "server": test_server_payload_json(31, 2, 1024),
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        client
+            .post(format!("http://{dst_addr}/api/daemon/servers/31/transfer"))
+            .bearer_auth("callback-token-2")
+            .json(&json!({
+                "action": "cancel",
+                "transfer_id": 602,
+                "panel_version": "1.0.0-alpha2",
+                "protocol_version": PROTOCOL_VERSION,
+                "uuid": dst_uuid,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        assert!(dst_registry.get_server(31).unwrap().is_some());
+        assert!(dst_root.path().join("volumes/31/data.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn end_to_end_transfer_between_two_daemon_routers_streams_verifies_and_unpacks() {
+        let src_root = tempdir().unwrap();
+        let dst_root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), "do-not-read").unwrap();
+
+        let callbacks: Arc<AsyncMutex<Vec<Value>>> = Arc::new(AsyncMutex::new(Vec::new()));
+        let callbacks_clone = Arc::clone(&callbacks);
+
+        let panel_router = Router::new()
+            .route(
+                "/api/daemon/servers/{server_id}/runtime",
+                post(|AxumState(cb): AxumState<Arc<AsyncMutex<Vec<Value>>>>, AxumJson(body): AxumJson<Value>| async move {
+                    cb.lock().await.push(body);
+                    AxumJson(json!({"ok": true}))
+                }),
+            )
+            .with_state(callbacks_clone);
+        let panel_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let panel_addr = panel_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(panel_listener, panel_router).await.unwrap();
+        });
+
+        let panel_url = format!("http://{panel_addr}");
+        let src_uuid = "550e8400-e29b-41d4-a716-446655440010";
+        let dst_uuid = "550e8400-e29b-41d4-a716-446655440020";
+
+        let (src_addr, src_registry, _) =
+            spawn_daemon_router(src_root.path(), test_config(1, src_uuid, &panel_url)).await;
+        let (dst_addr, dst_registry, _) =
+            spawn_daemon_router(dst_root.path(), test_config(2, dst_uuid, &panel_url)).await;
+
+        let server_id = 77;
+        let transfer_id = 9001;
+        src_registry
+            .upsert_server(&test_server_record(server_id, 1, 1024, "offline"))
+            .unwrap();
+
+        let src_vol = src_root.path().join("volumes/77");
+        std::fs::create_dir_all(src_vol.join("plugins")).unwrap();
+        std::fs::write(src_vol.join("server.properties"), "motd=Transferred\n").unwrap();
+        std::fs::write(src_vol.join("plugins/config.yml"), "enabled: true\n").unwrap();
+        symlink(outside.path().join("secret"), src_vol.join("host-link")).unwrap();
+
+        let client = reqwest::Client::new();
+
+        // 1. Trigger archive on source daemon.
+        client
+            .post(format!("http://{src_addr}/api/daemon/servers/{server_id}/transfer"))
+            .bearer_auth("callback-token-1")
+            .json(&json!({
+                "action": "archive",
+                "transfer_id": transfer_id,
+                "panel_version": "1.0.0-alpha2",
+                "protocol_version": PROTOCOL_VERSION,
+                "uuid": src_uuid,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        // Wait for source daemon to report "transferring" with size + sha256.
+        let mut ready_cb: Option<Value> = None;
+        for _ in 0..50 {
+            let guard = callbacks.lock().await;
+            if let Some(found) = guard
+                .iter()
+                .find(|cb| cb["transfer_status"] == "transferring" && cb["transfer_archive_sha256"].is_string())
+            {
+                ready_cb = Some(found.clone());
+                break;
+            }
+            drop(guard);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let ready_cb = ready_cb.expect("source daemon did not report transferring callback");
+        let expected_size = ready_cb["transfer_archive_size"].as_u64().unwrap();
+        let archive_sha256 = ready_cb["transfer_archive_sha256"].as_str().unwrap().to_string();
+
+        // 2. Prepare target daemon with one-time token.
+        let one_time_token = "e2e_one_time_token_0123456789abcdef0123456789abcdef";
+        client
+            .post(format!("http://{dst_addr}/api/daemon/servers/{server_id}/transfer"))
+            .bearer_auth("callback-token-2")
+            .json(&json!({
+                "action": "prepare",
+                "transfer_id": transfer_id,
+                "panel_version": "1.0.0-alpha2",
+                "protocol_version": PROTOCOL_VERSION,
+                "uuid": dst_uuid,
+                "transfer_token": one_time_token,
+                "expected_size": expected_size,
+                "archive_sha256": archive_sha256,
+                "server": test_server_payload_json(server_id, 2, 1024),
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        // 3. Instruct source daemon to push to target daemon.
+        client
+            .post(format!("http://{src_addr}/api/daemon/servers/{server_id}/transfer"))
+            .bearer_auth("callback-token-1")
+            .json(&json!({
+                "action": "push",
+                "transfer_id": transfer_id,
+                "panel_version": "1.0.0-alpha2",
+                "protocol_version": PROTOCOL_VERSION,
+                "uuid": src_uuid,
+                "target_url": format!("http://{dst_addr}/api/daemon/servers/{server_id}/transfer/receive"),
+                "transfer_token": one_time_token,
+                "target_protocol_version": PROTOCOL_VERSION,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        // 4. Wait for source daemon to report "completed".
+        let mut completed = false;
+        for _ in 0..50 {
+            let guard = callbacks.lock().await;
+            if guard.iter().any(|cb| cb["transfer_status"] == "completed") {
+                completed = true;
+                break;
+            }
+            drop(guard);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(completed, "source daemon did not report completed transfer");
+
+        // 5. Verify target server registry, target volume contents, symlink preservation, and source cleanup.
+        let target_server = dst_registry.get_server(server_id).unwrap().unwrap();
+        assert_eq!(target_server.node_id, 2);
+        assert_eq!(target_server.status, "offline");
+
+        let dst_vol = dst_root.path().join("volumes/77");
+        assert_eq!(
+            std::fs::read_to_string(dst_vol.join("server.properties")).unwrap(),
+            "motd=Transferred\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dst_vol.join("plugins/config.yml")).unwrap(),
+            "enabled: true\n"
+        );
+        assert_eq!(
+            std::fs::read_link(dst_vol.join("host-link")).unwrap(),
+            outside.path().join("secret")
+        );
+        assert!(!src_root.path().join(format!("transfers/transfer-{transfer_id}.tar.gz")).exists());
+    }
+
+    #[tokio::test]
+    async fn zero_disk_mib_allows_unlimited_receive_and_source_cancel_restores_offline() {
+        let src_root = tempdir().unwrap();
+        let dst_root = tempdir().unwrap();
+        let src_uuid = "550e8400-e29b-41d4-a716-446655440030";
+        let dst_uuid = "550e8400-e29b-41d4-a716-446655440031";
+        let (src_addr, src_registry, _) =
+            spawn_daemon_router(src_root.path(), test_config(1, src_uuid, "http://127.0.0.1:9")).await;
+        let (dst_addr, dst_registry, _) =
+            spawn_daemon_router(dst_root.path(), test_config(2, dst_uuid, "http://127.0.0.1:9")).await;
+
+        let client = reqwest::Client::new();
+
+        // disk_mib == 0 allows 2 MiB unpack cleanly.
+        let src_vol = src_root.path().join("volumes/88");
+        std::fs::create_dir_all(&src_vol).unwrap();
+        std::fs::write(src_vol.join("big.bin"), vec![7u8; 2 * 1024 * 1024]).unwrap();
+        let (archive_path, archive_size, archive_sha) = create_transfer_archive(
+            &src_vol,
+            &src_root.path().join("transfers"),
+            801,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let archive_bytes = std::fs::read(&archive_path).unwrap();
+        let token = "unlim_0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        client
+            .post(format!("http://{dst_addr}/api/daemon/servers/88/transfer"))
+            .bearer_auth("callback-token-2")
+            .json(&json!({
+                "action": "prepare",
+                "transfer_id": 801,
+                "panel_version": "1.0.0-alpha2",
+                "protocol_version": PROTOCOL_VERSION,
+                "uuid": dst_uuid,
+                "transfer_token": token,
+                "expected_size": archive_size,
+                "archive_sha256": archive_sha,
+                "server": test_server_payload_json(88, 2, 0),
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        client
+            .post(format!("http://{dst_addr}/api/daemon/servers/88/transfer/receive"))
+            .bearer_auth(token)
+            .header("X-Skyport-Transfer-Id", "801")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .body(archive_bytes)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        assert!(dst_registry.get_server(88).unwrap().is_some());
+        assert_eq!(
+            std::fs::metadata(dst_root.path().join("volumes/88/big.bin"))
+                .unwrap()
+                .len(),
+            2 * 1024 * 1024
+        );
+
+        // Source cancel deletes transfer archive and restores transferring server to offline.
+        src_registry
+            .upsert_server(&test_server_record(88, 1, 0, "transferring"))
+            .unwrap();
+        assert!(archive_path.exists());
+
+        client
+            .post(format!("http://{src_addr}/api/daemon/servers/88/transfer"))
+            .bearer_auth("callback-token-1")
+            .json(&json!({
+                "action": "cancel",
+                "transfer_id": 801,
+                "panel_version": "1.0.0-alpha2",
+                "protocol_version": PROTOCOL_VERSION,
+                "uuid": src_uuid,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        assert!(!archive_path.exists());
+        assert_eq!(src_registry.get_server_status(88).unwrap().as_deref(), Some("offline"));
+    }
+
+    #[tokio::test]
+    async fn handle_transfer_rejects_unauthorized_before_action_and_rejects_unknown_action() {
+        let root = tempdir().unwrap();
+        let uuid = "550e8400-e29b-41d4-a716-446655440040";
+        let (addr, _, _) =
+            spawn_daemon_router(root.path(), test_config(1, uuid, "http://127.0.0.1:9")).await;
+        let client = reqwest::Client::new();
+
+        // Missing auth fails with 401 even if prepare fields are missing.
+        let unauth = client
+            .post(format!("http://{addr}/api/daemon/servers/1/transfer"))
+            .json(&json!({
+                "action": "prepare",
+                "transfer_id": 1,
+                "panel_version": "1.0.0-alpha2",
+                "protocol_version": PROTOCOL_VERSION,
+                "uuid": uuid,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Unknown action returns 422 JSON error.
+        let unknown = client
+            .post(format!("http://{addr}/api/daemon/servers/1/transfer"))
+            .bearer_auth("callback-token-1")
+            .json(&json!({
+                "action": "bogus",
+                "transfer_id": 1,
+                "panel_version": "1.0.0-alpha2",
+                "protocol_version": PROTOCOL_VERSION,
+                "uuid": uuid,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = unknown.json().await.unwrap();
+        assert!(body["message"].as_str().unwrap().contains("Invalid transfer action payload"));
+    }
+}

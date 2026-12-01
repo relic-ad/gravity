@@ -255,15 +255,18 @@ fn is_transient_docker_error(error: &anyhow::Error) -> bool {
 fn should_reconcile_status(status: &str) -> bool {
     match status {
         "pending" | "starting" | "running" | "stopping" | "restarting" => true,
-        "offline" => false,
+        "offline" | "install_failed" | "transferring" => false,
         "installing" => true,
-        "install_failed" => false,
         _ => true,
     }
 }
 
 async fn should_reconcile(server: &ManagedServerRecord, config: &DaemonConfig) -> bool {
     if config.panel.node_id != Some(server.node_id) {
+        return false;
+    }
+
+    if crate::api::has_active_transfer(server.id) {
         return false;
     }
 
@@ -283,11 +286,15 @@ async fn reconcile_server(
     config: DaemonConfig,
     cancellation: CancellationToken,
 ) -> Result<()> {
-    if cancellation.is_cancelled() {
+    if cancellation.is_cancelled()
+        || server.status == "transferring"
+        || crate::api::has_active_transfer(server.id)
+    {
         return Ok(());
     }
 
     match server.status.as_str() {
+        "transferring" | "offline" | "install_failed" => return Ok(()),
         "pending" | "installing" => {
             provision_and_install(&registry, &mut server, &config, &cancellation).await?;
         }
@@ -541,12 +548,21 @@ async fn provision_and_install(
     }
 }
 
+fn is_server_transferring(registry: &ServerRegistry, server_id: u64) -> Result<bool> {
+    Ok(crate::api::has_active_transfer(server_id)
+        || registry.get_server_status(server_id)?.as_deref() == Some("transferring"))
+}
+
 async fn boot_server(
     registry: &ServerRegistry,
     server: &mut ManagedServerRecord,
     config: &DaemonConfig,
     cancellation: &CancellationToken,
 ) -> Result<()> {
+    if is_server_transferring(registry, server.id)? {
+        return Ok(());
+    }
+
     // The heavy preparation (permissions, quota scan, image pull, container
     // creation) is limited to a few servers at a time. The slot is released
     // before waiting for the startup marker, which is cheap.
@@ -554,6 +570,10 @@ async fn boot_server(
         _ = cancellation.cancelled() => return Ok(()),
         permit = BOOT_SLOTS.acquire() => permit.context("boot slots closed")?,
     };
+
+    if is_server_transferring(registry, server.id)? {
+        return Ok(());
+    }
 
     let container_id = start_runtime_container(registry, server, config, cancellation).await?;
     drop(permit);
@@ -2001,6 +2021,7 @@ mod tests {
         assert!(super::should_reconcile_status("starting"));
         assert!(!super::should_reconcile_status("offline"));
         assert!(!super::should_reconcile_status("install_failed"));
+        assert!(!super::should_reconcile_status("transferring"));
     }
     use super::*;
     use crate::server_registry::ServerRegistry;

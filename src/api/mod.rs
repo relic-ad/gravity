@@ -1,10 +1,14 @@
 mod filesystem;
 mod backups;
+mod transfers;
 mod websocket;
 
 use filesystem::*;
 use backups::*;
+use transfers::*;
 use websocket::*;
+
+pub use transfers::{cleanup_orphaned_transfers, has_active_transfer};
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock};
@@ -33,7 +37,9 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::config::{DaemonConfig, NodeSection, managed_server_volume_path, project_root};
+use crate::config::{DaemonConfig, NodeSection, managed_server_volume_path};
+#[cfg(test)]
+use crate::config::project_root;
 use crate::configuration;
 use crate::docker::{DockerOutput, docker_command};
 #[cfg(test)]
@@ -52,6 +58,7 @@ struct ApiState {
     config_rx: watch::Receiver<DaemonConfig>,
     config_tx: watch::Sender<DaemonConfig>,
     server_registry: ServerRegistry,
+    transfers: TransferManager,
 }
 
 #[derive(Debug, Deserialize)]
@@ -285,9 +292,9 @@ pub(super) enum PowerSignal {
 }
 
 #[derive(Debug, Deserialize)]
-struct ServerPayload {
-    id: u64,
-    node_id: u64,
+pub(super) struct ServerPayload {
+    pub(super) id: u64,
+    pub(super) node_id: u64,
     name: String,
     status: String,
     #[serde(rename = "volume_path")]
@@ -456,6 +463,7 @@ impl ApiService {
             config_rx: self.config_rx.clone(),
             config_tx: self.config_tx.clone(),
             server_registry: self.server_registry.clone(),
+            transfers: TransferManager::shared(),
         };
         let mut running: Option<RunningServer> = None;
 
@@ -605,6 +613,11 @@ fn build_router(state: ApiState) -> Router {
 
     Router::new()
         .merge(authenticated_routes)
+        // Target transfer receive authenticates via a single-use transfer token and streams large archives.
+        .route(
+            "/api/daemon/servers/{server_id}/transfer/receive",
+            post(receive_transfer).layer(DefaultBodyLimit::disable()),
+        )
         // WebSocket upgrades authenticate inside WS frames (`authorize_ws`), not via Bearer header.
         .route("/api/daemon/servers/{server_id}/ws", get(server_ws))
         .layer(DefaultBodyLimit::max(MAX_API_JSON_BODY_BYTES))
@@ -758,7 +771,6 @@ async fn sync_server(
         ));
     }
 
-    let expected_volume_path = format!("volumes/{}", payload.server.id);
     managed_server_volume_path(payload.server.id).map_err(internal_error)?;
 
     let existing = state
@@ -771,24 +783,48 @@ async fn sync_server(
             )
         })?;
 
-    let server = ManagedServerRecord {
-        id: payload.server.id,
-        node_id: payload.server.node_id,
-        name: payload.server.name,
-        status: payload.server.status,
+    let server = build_managed_server_from_payload(payload.server);
+
+    state
+        .server_registry
+        .upsert_server(&server)
+        .map_err(|error| {
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to persist server state: {error}"),
+            )
+        })?;
+
+    state.transfers.mark_server_finalized(server.id);
+
+    handle_synced_server_update(&state.server_registry, existing.as_ref(), &server)
+        .await
+        .map_err(internal_error)?;
+
+    info!(server_id = server.id, node_id = server.node_id, name = %server.name, "server state synced");
+
+    Ok(Json(ApiSuccessResponse { ok: true }))
+}
+
+pub(super) fn build_managed_server_from_payload(payload: ServerPayload) -> ManagedServerRecord {
+    let expected_volume_path = format!("volumes/{}", payload.id);
+
+    ManagedServerRecord {
+        id: payload.id,
+        node_id: payload.node_id,
+        name: payload.name,
+        status: payload.status,
         volume_path: expected_volume_path,
-        created_at: payload.server.created_at,
-        updated_at: payload.server.updated_at,
-        docker_image: payload.server.docker_image,
-        allocation: payload.server.allocation.into(),
+        created_at: payload.created_at,
+        updated_at: payload.updated_at,
+        docker_image: payload.docker_image,
+        allocation: payload.allocation.into(),
         allocations: payload
-            .server
             .allocations
             .into_iter()
             .map(Into::into)
             .collect(),
         firewall_rules: payload
-            .server
             .firewall_rules
             .into_iter()
             .map(|rule| ManagedServerFirewallRule {
@@ -802,7 +838,6 @@ async fn sync_server(
             })
             .collect(),
         interconnects: payload
-            .server
             .interconnects
             .into_iter()
             .map(|ic| ManagedServerInterconnect {
@@ -811,7 +846,6 @@ async fn sync_server(
             })
             .collect(),
         workflows: payload
-            .server
             .workflows
             .into_iter()
             .map(|w| ManagedServerWorkflow {
@@ -832,55 +866,37 @@ async fn sync_server(
         container_id: None,
         last_error: None,
         user: ManagedServerUser {
-            id: payload.server.user.id,
-            name: payload.server.user.name,
-            email: payload.server.user.email,
+            id: payload.user.id,
+            name: payload.user.name,
+            email: payload.user.email,
         },
         limits: ManagedServerLimits {
-            memory_mib: payload.server.limits.memory_mib,
-            cpu_limit: payload.server.limits.cpu_limit,
-            disk_mib: payload.server.limits.disk_mib,
+            memory_mib: payload.limits.memory_mib,
+            cpu_limit: payload.limits.cpu_limit,
+            disk_mib: payload.limits.disk_mib,
         },
         cargo: ManagedServerCargo {
-            id: payload.server.cargo.id,
-            name: payload.server.cargo.name,
-            slug: payload.server.cargo.slug,
-            source_type: payload.server.cargo.source_type,
-            startup_command: payload.server.cargo.startup_command,
-            config_files: payload.server.cargo.config_files,
-            config_startup: payload.server.cargo.config_startup,
-            config_logs: payload.server.cargo.config_logs,
-            config_stop: payload.server.cargo.config_stop,
-            install_script: payload.server.cargo.install_script,
-            install_container: payload.server.cargo.install_container,
-            install_entrypoint: payload.server.cargo.install_entrypoint,
-            requires_privileged: payload.server.cargo.requires_privileged,
-            features: payload.server.cargo.features,
-            docker_images: payload.server.cargo.docker_images,
-            file_denylist: payload.server.cargo.file_denylist,
-            file_hidden_list: payload.server.cargo.file_hidden_list,
-            variables: payload.server.cargo.variables,
-            definition: payload.server.cargo.definition,
+            id: payload.cargo.id,
+            name: payload.cargo.name,
+            slug: payload.cargo.slug,
+            source_type: payload.cargo.source_type,
+            startup_command: payload.cargo.startup_command,
+            config_files: payload.cargo.config_files,
+            config_startup: payload.cargo.config_startup,
+            config_logs: payload.cargo.config_logs,
+            config_stop: payload.cargo.config_stop,
+            install_script: payload.cargo.install_script,
+            install_container: payload.cargo.install_container,
+            install_entrypoint: payload.cargo.install_entrypoint,
+            requires_privileged: payload.cargo.requires_privileged,
+            features: payload.cargo.features,
+            docker_images: payload.cargo.docker_images,
+            file_denylist: payload.cargo.file_denylist,
+            file_hidden_list: payload.cargo.file_hidden_list,
+            variables: payload.cargo.variables,
+            definition: payload.cargo.definition,
         },
-    };
-
-    state
-        .server_registry
-        .upsert_server(&server)
-        .map_err(|error| {
-            error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to persist server state: {error}"),
-            )
-        })?;
-
-    handle_synced_server_update(&state.server_registry, existing.as_ref(), &server)
-        .await
-        .map_err(internal_error)?;
-
-    info!(server_id = server.id, node_id = server.node_id, name = %server.name, "server state synced");
-
-    Ok(Json(ApiSuccessResponse { ok: true }))
+    }
 }
 
 async fn delete_server(
@@ -1342,149 +1358,6 @@ async fn stream_body_to_file(
     Ok(written)
 }
 
-#[derive(Debug, Deserialize)]
-struct TransferRequest {
-    action: String,
-    transfer_id: u64,
-    #[allow(dead_code)]
-    panel_version: String,
-    protocol_version: u32,
-    uuid: String,
-}
-
-async fn handle_transfer(
-    Path(server_id): Path<u64>,
-    State(state): State<ApiState>,
-    headers: HeaderMap,
-    Json(payload): Json<TransferRequest>,
-) -> std::result::Result<Json<ApiSuccessResponse>, (StatusCode, Json<ApiErrorResponse>)> {
-    let config = state.config_rx.borrow().clone();
-    authorize_request(&config, &headers)?;
-    ensure_compatible_request(&config, &payload.uuid, payload.protocol_version)?;
-
-    let _server = state
-        .server_registry
-        .get_server(server_id)
-        .map_err(internal_error)?
-        .ok_or_else(|| error_response(StatusCode::NOT_FOUND, "Server not found.".to_string()))?;
-
-    match payload.action.as_str() {
-        "archive" => {
-            info!(server_id, transfer_id = payload.transfer_id, "starting transfer archive");
-
-            let _ = state.server_registry.append_console_message(
-                server_id,
-                "system",
-                "Transfer started. Archiving server files...",
-            );
-
-            let registry = state.server_registry.clone();
-            let transfer_id = payload.transfer_id;
-            let config = config.clone();
-            let volume_path = managed_server_volume_path(server_id).map_err(internal_error)?;
-            let backups_dir = project_root().map_err(internal_error)?.join("transfers");
-
-            tokio::spawn(async move {
-                let _ = std::fs::create_dir_all(&backups_dir);
-                let archive_path = backups_dir.join(format!("transfer-{transfer_id}.tar.gz"));
-
-                // Archive the server volume.
-                let output = tokio::process::Command::new("tar")
-                    .arg("czf")
-                    .arg(&archive_path)
-                    .arg("-C")
-                    .arg(&volume_path)
-                    .arg(".")
-                    .output()
-                    .await;
-
-                match output {
-                    Ok(out) if out.status.success() => {
-                        let size = std::fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
-
-                        let _ = registry.append_console_message(
-                            server_id,
-                            "system",
-                            &format!("Archive complete ({} bytes). Ready for transfer.", size),
-                        );
-
-                        let _ = notify_transfer_status(
-                            &config, server_id, transfer_id, "transferring", 50, size, None,
-                        ).await;
-                    }
-                    _ => {
-                        let _ = registry.append_console_message(
-                            server_id,
-                            "system",
-                            "Transfer archive failed.",
-                        );
-
-                        let _ = notify_transfer_status(
-                            &config, server_id, transfer_id, "failed", 0, 0,
-                            Some("Failed to create transfer archive."),
-                        ).await;
-                    }
-                }
-            });
-        }
-        "cancel" => {
-            info!(server_id, transfer_id = payload.transfer_id, "transfer cancelled");
-
-            // Clean up the archive if it exists.
-            let transfers_dir = project_root().map_err(internal_error)?.join("transfers");
-            let archive_path = transfers_dir.join(format!("transfer-{}.tar.gz", payload.transfer_id));
-            let _ = std::fs::remove_file(&archive_path);
-
-            let _ = state.server_registry.append_console_message(
-                server_id,
-                "system",
-                "Transfer has been cancelled.",
-            );
-        }
-        _ => {
-            return Err(error_response(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!("Unknown transfer action: {}", payload.action),
-            ));
-        }
-    }
-
-    Ok(Json(ApiSuccessResponse { ok: true }))
-}
-
-async fn notify_transfer_status(
-    config: &DaemonConfig,
-    server_id: u64,
-    transfer_id: u64,
-    status: &str,
-    progress: u8,
-    archive_size: u64,
-    error: Option<&str>,
-) -> Result<()> {
-    let panel_url = config.panel.url.trim_end_matches('/');
-    let daemon_secret = config.panel.daemon_secret.as_deref().context("missing daemon secret")?;
-
-    crate::http::client()
-        .post(format!("{panel_url}/api/daemon/servers/{server_id}/runtime"))
-        .bearer_auth(daemon_secret)
-        .json(&serde_json::json!({
-            "uuid": config.daemon.uuid,
-            "version": env!("CARGO_PKG_VERSION"),
-            "protocol_version": PROTOCOL_VERSION,
-            "status": null,
-            "transfer_id": transfer_id,
-            "transfer_status": status,
-            "transfer_progress": progress,
-            "transfer_archive_size": archive_size,
-            "transfer_error": error,
-        }))
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await?;
-
-    Ok(())
-}
-
 async fn power_server(
     Path(server_id): Path<u64>,
     State(state): State<ApiState>,
@@ -1497,6 +1370,13 @@ async fn power_server(
     ensure_compatible_request(&config, &payload.uuid, payload.protocol_version)?;
 
     let mut server = load_managed_server(&state.server_registry, &config, server_id)?;
+
+    if server.status == "transferring" || state.transfers.has_active_server_transfer(server_id) {
+        return Err(error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Power actions are disabled while a server transfer is in progress.".to_string(),
+        ));
+    }
 
     apply_power_signal(&state.server_registry, &server, payload.signal)
         .await
@@ -1869,6 +1749,10 @@ pub(super) async fn apply_power_signal(
     server: &ManagedServerRecord,
     signal: PowerSignal,
 ) -> Result<()> {
+    if server.status == "transferring" || has_active_transfer(server.id) {
+        bail!("Power actions are disabled while a server transfer is in progress.");
+    }
+
     match signal {
         PowerSignal::Start => {
             let is_running = container_is_running(server.id).await?;
@@ -2465,6 +2349,7 @@ mod tests {
             config_rx,
             config_tx,
             server_registry: registry.clone(),
+            transfers: TransferManager::new(),
         };
         let router = Router::new()
             .route("/api/daemon/servers/{server_id}/ws", get(server_ws))
@@ -2604,6 +2489,7 @@ mod tests {
             config_rx,
             config_tx,
             server_registry: registry.clone(),
+            transfers: TransferManager::new(),
         };
         let router = Router::new()
             .route("/api/daemon/servers/{server_id}/ws", get(server_ws))
@@ -3673,6 +3559,7 @@ public class Run {
             config_rx,
             config_tx,
             server_registry: registry.clone(),
+            transfers: TransferManager::new(),
         };
         let router = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

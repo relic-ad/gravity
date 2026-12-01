@@ -355,6 +355,37 @@ impl Dir {
         Ok(())
     }
 
+    /// Reads the target of the symbolic link `name` without following it.
+    pub fn read_link(&self, name: &OsStr) -> io::Result<OsString> {
+        let name = entry_name(name)?;
+        let mut capacity = 4096_usize;
+
+        loop {
+            let mut buffer = vec![0_u8; capacity];
+            // SAFETY: `self.0` is open, `name` is NUL terminated, and `buffer` has `capacity` bytes.
+            let len = unsafe {
+                libc::readlinkat(
+                    self.0.as_raw_fd(),
+                    name.as_ptr(),
+                    buffer.as_mut_ptr().cast::<libc::c_char>(),
+                    buffer.len(),
+                )
+            };
+            if len < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let len = len as usize;
+            if len < buffer.len() {
+                buffer.truncate(len);
+                return Ok(OsString::from_vec(buffer));
+            }
+            if capacity >= 64 * 1024 {
+                return Err(invalid_input("symbolic link target is too long"));
+            }
+            capacity *= 2;
+        }
+    }
+
     /// Changes the owner of the entry `name` itself (a symlink is not followed).
     pub fn lchown(&self, name: &OsStr, uid: u32, gid: u32) -> io::Result<()> {
         let name = entry_name(name)?;
@@ -385,15 +416,56 @@ impl Dir {
         to_name: &OsStr,
         on_bytes: &mut dyn FnMut(u64) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.copy_tree_at_depth(name, to, to_name, on_bytes, 0)
+        let mut options = CopyTreeOptions {
+            on_bytes,
+            symlink_mode: SymlinkCopyMode::Reject,
+            preserve_ownership: false,
+        };
+        self.copy_tree_impl(name, to, to_name, &mut options, 0)
     }
 
-    fn copy_tree_at_depth(
+    /// Moves `name` to `to_name` inside `to`, falling back to a symlink-safe
+    /// recursive copy + remove when `rename` returns `EXDEV` (cross-device move).
+    pub fn move_entry_exdev_safe(
         &self,
         name: &OsStr,
         to: &Dir,
         to_name: &OsStr,
-        on_bytes: &mut dyn FnMut(u64) -> io::Result<()>,
+    ) -> io::Result<()> {
+        match self.rename(name, to, to_name, false) {
+            Ok(()) => Ok(()),
+            Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
+                self.copy_tree_preserving_symlinks(name, to, to_name, 0)?;
+                self.remove_tree(name)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Copies a trusted staging tree (including symlinks as links, never
+    /// following them) into `to`. Used as an `EXDEV` fallback for transfers.
+    pub fn copy_tree_preserving_symlinks(
+        &self,
+        name: &OsStr,
+        to: &Dir,
+        to_name: &OsStr,
+        depth: usize,
+    ) -> io::Result<()> {
+        let mut noop = |_| Ok(());
+        let mut options = CopyTreeOptions {
+            on_bytes: &mut noop,
+            symlink_mode: SymlinkCopyMode::Preserve,
+            preserve_ownership: true,
+        };
+        self.copy_tree_impl(name, to, to_name, &mut options, depth)
+    }
+
+    fn copy_tree_impl(
+        &self,
+        name: &OsStr,
+        to: &Dir,
+        to_name: &OsStr,
+        options: &mut CopyTreeOptions<'_>,
         depth: usize,
     ) -> io::Result<()> {
         if depth > MAX_TREE_DEPTH {
@@ -408,10 +480,14 @@ impl Dir {
                 let target = to.open_dir(to_name)?;
 
                 for (child, _) in source.entries()? {
-                    source.copy_tree_at_depth(&child, &target, &child, on_bytes, depth + 1)?;
+                    source.copy_tree_impl(&child, &target, &child, options, depth + 1)?;
                 }
 
-                set_fd_mode(&target, stat.mode)
+                set_fd_mode(&target, stat.mode)?;
+                if options.preserve_ownership {
+                    let _ = fchown(&target, stat.uid, stat.gid);
+                }
+                Ok(())
             }
             EntryKind::File => {
                 let mut source = self.open_file(name, OpenMode::read())?;
@@ -423,12 +499,32 @@ impl Dir {
                         ..OpenMode::default()
                     },
                 )?;
-                copy_counted(&mut source, &mut target, on_bytes)?;
-                set_fd_mode(&target, stat.mode)
+                copy_counted(&mut source, &mut target, options.on_bytes)?;
+                set_fd_mode(&target, stat.mode)?;
+                if options.preserve_ownership {
+                    let _ = fchown(&target, stat.uid, stat.gid);
+                }
+                Ok(())
             }
-            EntryKind::Symlink | EntryKind::Other => {
-                Err(invalid_input("symlinks and special files cannot be copied"))
-            }
+            EntryKind::Symlink => match options.symlink_mode {
+                SymlinkCopyMode::Reject => {
+                    Err(invalid_input("symlinks and special files cannot be copied"))
+                }
+                SymlinkCopyMode::Preserve => {
+                    let link_target = self.read_link(name)?;
+                    to.symlink(&link_target, to_name)?;
+                    if options.preserve_ownership {
+                        let _ = to.lchown(to_name, stat.uid, stat.gid);
+                    }
+                    Ok(())
+                }
+            },
+            EntryKind::Other => match options.symlink_mode {
+                SymlinkCopyMode::Reject => {
+                    Err(invalid_input("symlinks and special files cannot be copied"))
+                }
+                SymlinkCopyMode::Preserve => Ok(()),
+            },
         }
     }
 
@@ -859,6 +955,38 @@ impl Drop for StagingDir {
 /// Name of the staging directory created next to the server volumes.
 pub const STAGING_DIR_NAME: &str = ".skyport-staging";
 
+#[derive(Clone, Copy)]
+enum SymlinkCopyMode {
+    Reject,
+    Preserve,
+}
+
+struct CopyTreeOptions<'a> {
+    on_bytes: &'a mut dyn FnMut(u64) -> io::Result<()>,
+    symlink_mode: SymlinkCopyMode,
+    preserve_ownership: bool,
+}
+
+/// Removes a directory tree (such as a server volume) using descriptor-based
+/// `Dir::open` + `remove_tree`, so symlinks are unlinked rather than followed.
+pub fn remove_dir_tree(path: &Path) -> io::Result<()> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(invalid_input("path has no parent or name"));
+    };
+
+    let parent_dir = match Dir::open(parent) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+
+    match parent_dir.remove_tree(name) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 fn owner_of(fd: &impl AsRawFd) -> io::Result<u64> {
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: the descriptor is open and `stat` is valid.
@@ -1136,5 +1264,78 @@ mod tests {
             0o600
         );
         assert!(!outside.path().join("missing").exists());
+    }
+
+    #[test]
+    fn read_link_and_copy_tree_preserving_symlinks_never_follow_links() {
+        let src_dir = tempdir().unwrap();
+        let dst_dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), "top-secret").unwrap();
+        std::fs::create_dir_all(outside.path().join("nested_dir")).unwrap();
+        std::fs::write(outside.path().join("nested_dir/inside.txt"), "host-only").unwrap();
+
+        std::fs::create_dir_all(src_dir.path().join("sub")).unwrap();
+        std::fs::write(src_dir.path().join("sub/file.txt"), "hello").unwrap();
+        symlink(outside.path().join("secret"), src_dir.path().join("sub/ext_link")).unwrap();
+        symlink(outside.path().join("nested_dir"), src_dir.path().join("sub/dir_link")).unwrap();
+        symlink(Path::new("../dangling"), src_dir.path().join("sub/dangling_link")).unwrap();
+        symlink(Path::new("../../outside/secret"), src_dir.path().join("sub/rel_link")).unwrap();
+
+        let src_root = Dir::open(src_dir.path()).unwrap();
+        let src_sub = src_root.open_dir(OsStr::new("sub")).unwrap();
+        assert_eq!(
+            src_sub.read_link(OsStr::new("ext_link")).unwrap(),
+            outside.path().join("secret").as_os_str()
+        );
+        src_sub
+            .read_link(OsStr::new("file.txt"))
+            .expect_err("regular file must fail read_link");
+        src_sub
+            .open_dir(OsStr::new("dir_link"))
+            .expect_err("symlinked parent directory must be refused by open_dir");
+
+        let dst_root = Dir::open(dst_dir.path()).unwrap();
+        src_root
+            .copy_tree_preserving_symlinks(OsStr::new("sub"), &dst_root, OsStr::new("sub"), 0)
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(dst_dir.path().join("sub/file.txt")).unwrap(),
+            "hello"
+        );
+        assert_eq!(
+            std::fs::read_link(dst_dir.path().join("sub/ext_link")).unwrap(),
+            outside.path().join("secret")
+        );
+        assert_eq!(
+            std::fs::read_link(dst_dir.path().join("sub/dir_link")).unwrap(),
+            outside.path().join("nested_dir")
+        );
+        assert!(
+            dst_dir
+                .path()
+                .join("sub/dir_link")
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_link(dst_dir.path().join("sub/dangling_link")).unwrap(),
+            Path::new("../dangling")
+        );
+        assert_eq!(
+            std::fs::read_link(dst_dir.path().join("sub/rel_link")).unwrap(),
+            Path::new("../../outside/secret")
+        );
+
+        // Descriptor-based remove_dir_tree must unlink symlinked parent dirs without deleting targets.
+        remove_dir_tree(&dst_dir.path().join("sub")).unwrap();
+        assert!(!dst_dir.path().join("sub").exists());
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("nested_dir/inside.txt")).unwrap(),
+            "host-only"
+        );
     }
 }

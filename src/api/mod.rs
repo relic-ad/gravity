@@ -200,6 +200,26 @@ struct ServerUploadFileQuery {
     protocol_version: u32,
     path: Option<String>,
     name: String,
+    /// `overwrite=true` lets the upload replace an existing regular file.
+    /// The panel only sends it for users with `file.update`; without it an
+    /// existing target is refused with 409.
+    #[serde(default)]
+    overwrite: Option<String>,
+}
+
+fn query_flag(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|value| value.trim().to_ascii_lowercase()).as_deref(),
+        Some("true" | "1" | "yes" | "on")
+    )
+}
+
+/// Upload errors become 409 when they mean "the file already exists".
+fn upload_error(error: anyhow::Error) -> (StatusCode, Json<ApiErrorResponse>) {
+    if error.downcast_ref::<UploadConflict>().is_some() {
+        return error_response(StatusCode::CONFLICT, UPLOAD_CONFLICT_MESSAGE.to_string());
+    }
+    filesystem_error(error)
 }
 
 #[derive(Debug, Serialize)]
@@ -1208,13 +1228,14 @@ async fn upload_server_file(
     // The body is streamed into a private staging file (outside the volume)
     // so memory stays flat, the tenant cannot race the partial file, and a
     // failed transfer never leaves a truncated file under its real name.
+    let overwrite = query_flag(query.overwrite.as_deref());
     let (upload, file) = tokio::task::spawn_blocking(move || {
-        begin_upload(&server, &target_path, &file_name)
+        begin_upload(&server, &target_path, &file_name, overwrite)
     })
     .await
     .context("failed to join file upload task")
     .map_err(internal_error)?
-    .map_err(filesystem_error)?;
+    .map_err(upload_error)?;
 
     // Refuse early when the declared length already exceeds the disk limit;
     // the streamed bytes are counted too, since the header may be absent or wrong.
@@ -1243,7 +1264,7 @@ async fn upload_server_file(
         .await
         .context("failed to join file upload task")
         .map_err(internal_error)?
-        .map_err(filesystem_error)?;
+        .map_err(upload_error)?;
 
     Ok(Json(ServerFilesystemMutationResponse {
         message: "File uploaded successfully.".to_string(),
@@ -3439,6 +3460,19 @@ public class Run {
 
         assert!(!source.contains(&removed_start_message));
         assert!(!source.contains(&removed_stop_message));
+    }
+
+    #[test]
+    fn upload_overwrite_flag_defaults_to_false() {
+        assert!(!query_flag(None));
+        assert!(!query_flag(Some("false")));
+        assert!(!query_flag(Some("")));
+        assert!(query_flag(Some("true")));
+        assert!(query_flag(Some("1")));
+
+        let error = upload_error(anyhow::Error::new(UploadConflict));
+        assert_eq!(error.0, StatusCode::CONFLICT);
+        assert_eq!(error.1.message, "A file with that name already exists.");
     }
 
     #[test]

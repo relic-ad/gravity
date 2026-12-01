@@ -998,24 +998,45 @@ pub(super) struct PendingUpload {
     replaced_size: u64,
     /// Most bytes the upload may contain without exceeding the disk limit.
     allowance: u64,
+    /// Whether an existing regular file may be replaced.
+    overwrite: bool,
 }
 
 const STAGED_UPLOAD_NAME: &str = "upload";
 
 /// Validates an upload request and opens the staged file the body is
 /// streamed into.
+/// Returned (inside `anyhow::Error`) when an upload would replace an
+/// existing file without `overwrite`; the route answers 409.
+#[derive(Debug)]
+pub(super) struct UploadConflict;
+
+pub(super) const UPLOAD_CONFLICT_MESSAGE: &str = "A file with that name already exists.";
+
+impl std::fmt::Display for UploadConflict {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(UPLOAD_CONFLICT_MESSAGE)
+    }
+}
+
+impl std::error::Error for UploadConflict {}
+
+/// Starts an upload. Unless `overwrite` is set (the panel only sends it for
+/// users with `file.update`), an existing file is never replaced.
 pub(super) fn begin_upload(
     server: &ManagedServerRecord,
     requested_path: &str,
     name: &str,
+    overwrite: bool,
 ) -> Result<(PendingUpload, fs::File)> {
-    begin_upload_in(&Volume::for_server(server)?, requested_path, name)
+    begin_upload_in(&Volume::for_server(server)?, requested_path, name, overwrite)
 }
 
 pub(super) fn begin_upload_in(
     volume: &Volume,
     requested_path: &str,
     name: &str,
+    overwrite: bool,
 ) -> Result<(PendingUpload, fs::File)> {
     let destination_path = normalize_relative_path(requested_path)?;
     let destination = volume
@@ -1027,6 +1048,9 @@ pub(super) fn begin_upload_in(
 
     let existing = destination.try_stat(&name)?;
     ensure_upload_target_replaceable(existing)?;
+    if existing.is_some() && !overwrite {
+        return Err(UploadConflict.into());
+    }
     let replaced_size = existing.map_or(0, |stat| stat.size);
     let allowance = volume
         .allowance()?
@@ -1054,6 +1078,7 @@ pub(super) fn begin_upload_in(
             quota: volume.quota.clone(),
             replaced_size,
             allowance,
+            overwrite,
         },
         file,
     ))
@@ -1068,7 +1093,11 @@ impl PendingUpload {
     /// Moves the staged upload (of `size` bytes) into place, atomically
     /// replacing an existing regular file but never a directory or a symlink.
     pub(super) fn finish(self, size: u64) -> Result<()> {
-        ensure_upload_target_replaceable(self.destination.try_stat(&self.name)?)?;
+        let existing = self.destination.try_stat(&self.name)?;
+        ensure_upload_target_replaceable(existing)?;
+        if existing.is_some() && !self.overwrite {
+            return Err(UploadConflict.into());
+        }
 
         if let Some(quota) = &self.quota {
             // Re-check: other writes may have used the room meanwhile.
@@ -1096,9 +1125,13 @@ impl PendingUpload {
         match self
             .staging
             .dir()
-            .rename(staged, &self.destination, &self.name, true)
+            .rename(staged, &self.destination, &self.name, self.overwrite)
         {
             Ok(()) => Ok(()),
+            // Created concurrently since the check above.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(UploadConflict.into())
+            }
             Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
                 // Different filesystem: copy next to the target, then rename.
                 let temporary = OsString::from(format!(
@@ -1111,11 +1144,14 @@ impl PendingUpload {
                     .copy_tree(staged, &self.destination, &temporary, &mut |_| Ok(()))
                     .context("failed to write the upload")?;
                 self.destination
-                    .rename(&temporary, &self.destination, &self.name, true)
+                    .rename(&temporary, &self.destination, &self.name, self.overwrite)
                     .inspect_err(|_| {
                         let _ = self.destination.remove_file(&temporary);
                     })
-                    .context("failed to write the upload")
+                    .map_err(|error| match error.kind() {
+                        std::io::ErrorKind::AlreadyExists => UploadConflict.into(),
+                        _ => anyhow::Error::new(error).context("failed to write the upload"),
+                    })
             }
             Err(error) => Err(error).context("failed to write the upload"),
         }
@@ -1562,14 +1598,14 @@ mod tests {
                 .unwrap_err();
             copy_files_in(&volume, &["dir".to_string()], parent).unwrap_err();
             move_files_in(&volume, &["dir/a.txt".to_string()], parent).unwrap_err();
-            assert!(begin_upload_in(&volume, parent, "upload.bin").is_err());
+            assert!(begin_upload_in(&volume, parent, "upload.bin", true).is_err());
         }
 
         for link in ["file_link", "dangling"] {
             read_text_file_in(&volume, link).unwrap_err();
             write_text_file_in(&volume, link, "x").unwrap_err();
             update_file_permissions_in(&volume, &[link.to_string()], "777").unwrap_err();
-            assert!(begin_upload_in(&volume, "", link).is_err());
+            assert!(begin_upload_in(&volume, "", link, true).is_err());
         }
 
         // A copied tree containing a symlink is refused and cleaned up.
@@ -1623,7 +1659,7 @@ mod tests {
             0o600
         );
 
-        let (upload, mut file) = begin_upload_in(&volume, "dir", "a.txt").unwrap();
+        let (upload, mut file) = begin_upload_in(&volume, "dir", "a.txt", true).unwrap();
         file.write_all(b"uploaded").unwrap();
         drop(file);
         upload.finish(8).unwrap();
@@ -1673,7 +1709,7 @@ mod tests {
         denied(move_files_in(&volume, &["plugins/a.jar".to_string()], ""));
         denied(copy_files_in(&volume, &["config".to_string()], "plugins"));
         denied(update_file_permissions_in(&volume, &["server.properties".to_string()], "777"));
-        denied(begin_upload_in(&volume, "", "server.properties").map(|_| ()));
+        denied(begin_upload_in(&volume, "", "server.properties", true).map(|_| ()));
         denied(create_archive_in(&volume, &["notes.txt".to_string()], "", "blocked"));
 
         // Allowed paths still work, including a negated pattern.
@@ -1755,16 +1791,58 @@ mod tests {
         over_quota(write_text_file_in(&volume, "dir/text.txt", &"x".repeat(600 * 1024)));
 
         // Uploads get an allowance of the free space (plus a replaced file).
-        let (upload, _) = begin_upload_in(&volume, "dir", "new.bin").unwrap();
+        let (upload, _) = begin_upload_in(&volume, "dir", "new.bin", true).unwrap();
         let free = upload.allowance();
         assert!(free < 1024 * 1024 && free > 300 * 1024, "{free}");
         over_quota(upload.finish(free + 1));
-        let (upload, _) = begin_upload_in(&volume, "dir", "big.bin").unwrap();
+        let (upload, _) = begin_upload_in(&volume, "dir", "big.bin", true).unwrap();
         assert_eq!(upload.allowance(), free + 600 * 1024);
 
         // Small writes still fit and are charged.
         let before = quota.used().unwrap();
         write_text_file_in(&volume, "dir/small.txt", "hello").unwrap();
         assert_eq!(quota.cached_used(), Some(before + 5));
+    }
+
+    #[test]
+    fn uploads_do_not_replace_existing_files_without_overwrite() {
+        let temp = tempfile::tempdir().unwrap();
+        let volume_path = temp.path().join("volume");
+        fs::create_dir_all(volume_path.join("plugins")).unwrap();
+        fs::write(volume_path.join("config.yml"), "old").unwrap();
+        let volume = Volume::open(&volume_path).unwrap();
+        let is_conflict = |error: anyhow::Error| {
+            error.downcast_ref::<UploadConflict>().is_some()
+                && error.to_string() == "A file with that name already exists."
+        };
+
+        assert!(is_conflict(
+            begin_upload_in(&volume, "", "config.yml", false).err().unwrap()
+        ));
+
+        // A file appearing while the body streams is not replaced either.
+        let (upload, mut file) = begin_upload_in(&volume, "", "race.yml", false).unwrap();
+        file.write_all(b"new").unwrap();
+        fs::write(volume_path.join("race.yml"), "theirs").unwrap();
+        assert!(is_conflict(upload.finish(3).unwrap_err()));
+        assert_eq!(fs::read_to_string(volume_path.join("race.yml")).unwrap(), "theirs");
+
+        // New names work without overwrite; overwrite replaces regular files
+        // but never directories or symlinks.
+        let (upload, mut file) = begin_upload_in(&volume, "", "fresh.yml", false).unwrap();
+        file.write_all(b"fresh").unwrap();
+        upload.finish(5).unwrap();
+        assert_eq!(fs::read_to_string(volume_path.join("fresh.yml")).unwrap(), "fresh");
+
+        let (upload, mut file) = begin_upload_in(&volume, "", "config.yml", true).unwrap();
+        file.write_all(b"replaced").unwrap();
+        upload.finish(8).unwrap();
+        assert_eq!(fs::read_to_string(volume_path.join("config.yml")).unwrap(), "replaced");
+
+        symlink(volume_path.join("config.yml"), volume_path.join("link.yml")).unwrap();
+        for (name, expected) in [("plugins", "directory"), ("link.yml", "symlink")] {
+            let error = begin_upload_in(&volume, "", name, true).err().unwrap().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
     }
 }

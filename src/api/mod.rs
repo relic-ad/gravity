@@ -3555,12 +3555,10 @@ public class Run {
 
     #[test]
     fn archive_entries_require_safe_relative_paths() {
-        let error = extract_top_level_entries(&[
-            "plugins/WorldEdit.jar".to_string(),
-            "../../etc/passwd".to_string(),
-        ])
-        .expect_err("unsafe archive entries should be rejected")
-        .to_string();
+        assert!(archive_entry_components("plugins/WorldEdit.jar").is_ok());
+        let error = archive_entry_components("../../etc/passwd")
+            .expect_err("unsafe archive entries should be rejected")
+            .to_string();
 
         assert!(error.contains("within the server volume"));
     }
@@ -3588,7 +3586,11 @@ public class Run {
         let archive_path = volume_path.join("backup.zip");
         assert!(archive_path.exists());
 
-        let entries = list_archive_entries(&archive_path).expect("archive should be readable");
+        let mut archive =
+            zip::ZipArchive::new(std::fs::File::open(&archive_path).unwrap()).unwrap();
+        let entries = (0..archive.len())
+            .map(|index| archive.by_index(index).unwrap().name().to_string())
+            .collect::<Vec<_>>();
         assert!(entries.iter().any(|entry| entry == "server.properties"));
         assert!(entries.iter().any(|entry| entry == "plugins/plugin.jar"));
 

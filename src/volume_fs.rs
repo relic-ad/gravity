@@ -270,6 +270,129 @@ impl Dir {
         Ok(())
     }
 
+    /// Creates the directory `name` (fails if anything already exists there).
+    pub fn create_dir(&self, name: &OsStr, mode: u32) -> io::Result<()> {
+        let name = entry_name(name)?;
+        self.mkdir_c(&name, mode, false)
+    }
+
+    /// Removes the empty directory `name`.
+    pub fn remove_dir(&self, name: &OsStr) -> io::Result<()> {
+        let name = entry_name(name)?;
+        // SAFETY: `self.0` is open and `name` is NUL terminated.
+        if unsafe { libc::unlinkat(self.0.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Recursively removes `name`. Directories are descended through
+    /// `O_NOFOLLOW` descriptors and symlinks are unlinked, never followed.
+    pub fn remove_tree(&self, name: &OsStr) -> io::Result<()> {
+        self.remove_tree_at_depth(name, 0)
+    }
+
+    fn remove_tree_at_depth(&self, name: &OsStr, depth: usize) -> io::Result<()> {
+        if depth > MAX_TREE_DEPTH {
+            return Err(invalid_input("the directory tree is too deep"));
+        }
+
+        if self.stat(name)?.kind != EntryKind::Dir {
+            return self.remove_file(name);
+        }
+
+        let directory = self.open_dir(name)?;
+        for (child, _) in directory.entries()? {
+            match directory.remove_tree_at_depth(&child, depth + 1) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+
+        self.remove_dir(name)
+    }
+
+    /// Renames `name` to `to_name` inside `to`. With `replace == false` an
+    /// existing target is never overwritten (`RENAME_NOREPLACE`/`RENAME_EXCL`).
+    pub fn rename(&self, name: &OsStr, to: &Dir, to_name: &OsStr, replace: bool) -> io::Result<()> {
+        let from = entry_name(name)?;
+        let target = entry_name(to_name)?;
+
+        if replace {
+            // SAFETY: both descriptors are open and both names are NUL terminated.
+            let rc = unsafe {
+                libc::renameat(
+                    self.0.as_raw_fd(),
+                    from.as_ptr(),
+                    to.0.as_raw_fd(),
+                    target.as_ptr(),
+                )
+            };
+            return if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) };
+        }
+
+        rename_noreplace(&self.0, &from, &to.0, &target)
+    }
+
+    /// Copies `name` (a regular file or a directory tree) to `to_name` inside
+    /// `to`. Targets are created exclusively, symlinks are refused, and
+    /// `on_bytes` is told about every chunk before it is written so callers
+    /// can enforce quotas.
+    pub fn copy_tree(
+        &self,
+        name: &OsStr,
+        to: &Dir,
+        to_name: &OsStr,
+        on_bytes: &mut dyn FnMut(u64) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.copy_tree_at_depth(name, to, to_name, on_bytes, 0)
+    }
+
+    fn copy_tree_at_depth(
+        &self,
+        name: &OsStr,
+        to: &Dir,
+        to_name: &OsStr,
+        on_bytes: &mut dyn FnMut(u64) -> io::Result<()>,
+        depth: usize,
+    ) -> io::Result<()> {
+        if depth > MAX_TREE_DEPTH {
+            return Err(invalid_input("the directory tree is too deep"));
+        }
+
+        let stat = self.stat(name)?;
+        match stat.kind {
+            EntryKind::Dir => {
+                let source = self.open_dir(name)?;
+                to.create_dir(to_name, 0o755)?;
+                let target = to.open_dir(to_name)?;
+
+                for (child, _) in source.entries()? {
+                    source.copy_tree_at_depth(&child, &target, &child, on_bytes, depth + 1)?;
+                }
+
+                set_fd_mode(&target, stat.mode)
+            }
+            EntryKind::File => {
+                let mut source = self.open_file(name, OpenMode::read())?;
+                let mut target = to.open_file(
+                    to_name,
+                    OpenMode {
+                        write: true,
+                        create_new: true,
+                        ..OpenMode::default()
+                    },
+                )?;
+                copy_counted(&mut source, &mut target, on_bytes)?;
+                set_fd_mode(&target, stat.mode)
+            }
+            EntryKind::Symlink | EntryKind::Other => {
+                Err(invalid_input("symlinks and special files cannot be copied"))
+            }
+        }
+    }
+
     fn stat_c(&self, name: &CStr) -> io::Result<EntryStat> {
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: `self.0` is open, `name` is NUL terminated, and `stat` is valid.
@@ -501,6 +624,199 @@ pub fn set_attributes(root: &Path, relative: &Path, attrs: AttributeUpdates) -> 
     let target_fd = open_at(&directory, &entry_name, open_flags)?;
 
     apply_fd_attributes(target_fd.as_raw_fd(), attrs)
+}
+
+/// Deepest directory nesting walked recursively by the helpers here.
+pub const MAX_TREE_DEPTH: usize = 256;
+
+/// Copies `source` into `target`, reporting each chunk to `on_bytes` before
+/// writing it. Returns the number of bytes copied.
+pub fn copy_counted(
+    source: &mut impl io::Read,
+    target: &mut impl io::Write,
+    on_bytes: &mut dyn FnMut(u64) -> io::Result<()>,
+) -> io::Result<u64> {
+    let mut buffer = vec![0_u8; 64 * 1024];
+    let mut total = 0_u64;
+
+    loop {
+        let read = match source.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        on_bytes(read as u64)?;
+        target.write_all(&buffer[..read])?;
+        total += read as u64;
+    }
+
+    Ok(total)
+}
+
+fn set_fd_mode(fd: &impl AsRawFd, mode: u32) -> io::Result<()> {
+    // SAFETY: the descriptor is open.
+    if unsafe { libc::fchmod(fd.as_raw_fd(), (mode & 0o777) as libc::mode_t) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn rename_noreplace(from_dir: &OwnedFd, from: &CStr, to_dir: &OwnedFd, to: &CStr) -> io::Result<()> {
+    // SAFETY: both descriptors are open and both names are NUL terminated.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            from_dir.as_raw_fd(),
+            from.as_ptr(),
+            to_dir.as_raw_fd(),
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        // Old kernels or filesystems without RENAME_NOREPLACE support.
+        Some(libc::ENOSYS) | Some(libc::EINVAL) => {
+            rename_noreplace_fallback(from_dir, from, to_dir, to)
+        }
+        _ => Err(error),
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn rename_noreplace(from_dir: &OwnedFd, from: &CStr, to_dir: &OwnedFd, to: &CStr) -> io::Result<()> {
+    // SAFETY: both descriptors are open and both names are NUL terminated.
+    let rc = unsafe {
+        libc::renameatx_np(
+            from_dir.as_raw_fd(),
+            from.as_ptr(),
+            to_dir.as_raw_fd(),
+            to.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+fn rename_noreplace(from_dir: &OwnedFd, from: &CStr, to_dir: &OwnedFd, to: &CStr) -> io::Result<()> {
+    rename_noreplace_fallback(from_dir, from, to_dir, to)
+}
+
+/// Best effort: the window only lets a concurrent writer inside the same
+/// volume lose an entry, never escape it.
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+fn rename_noreplace_fallback(
+    from_dir: &OwnedFd,
+    from: &CStr,
+    to_dir: &OwnedFd,
+    to: &CStr,
+) -> io::Result<()> {
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: the descriptor is open, `to` is NUL terminated, and `stat` is valid.
+    let exists = unsafe {
+        libc::fstatat(to_dir.as_raw_fd(), to.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW)
+    } == 0;
+    if exists {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
+    // SAFETY: both descriptors are open and both names are NUL terminated.
+    let rc = unsafe {
+        libc::renameat(from_dir.as_raw_fd(), from.as_ptr(), to_dir.as_raw_fd(), to.as_ptr())
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// A private scratch directory for staging work (archive extraction,
+/// uploads, backup restores) outside every server volume, so the tenant can
+/// not race it. It lives next to the volumes (same filesystem, so results can
+/// be renamed into place), is root-only (`0700`), and is removed on drop.
+pub struct StagingDir {
+    parent: Dir,
+    name: OsString,
+    dir: Dir,
+}
+
+impl StagingDir {
+    /// Creates a fresh staging directory for `volume_path`.
+    pub fn new(volume_path: &Path) -> io::Result<StagingDir> {
+        let volumes_root = volume_path
+            .parent()
+            .ok_or_else(|| invalid_input("volume path has no parent"))?;
+        let volumes = Dir::open(volumes_root)?;
+        let staging_name = OsStr::new(STAGING_DIR_NAME);
+
+        match volumes.create_dir(staging_name, 0o700) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+
+        // Refuses a symlink; then make sure it is ours and private.
+        let parent = volumes.open_dir(staging_name)?;
+        let stat = fd_stat(&parent)?;
+        // SAFETY: geteuid has no preconditions.
+        if stat.kind != EntryKind::Dir || u64::from(unsafe { libc::geteuid() }) != owner_of(&parent)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "staging directory is not owned by the daemon",
+            ));
+        }
+        set_fd_mode(&parent, 0o700)?;
+
+        for _ in 0..16 {
+            let name = OsString::from(format!("stage-{:016x}", rand::random::<u64>()));
+            match parent.create_dir(&name, 0o700) {
+                Ok(()) => {
+                    let dir = parent.open_dir(&name)?;
+                    return Ok(StagingDir { parent, name, dir });
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to reserve a staging directory",
+        ))
+    }
+
+    pub fn dir(&self) -> &Dir {
+        &self.dir
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let _ = self.parent.remove_tree(&self.name);
+    }
+}
+
+/// Name of the staging directory created next to the server volumes.
+pub const STAGING_DIR_NAME: &str = ".skyport-staging";
+
+fn owner_of(fd: &impl AsRawFd) -> io::Result<u64> {
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: the descriptor is open and `stat` is valid.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(u64::from(stat.st_uid))
 }
 
 fn split_relative_components(relative: &Path) -> io::Result<Vec<CString>> {

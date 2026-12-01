@@ -2,10 +2,11 @@ use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path as StdPath, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use anyhow::{bail, Context, Result};
 
@@ -375,9 +376,6 @@ fn write_zip_archive(root: &Dir, sources: &[String], file: fs::File) -> Result<(
     Ok(())
 }
 
-/// Deepest directory nesting the daemon walks recursively.
-const MAX_TREE_DEPTH: usize = 256;
-
 fn add_archive_entry(
     writer: &mut zip::ZipWriter<fs::File>,
     parent: &Dir,
@@ -388,7 +386,7 @@ fn add_archive_entry(
 ) -> Result<()> {
     use zip::write::SimpleFileOptions;
 
-    if depth > MAX_TREE_DEPTH {
+    if depth > volume_fs::MAX_TREE_DEPTH {
         bail!("The directory tree is too deep to archive.");
     }
 
@@ -469,73 +467,198 @@ pub(super) fn extract_archive(
     destination: &str,
 ) -> Result<()> {
     let volume_path = ensure_server_volume(server)?;
-    let normalized_archive_path = normalize_relative_path(requested_path)?;
+    extract_archive_in(&volume_path, requested_path, destination)
+}
 
-    if normalized_archive_path.is_empty() {
+/// A validated archive member, ready to be written below a staging directory.
+struct ArchiveMember {
+    index: usize,
+    components: Vec<String>,
+    is_dir: bool,
+    mode: Option<u32>,
+}
+
+/// Extracts a zip archive from the volume into `destination`.
+///
+/// Everything is unpacked in-process into a root-only staging directory
+/// outside the volume (so the tenant cannot swap a staged directory for a
+/// link), every write goes through `O_NOFOLLOW` descriptors, member names
+/// that would leave the destination and symlink members are refused, and the
+/// finished top-level entries are renamed into the destination descriptor
+/// without replacing anything.
+pub(super) fn extract_archive_in(
+    volume_path: &StdPath,
+    requested_path: &str,
+    destination: &str,
+) -> Result<()> {
+    let root = open_volume_root(volume_path)?;
+    let archive_path = normalize_relative_path(requested_path)?;
+
+    if archive_path.is_empty() {
         bail!("Please choose an archive to extract.");
     }
 
-    let archive_path = resolve_existing_server_path(&volume_path, &normalized_archive_path)?;
+    let file = root
+        .parent_of(StdPath::new(&archive_path))
+        .and_then(|(parent, name)| parent.open_file(&name, OpenMode::read()))
+        .map_err(|_| anyhow::anyhow!("The requested path is not a file."))?;
+    let destination = open_destination_directory(&root, destination)?;
+    let mut archive =
+        zip::ZipArchive::new(file).context("The archive could not be read as a zip file.")?;
+    let (members, top_level) = plan_archive_members(&mut archive)?;
 
-    if !fs::metadata(&archive_path)
-        .with_context(|| format!("failed to read metadata for {}", archive_path.display()))?
-        .is_file()
-    {
-        bail!("The requested path is not a file.");
+    for entry in &top_level {
+        if destination.try_stat(OsStr::new(entry))?.is_some() {
+            bail!("{entry} already exists in the destination.");
+        }
     }
 
-    let destination_path = resolve_destination_directory(&volume_path, destination)?;
-    let archive_entries = list_archive_entries(&archive_path)?;
-    let top_level_entries = extract_top_level_entries(&archive_entries)?;
-    let temp_path = unique_temp_path(&volume_path, ".skyport-extract")?;
-    fs::create_dir(&temp_path)
-        .with_context(|| format!("failed to create {}", temp_path.display()))?;
+    let staging = volume_fs::StagingDir::new(volume_path)
+        .context("failed to create a staging directory")?;
 
-    let extraction_result = (|| -> Result<()> {
-        let output = std::process::Command::new("unzip")
-            .arg("-oq")
-            .arg(&archive_path)
-            .arg("-d")
-            .arg(&temp_path)
-            .output()
-            .context("failed to execute unzip")?;
+    for member in &members {
+        extract_archive_member(&mut archive, member, staging.dir())?;
+    }
 
-        if !output.status.success() {
-            bail!(command_output_message(
-                &output.stderr,
-                "The archive could not be extracted."
-            ));
-        }
-
-        ensure_tree_contains_no_symlinks(&temp_path)?;
-
-        for entry in &top_level_entries {
-            let source_path = temp_path.join(entry);
-            let target_path = destination_path.join(entry);
-
-            if !source_path.exists() {
-                continue;
-            }
-
-            if target_path.exists() {
-                bail!(format!(
-                    "{} already exists in the destination.",
-                    target_path.display()
-                ));
-            }
-
-            move_path_recursive(&source_path, &target_path)?;
-        }
-
-        Ok(())
-    })();
-
-    let cleanup_result = fs::remove_dir_all(&temp_path);
-
-    extraction_result?;
-    cleanup_result.with_context(|| format!("failed to clean up {}", temp_path.display()))?;
+    for entry in &top_level {
+        move_entry(staging.dir(), OsStr::new(entry), &destination, OsStr::new(entry))
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::AlreadyExists => {
+                    anyhow::anyhow!("{entry} already exists in the destination.")
+                }
+                _ => anyhow::Error::new(error).context(format!("failed to move {entry}")),
+            })?;
+    }
 
     Ok(())
+}
+
+fn plan_archive_members<R: Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+) -> Result<(Vec<ArchiveMember>, Vec<String>)> {
+    let mut members = Vec::with_capacity(archive.len());
+    let mut top_level = BTreeSet::new();
+
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index_raw(index)
+            .context("The archive could not be read.")?;
+        let components = archive_entry_components(entry.name())?;
+
+        if components.is_empty() {
+            continue;
+        }
+
+        let mode = entry.unix_mode();
+        if entry.is_symlink()
+            || mode.is_some_and(|mode| mode & libc::S_IFMT as u32 == libc::S_IFLNK as u32)
+        {
+            bail!("Archives containing symlinks are not supported.");
+        }
+
+        top_level.insert(components[0].clone());
+        members.push(ArchiveMember {
+            index,
+            is_dir: entry.is_dir(),
+            components,
+            mode,
+        });
+    }
+
+    Ok((members, top_level.into_iter().collect()))
+}
+
+/// Splits an archive member name into safe path components, refusing
+/// absolute names and `..` (zip-slip). Backslashes count as separators.
+pub(super) fn archive_entry_components(name: &str) -> Result<Vec<String>> {
+    if name.starts_with('/') || name.starts_with('\\') {
+        bail!("path must stay within the server volume");
+    }
+
+    let mut components = Vec::new();
+
+    for component in name.split(['/', '\\']) {
+        match component {
+            "" | "." => {}
+            ".." => bail!("path must stay within the server volume"),
+            component if component.contains('\0') => {
+                bail!("path must stay within the server volume")
+            }
+            component => components.push(component.to_string()),
+        }
+    }
+
+    Ok(components)
+}
+
+fn extract_archive_member<R: Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    member: &ArchiveMember,
+    staging: &Dir,
+) -> Result<()> {
+    let display = member.components.join("/");
+
+    if member.is_dir {
+        let directory = staging
+            .walk(StdPath::new(&display), true)
+            .with_context(|| format!("failed to create {display}"))?;
+        if let Some(mode) = member.mode {
+            let _ = volume_fs::apply_fd_attributes(
+                directory.as_raw_fd(),
+                volume_fs::AttributeUpdates {
+                    permissions: Some(mode & 0o777),
+                    ..Default::default()
+                },
+            );
+        }
+        return Ok(());
+    }
+
+    let (parents, name) = member.components.split_at(member.components.len() - 1);
+    let directory = staging
+        .walk(StdPath::new(&parents.join("/")), true)
+        .with_context(|| format!("failed to create the parent of {display}"))?;
+    let mut target = directory
+        .open_file(
+            OsStr::new(&name[0]),
+            OpenMode {
+                write: true,
+                create: true,
+                truncate: true,
+                ..OpenMode::default()
+            },
+        )
+        .with_context(|| format!("failed to create {display}"))?;
+    let mut entry = archive
+        .by_index(member.index)
+        .context("The archive could not be read.")?;
+
+    volume_fs::copy_counted(&mut entry, &mut target, &mut |_| Ok(()))
+        .with_context(|| format!("failed to extract {display}"))?;
+
+    if let Some(mode) = member.mode {
+        volume_fs::apply_fd_attributes(
+            target.as_raw_fd(),
+            volume_fs::AttributeUpdates {
+                permissions: Some(mode & 0o777),
+                ..Default::default()
+            },
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Moves an entry between two directories without replacing anything,
+/// falling back to a descriptor-based copy across filesystems.
+fn move_entry(from: &Dir, name: &OsStr, to: &Dir, to_name: &OsStr) -> std::io::Result<()> {
+    match from.rename(name, to, to_name, false) {
+        Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
+            from.copy_tree(name, to, to_name, &mut |_| Ok(()))?;
+            from.remove_tree(name)
+        }
+        result => result,
+    }
 }
 
 /// Validates an upload request and returns the path the file will be written
@@ -749,97 +872,6 @@ pub(super) fn archive_source_paths(paths: &[String]) -> Result<Vec<String>> {
     Ok(normalized_paths)
 }
 
-pub(super) fn list_archive_entries(archive_path: &PathBuf) -> Result<Vec<String>> {
-    let output = std::process::Command::new("unzip")
-        .arg("-Z1")
-        .arg(archive_path)
-        .output()
-        .context("failed to inspect archive contents")?;
-
-    if !output.status.success() {
-        bail!(command_output_message(
-            &output.stderr,
-            "The archive could not be inspected."
-        ));
-    }
-
-    Ok(String::from_utf8(output.stdout)
-        .context("The archive entry list was not valid UTF-8.")?
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|line| line.trim_end_matches('/').to_string())
-        .collect())
-}
-
-pub(super) fn extract_top_level_entries(entries: &[String]) -> Result<Vec<String>> {
-    let mut top_level = BTreeSet::new();
-
-    for entry in entries {
-        let normalized_entry = normalize_relative_path(entry)?;
-
-        if normalized_entry.is_empty() {
-            continue;
-        }
-
-        let first_segment = normalized_entry
-            .split('/')
-            .next()
-            .context("failed to determine archive entry path")?;
-        top_level.insert(first_segment.to_string());
-    }
-
-    Ok(top_level.into_iter().collect())
-}
-
-pub(super) fn ensure_tree_contains_no_symlinks(path: &PathBuf) -> Result<()> {
-    let metadata = fs::symlink_metadata(path)
-        .with_context(|| format!("failed to read metadata for {}", path.display()))?;
-
-    if metadata.file_type().is_symlink() {
-        bail!("Archives containing symlinks are not supported.");
-    }
-
-    if metadata.is_dir() {
-        for entry in
-            fs::read_dir(path).with_context(|| format!("failed to read {}", path.display()))?
-        {
-            let entry = entry.with_context(|| format!("failed to read {}", path.display()))?;
-            ensure_tree_contains_no_symlinks(&entry.path())?;
-        }
-    }
-
-    Ok(())
-}
-
-pub(super) fn unique_temp_path(volume_path: &PathBuf, prefix: &str) -> Result<PathBuf> {
-    for attempt in 0..16 {
-        let candidate = volume_path.join(format!(
-            "{prefix}-{}-{attempt}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .context("The system clock is invalid.")?
-                .as_nanos()
-        ));
-
-        if !candidate.exists() {
-            return Ok(candidate);
-        }
-    }
-
-    bail!("Failed to reserve a temporary directory.")
-}
-
-pub(super) fn command_output_message(stderr: &[u8], fallback: &str) -> String {
-    let stderr = String::from_utf8_lossy(stderr).trim().to_string();
-
-    if stderr.is_empty() {
-        fallback.to_string()
-    } else {
-        stderr
-    }
-}
-
 pub(super) fn filesystem_entry_payload(
     volume_path: &PathBuf,
     entry_path: PathBuf,
@@ -1021,7 +1053,7 @@ fn get_permissions_string(_permissions: &std::fs::Permissions) -> Option<String>
 #[cfg(all(test, unix))]
 mod tests {
     use std::io::Read;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     use super::*;
 
@@ -1093,5 +1125,100 @@ mod tests {
             .to_string();
         assert!(error.contains("already exists"));
         assert_eq!(fs::read_to_string(volume.join("taken.zip")).unwrap(), "x");
+    }
+
+    fn write_zip(path: &StdPath, build: impl FnOnce(&mut zip::ZipWriter<fs::File>)) {
+        let mut writer = zip::ZipWriter::new(fs::File::create(path).unwrap());
+        build(&mut writer);
+        writer.finish().unwrap();
+    }
+
+    fn zip_options() -> zip::write::SimpleFileOptions {
+        zip::write::SimpleFileOptions::default()
+    }
+
+    #[test]
+    fn extract_archive_uses_private_staging_and_moves_entries_in() {
+        let temp = tempfile::tempdir().unwrap();
+        let volume = temp.path().join("volume");
+        fs::create_dir_all(volume.join("dest")).unwrap();
+        write_zip(&volume.join("a.zip"), |writer| {
+            writer.add_directory("plugins/", zip_options()).unwrap();
+            writer.start_file("plugins/a/b.txt", zip_options()).unwrap();
+            writer.write_all(b"hello").unwrap();
+            writer.start_file("top.txt", zip_options()).unwrap();
+            writer.write_all(b"top").unwrap();
+        });
+
+        extract_archive_in(&volume, "a.zip", "dest").unwrap();
+
+        assert_eq!(fs::read_to_string(volume.join("dest/plugins/a/b.txt")).unwrap(), "hello");
+        assert_eq!(fs::read_to_string(volume.join("dest/top.txt")).unwrap(), "top");
+        // Nothing is staged inside the tenant-writable volume ...
+        for entry in fs::read_dir(&volume).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(!name.to_string_lossy().starts_with(".skyport"), "{name:?}");
+        }
+        // ... and the private staging area is cleaned up.
+        let staging = temp.path().join(volume_fs::STAGING_DIR_NAME);
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+        assert_eq!(
+            fs::metadata(&staging).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let error = extract_archive_in(&volume, "a.zip", "dest").unwrap_err().to_string();
+        assert!(error.contains("already exists"), "{error}");
+    }
+
+    #[test]
+    fn extract_archive_refuses_zip_slip_and_symlink_members() {
+        let temp = tempfile::tempdir().unwrap();
+        let volume = temp.path().join("volume");
+        fs::create_dir_all(&volume).unwrap();
+        write_zip(&volume.join("slip.zip"), |writer| {
+            writer.start_file("../escaped.txt", zip_options()).unwrap();
+            writer.write_all(b"x").unwrap();
+        });
+        write_zip(&volume.join("abs.zip"), |writer| {
+            writer.start_file("/abs.txt", zip_options()).unwrap();
+            writer.write_all(b"x").unwrap();
+        });
+        write_zip(&volume.join("link.zip"), |writer| {
+            writer
+                .add_symlink("etc", temp.path().to_string_lossy(), zip_options())
+                .unwrap();
+            writer.start_file("etc/escaped.txt", zip_options()).unwrap();
+            writer.write_all(b"x").unwrap();
+        });
+
+        for archive in ["slip.zip", "abs.zip", "link.zip"] {
+            extract_archive_in(&volume, archive, "").expect_err(archive);
+        }
+
+        assert!(!temp.path().join("escaped.txt").exists());
+        assert!(!volume.join("etc").exists());
+    }
+
+    #[test]
+    fn extract_archive_refuses_symlinked_destination_and_archive() {
+        let temp = tempfile::tempdir().unwrap();
+        let volume = temp.path().join("volume");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&volume).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        write_zip(&outside.join("host.zip"), |writer| {
+            writer.start_file("host.txt", zip_options()).unwrap();
+            writer.write_all(b"x").unwrap();
+        });
+        fs::copy(outside.join("host.zip"), volume.join("ok.zip")).unwrap();
+        symlink(&outside, volume.join("cron.d")).unwrap();
+        symlink(outside.join("host.zip"), volume.join("linked.zip")).unwrap();
+
+        extract_archive_in(&volume, "ok.zip", "cron.d").unwrap_err();
+        assert!(!outside.join("host.txt").exists());
+
+        extract_archive_in(&volume, "linked.zip", "").unwrap_err();
+        assert!(!volume.join("host.txt").exists());
     }
 }

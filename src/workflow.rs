@@ -1,32 +1,21 @@
 use std::collections::HashMap;
-use std::net::ToSocketAddrs;
-use std::sync::{Arc, OnceLock};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use reqwest::Client;
 use tokio::select;
 use tokio::sync::{Mutex, watch};
 use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
-use url::Url;
+use url::{Host, Url};
 
 use crate::api::{container_is_running, runtime_container_name, send_command_to_server};
 use crate::docker::{DockerOutput, docker_command};
 use crate::config::DaemonConfig;
 use crate::server_registry::{ManagedServerRecord, ManagedServerWorkflow, ManagedServerWorkflowStep, ServerRegistry};
-
-/// Shared HTTP client for webhook calls (connection pooling).
-fn http_client() -> &'static Client {
-    static CLIENT: OnceLock<Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .expect("failed to build reqwest client")
-    })
-}
 
 /// Tracks per-workflow state between ticks.
 struct WorkflowState {
@@ -133,60 +122,146 @@ impl WorkflowService {
     }
 }
 
-/// Returns true if the hostname resolves to a private or loopback IP address.
-///
-/// This is a best-effort check: a DNS rebinding attack could swap the resolved
-/// IP between our lookup and the actual request. For attacker-controlled domains
-/// this is a TOCTOU gap, but it blocks the common case (hardcoded private IPs,
-/// metadata endpoints, internal hostnames).
-async fn is_private_host(host: &str) -> bool {
-    // Check well-known private hostnames first (no DNS needed).
-    // Parse as IPv4Addr to avoid false positives on domain names like "127.example.com".
-    if host == "localhost"
-        || host == "localhost.localdomain"
-        || host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
-    {
-        return true;
+/// How long a webhook host may take to resolve.
+const WEBHOOK_DNS_TIMEOUT: Duration = Duration::from_secs(5);
+const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Whether `ip` is a publicly routable unicast address. Everything else
+/// (loopback, private, link-local, CGNAT, multicast, documentation, IPv4
+/// embedded in IPv6, ...) is refused as a webhook target.
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => is_public_ipv4(ip),
+        IpAddr::V6(ip) => is_public_ipv6(ip),
+    }
+}
+
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+
+    !(a == 0 // 0.0.0.0/8 "this network"
+        || a == 10 // 10.0.0.0/8 private
+        || (a == 100 && (64..128).contains(&b)) // 100.64.0.0/10 CGNAT
+        || a == 127 // loopback
+        || (a == 169 && b == 254) // link-local, cloud metadata
+        || (a == 172 && (16..32).contains(&b)) // 172.16.0.0/12 private
+        || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 IETF protocol assignments
+        || (a == 192 && b == 0 && c == 2) // 192.0.2.0/24 TEST-NET-1
+        || (a == 192 && b == 88 && c == 99) // 192.88.99.0/24 6to4 relay
+        || (a == 192 && b == 168) // 192.168.0.0/16 private
+        || (a == 198 && (18..20).contains(&b)) // 198.18.0.0/15 benchmarking
+        || (a == 198 && b == 51 && c == 100) // 198.51.100.0/24 TEST-NET-2
+        || (a == 203 && b == 0 && c == 113) // 203.0.113.0/24 TEST-NET-3
+        || a >= 224) // multicast 224/4, reserved 240/4, broadcast
+}
+
+fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    let segments = ip.segments();
+    let in_prefix = |prefix: [u16; 8], bits: u32| {
+        let value = u128::from(ip);
+        let prefix = u128::from(Ipv6Addr::from(prefix));
+        let mask = if bits == 0 { 0 } else { u128::MAX << (128 - bits) };
+        value & mask == prefix & mask
+    };
+
+    !(ip.is_unspecified()
+        || ip.is_loopback()
+        || in_prefix([0, 0, 0, 0, 0, 0xffff, 0, 0], 96) // ::ffff:0:0/96 IPv4-mapped
+        || in_prefix([0; 8], 96) // ::/96 IPv4-compatible (deprecated)
+        || in_prefix([0x64, 0xff9b, 0, 0, 0, 0, 0, 0], 96) // NAT64 well-known prefix
+        || in_prefix([0x64, 0xff9b, 1, 0, 0, 0, 0, 0], 48) // NAT64 local-use
+        || in_prefix([0x100, 0, 0, 0, 0, 0, 0, 0], 64) // discard-only
+        || in_prefix([0x2001, 0, 0, 0, 0, 0, 0, 0], 32) // Teredo (embeds IPv4)
+        || in_prefix([0x2001, 2, 0, 0, 0, 0, 0, 0], 48) // benchmarking
+        || in_prefix([0x2001, 0xdb8, 0, 0, 0, 0, 0, 0], 32) // documentation
+        || in_prefix([0x2002, 0, 0, 0, 0, 0, 0, 0], 16) // 6to4 (embeds IPv4)
+        || in_prefix([0x3fff, 0, 0, 0, 0, 0, 0, 0], 20) // documentation
+        || segments[0] & 0xfe00 == 0xfc00 // fc00::/7 unique local
+        || segments[0] & 0xffc0 == 0xfe80 // fe80::/10 link-local
+        || segments[0] & 0xffc0 == 0xfec0 // fec0::/10 site-local (deprecated)
+        || segments[0] & 0xff00 == 0xff00) // ff00::/8 multicast
+}
+
+/// A webhook URL whose host has been resolved and vetted. Requests must go to
+/// `addrs` and nowhere else.
+#[derive(Debug)]
+struct WebhookTarget {
+    url: Url,
+    /// Set when the host is a domain: the vetted addresses it is pinned to.
+    pinned: Option<(String, Vec<SocketAddr>)>,
+}
+
+/// Parses and resolves a webhook URL. Unless `allow_private`, every address
+/// the host resolves to must be public; resolution failures are refused
+/// (fail closed).
+async fn vet_webhook_url(url: &str, allow_private: bool) -> Result<WebhookTarget> {
+    let url = Url::parse(url).context("invalid webhook URL")?;
+
+    if !matches!(url.scheme(), "http" | "https") {
+        bail!("webhook URL must use http or https");
     }
 
-    let host = host.to_string();
-    // Resolve DNS on the blocking pool to avoid stalling Tokio workers
-    let result = tokio::task::spawn_blocking(move || -> bool {
-        let Ok(addrs) = (host.as_str(), 0).to_socket_addrs() else {
-            warn!(%host, "SSRF check: DNS resolution failed, allowing request");
-            return false;
-        };
+    let port = url
+        .port_or_known_default()
+        .context("webhook URL is missing a port")?;
+    let private_error = || {
+        anyhow!(
+            "webhook URL targets a private or internal address. \
+             Set daemon.allow_private_webhooks=true in config to allow this."
+        )
+    };
 
-        for addr in addrs {
-            match addr.ip() {
-                std::net::IpAddr::V4(ipv4) => {
-                    if ipv4.is_private() || ipv4.is_loopback() || ipv4.is_unspecified() {
-                        return true;
-                    }
-                }
-                std::net::IpAddr::V6(ipv6) => {
-                    // Check IPv4-mapped IPv6 addresses (e.g. ::ffff:10.0.0.1)
-                    if let Some(ipv4) = ipv6.to_ipv4_mapped() {
-                        if ipv4.is_private() || ipv4.is_loopback() || ipv4.is_unspecified() {
-                            return true;
-                        }
-                    } else if ipv6.is_loopback()
-                        || ipv6.is_unspecified()
-                        || ipv6.is_unique_local()
-                        || ipv6.is_unicast_link_local()
-                    {
-                        return true;
-                    }
-                }
+    let (domain, addrs) = match url.host().context("webhook URL missing host")? {
+        Host::Ipv4(ip) => (None, vec![SocketAddr::new(IpAddr::V4(ip), port)]),
+        Host::Ipv6(ip) => (None, vec![SocketAddr::new(IpAddr::V6(ip), port)]),
+        Host::Domain(domain) => {
+            let domain = domain.to_string();
+            let lookup = domain.clone();
+            let resolved = time::timeout(
+                WEBHOOK_DNS_TIMEOUT,
+                tokio::task::spawn_blocking(move || {
+                    (lookup.as_str(), port)
+                        .to_socket_addrs()
+                        .map(Iterator::collect::<Vec<_>>)
+                }),
+            )
+            .await
+            .context("webhook host resolution timed out")?
+            .context("webhook host resolution was interrupted")?
+            .with_context(|| format!("failed to resolve webhook host {domain}"))?;
+
+            if resolved.is_empty() {
+                bail!("webhook host {domain} did not resolve to any address");
             }
+
+            (Some(domain), resolved)
         }
+    };
 
-        false
+    if !allow_private && !addrs.iter().all(|addr| is_public_ip(addr.ip())) {
+        return Err(private_error());
+    }
+
+    Ok(WebhookTarget {
+        url,
+        pinned: domain.map(|domain| (domain, addrs)),
     })
-    .await;
+}
 
-    // Fail closed: if spawn_blocking itself panics or is cancelled, treat as private
-    result.unwrap_or(true)
+/// Client for one webhook call: no redirects (a redirect could point
+/// anywhere), no proxy, and the host pinned to the vetted addresses so a DNS
+/// rebind between the check and the connection cannot change the target.
+fn webhook_client(target: &WebhookTarget) -> Result<Client> {
+    let mut builder = Client::builder()
+        .timeout(WEBHOOK_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy();
+
+    if let Some((domain, addrs)) = &target.pinned {
+        builder = builder.resolve_to_addrs(domain, addrs);
+    }
+
+    builder.build().context("failed to build webhook client")
 }
 
 async fn evaluate_workflow(
@@ -348,7 +423,7 @@ fn check_condition(
                 return Ok(true);
             }
             let now_time = chrono_now_hhmm();
-            Ok(now_time >= start.to_string() && now_time <= end.to_string())
+            Ok(now_time.as_str() >= start && now_time.as_str() <= end)
         }
         "day_of_week" => {
             let days = condition.config.get("days").map(|s| s.as_str()).unwrap_or("");
@@ -482,25 +557,12 @@ async fn execute_action(
             let method = action.config.get("method").unwrap_or(&"POST".to_string()).to_ascii_uppercase();
 
             // Block SSRF to private/internal networks unless explicitly allowed.
-            // Note: best-effort protection — DNS rebinding could theoretically
-            // swap the resolved IP between our lookup and the actual request.
-            if !config.daemon.allow_private_webhooks {
-                let parsed = Url::parse(url_str).context("invalid webhook URL")?;
-                let host = parsed.host_str().context("webhook URL missing host")?;
-
-                if is_private_host(host).await {
-                    anyhow::bail!(
-                        "webhook URL targets a private or internal address. \
-                         Set daemon.allow_private_webhooks=true in config to allow this."
-                    );
-                }
-            }
-
-            let client = http_client();
+            let target = vet_webhook_url(url_str, config.daemon.allow_private_webhooks).await?;
+            let client = webhook_client(&target)?;
             let request = if method == "GET" {
-                client.get(url_str)
+                client.get(target.url.clone())
             } else {
-                client.post(url_str).json(&serde_json::json!({
+                client.post(target.url.clone()).json(&serde_json::json!({
                     "server_id": server.id,
                     "server_name": server.name,
                     "server_status": server.status,
@@ -523,4 +585,148 @@ async fn execute_action(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn refused(url: &str) -> bool {
+        vet_webhook_url(url, false).await.is_err()
+    }
+
+    #[tokio::test]
+    async fn bracketed_ipv6_literals_are_checked_not_allowed() {
+        // host_str() returns "[::1]", which used to fail resolution and fail open.
+        for url in [
+            "http://[::1]/",
+            "http://[::]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://[::127.0.0.1]/",
+            "http://[64:ff9b::a9fe:a9fe]/",
+            "http://[fc00::1]/",
+            "http://[fd12:3456::1]/",
+            "http://[fe80::1]/",
+            "http://[ff02::1]/",
+            "http://[2001:db8::1]/",
+            "http://[2002:7f00:1::]/",
+            "http://[2001::1]/",
+        ] {
+            assert!(refused(url).await, "{url} was allowed");
+        }
+    }
+
+    #[tokio::test]
+    async fn reserved_ipv4_ranges_are_refused() {
+        for url in [
+            "http://127.0.0.1/",
+            "http://0.0.0.0/",
+            "http://0.1.2.3/",
+            "http://10.1.2.3/",
+            "http://100.64.0.1/",
+            "http://100.127.255.255/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://172.16.0.1/",
+            "http://192.168.1.1/",
+            "http://192.0.0.8/",
+            "http://192.0.2.1/",
+            "http://198.18.0.1/",
+            "http://198.51.100.1/",
+            "http://203.0.113.1/",
+            "http://224.0.0.1/",
+            "http://255.255.255.255/",
+            // Alternative IPv4 spellings are normalised by the URL parser.
+            "http://2130706433/",
+            "http://0x7f.1/",
+        ] {
+            assert!(refused(url).await, "{url} was allowed");
+        }
+    }
+
+    #[test]
+    fn public_addresses_are_allowed() {
+        for ip in ["1.1.1.1", "8.8.8.8", "100.128.0.1", "172.32.0.1", "2606:4700:4700::1111"] {
+            assert!(is_public_ip(ip.parse().unwrap()), "{ip} was refused");
+        }
+    }
+
+    #[tokio::test]
+    async fn literal_public_ips_need_no_resolution() {
+        let target = vet_webhook_url("https://1.1.1.1/hook", false).await.unwrap();
+        assert!(target.pinned.is_none());
+    }
+
+    #[tokio::test]
+    async fn resolution_failures_fail_closed() {
+        // `.invalid` never resolves (RFC 6761).
+        assert!(refused("http://skyport-webhook-test.invalid/").await);
+        assert!(vet_webhook_url("http://skyport-webhook-test.invalid/", true).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn localhost_names_are_refused() {
+        assert!(refused("http://localhost/").await);
+        assert!(refused("http://localhost:8080/").await);
+    }
+
+    #[tokio::test]
+    async fn non_http_schemes_are_refused() {
+        assert!(vet_webhook_url("file:///etc/passwd", true).await.is_err());
+        assert!(vet_webhook_url("ftp://1.1.1.1/", true).await.is_err());
+    }
+
+    /// Serves one canned HTTP response per connection and counts requests.
+    async fn canned_server(response: &'static str) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buffer = [0_u8; 4096];
+                let _ = stream.read(&mut buffer).await;
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        (address, hits)
+    }
+
+    #[tokio::test]
+    async fn redirects_are_not_followed() {
+        let (address, hits) = canned_server(
+            "HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+
+        let target = vet_webhook_url(&format!("http://{address}/hook"), true).await.unwrap();
+        let response = webhook_client(&target).unwrap().get(target.url.clone()).send().await.unwrap();
+
+        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn connections_are_pinned_to_the_vetted_address() {
+        let (address, hits) = canned_server(
+            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+
+        // The domain does not resolve at all: the request can only succeed if
+        // the client connects to the pinned (vetted) address.
+        let target = WebhookTarget {
+            url: Url::parse(&format!("http://rebind.skyport-test.invalid:{}/", address.port())).unwrap(),
+            pinned: Some(("rebind.skyport-test.invalid".to_string(), vec![address])),
+        };
+        let response = webhook_client(&target).unwrap().get(target.url.clone()).send().await.unwrap();
+
+        assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 }

@@ -9,6 +9,8 @@
 use std::ffi::CString;
 use std::fs::File;
 use std::io;
+#[cfg(unix)]
+use std::os::fd::RawFd;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
@@ -130,11 +132,132 @@ pub fn remove_symlink_if_present(root: &Path, relative: &Path) -> io::Result<()>
     Ok(())
 }
 
-fn split_relative_file(relative: &Path) -> io::Result<(Vec<CString>, CString)> {
-    if relative.as_os_str().as_bytes().ends_with(b"/") {
-        return Err(invalid_input("path does not name a file"));
+/// Attribute updates to apply safely inside a server volume without following symlinks.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AttributeUpdates {
+    pub size: Option<u64>,
+    pub permissions: Option<u32>,
+    pub atime: Option<u32>,
+    pub mtime: Option<u32>,
+}
+
+/// Applies size, masked mode (`0o777`), and timestamps directly to an already-open descriptor.
+#[cfg(unix)]
+pub fn apply_fd_attributes(fd: RawFd, attrs: AttributeUpdates) -> io::Result<()> {
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is an open descriptor and `stat` is valid.
+    if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+        return Err(io::Error::last_os_error());
     }
 
+    let fmt = stat.st_mode & libc::S_IFMT;
+    if let Some(size) = attrs.size {
+        if fmt != libc::S_IFREG {
+            return Err(invalid_input("path is not a regular file"));
+        }
+        let target_len = libc::off_t::try_from(size)
+            .map_err(|_| invalid_input("requested file size exceeds platform limit"))?;
+        // SAFETY: `fd` is an open regular file descriptor.
+        if unsafe { libc::ftruncate(fd, target_len) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+
+    if let Some(mode) = attrs.permissions {
+        let masked = (mode & 0o777) as libc::mode_t;
+        // SAFETY: `fd` is an open descriptor.
+        if unsafe { libc::fchmod(fd, masked) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+
+    if attrs.atime.is_some() || attrs.mtime.is_some() {
+        let times = [
+            attrs.atime.map_or(
+                libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: libc::UTIME_OMIT,
+                },
+                |secs| libc::timespec {
+                    tv_sec: secs as libc::time_t,
+                    tv_nsec: 0,
+                },
+            ),
+            attrs.mtime.map_or(
+                libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: libc::UTIME_OMIT,
+                },
+                |secs| libc::timespec {
+                    tv_sec: secs as libc::time_t,
+                    tv_nsec: 0,
+                },
+            ),
+        ];
+        // SAFETY: `fd` is an open descriptor and `times` has two initialized entries.
+        if unsafe { libc::futimens(fd, times.as_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+
+    Ok(())
+}
+
+/// Applies attribute updates to `relative` inside `root`, refusing symlinks in any component.
+#[cfg(unix)]
+pub fn set_attributes(root: &Path, relative: &Path, attrs: AttributeUpdates) -> io::Result<()> {
+    let mut names = split_relative_components(relative)?;
+
+    if names.is_empty() {
+        if attrs.size.is_some() {
+            return Err(invalid_input("path is not a regular file"));
+        }
+        let root_dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(root)?;
+        return apply_fd_attributes(root_dir.as_raw_fd(), attrs);
+    }
+
+    let entry_name = names.pop().unwrap();
+    let directory = walk_parent_dirs(root, &names, false)?;
+
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `directory` is an open descriptor, `entry_name` is NUL terminated, and `stat` is valid.
+    if unsafe {
+        libc::fstatat(
+            directory.as_raw_fd(),
+            entry_name.as_ptr(),
+            &mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+
+    let fmt = stat.st_mode & libc::S_IFMT;
+    if fmt == libc::S_IFLNK {
+        return Err(invalid_input("refusing to follow symbolic link"));
+    }
+    if fmt != libc::S_IFREG && fmt != libc::S_IFDIR {
+        return Err(invalid_input("unsupported file type"));
+    }
+    if attrs.size.is_some() && fmt != libc::S_IFREG {
+        return Err(invalid_input("path is not a regular file"));
+    }
+
+    let open_flags = if attrs.size.is_some() {
+        libc::O_RDWR | libc::O_NONBLOCK
+    } else {
+        libc::O_RDONLY | libc::O_NONBLOCK
+    };
+    let target_fd = open_at(&directory, &entry_name, open_flags)?;
+
+    apply_fd_attributes(target_fd.as_raw_fd(), attrs)
+}
+
+fn split_relative_components(relative: &Path) -> io::Result<Vec<CString>> {
     let mut names = Vec::new();
 
     for component in relative.components() {
@@ -144,6 +267,16 @@ fn split_relative_file(relative: &Path) -> io::Result<(Vec<CString>, CString)> {
             _ => return Err(invalid_input("path must stay within the server volume")),
         }
     }
+
+    Ok(names)
+}
+
+fn split_relative_file(relative: &Path) -> io::Result<(Vec<CString>, CString)> {
+    if relative.as_os_str().as_bytes().ends_with(b"/") {
+        return Err(invalid_input("path does not name a file"));
+    }
+
+    let mut names = split_relative_components(relative)?;
 
     let file_name = names
         .pop()
@@ -319,5 +452,69 @@ mod tests {
             std::fs::read_to_string(volume.path().join("regular.txt")).unwrap(),
             "keep"
         );
+    }
+
+    #[test]
+    fn set_attributes_updates_permissions_timestamps_and_size_and_masks_special_bits() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let volume = tempdir().unwrap();
+        let file_path = volume.path().join("sub/file.bin");
+        std::fs::create_dir_all(file_path.parent().unwrap()).unwrap();
+        std::fs::write(&file_path, b"abcdef").unwrap();
+
+        set_attributes(
+            volume.path(),
+            Path::new("sub/file.bin"),
+            AttributeUpdates {
+                size: Some(3),
+                permissions: Some(0o4750),
+                atime: Some(1_700_000_000),
+                mtime: Some(1_700_000_123),
+            },
+        )
+        .unwrap();
+
+        let meta = std::fs::metadata(&file_path).unwrap();
+        assert_eq!(meta.len(), 3);
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o0750);
+        assert_eq!(meta.mtime(), 1_700_000_123);
+    }
+
+    #[test]
+    fn set_attributes_refuses_symlinks_and_traversal() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let volume = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let target = outside.path().join("secret.txt");
+        std::fs::write(&target, "secret").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        symlink(&target, volume.path().join("direct_link")).unwrap();
+        symlink(outside.path(), volume.path().join("dir_link")).unwrap();
+        symlink(outside.path().join("missing"), volume.path().join("dangling_link")).unwrap();
+
+        let attrs = AttributeUpdates {
+            permissions: Some(0o777),
+            atime: Some(1_700_000_000),
+            mtime: Some(1_700_000_000),
+            ..AttributeUpdates::default()
+        };
+
+        set_attributes(volume.path(), Path::new("direct_link"), attrs)
+            .expect_err("direct symlink must be refused");
+        set_attributes(volume.path(), Path::new("dir_link/secret.txt"), attrs)
+            .expect_err("symlinked parent dir must be refused");
+        set_attributes(volume.path(), Path::new("dangling_link"), attrs)
+            .expect_err("dangling symlink must be refused");
+        set_attributes(volume.path(), Path::new("../outside/secret.txt"), attrs)
+            .expect_err("traversal must be refused");
+
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!outside.path().join("missing").exists());
     }
 }

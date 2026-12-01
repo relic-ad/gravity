@@ -1,8 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 #[cfg(unix)]
+use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -17,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::config::{DaemonConfig, managed_server_volume_path};
-use crate::volume_fs::{self, OpenMode};
+use crate::volume_fs::{self, AttributeUpdates, OpenMode};
 
 const MAX_SFTP_PACKET_LEN: usize = 16 * 1024 * 1024;
 
@@ -233,6 +235,8 @@ const SSH_FXP_READ: u8 = 5;
 const SSH_FXP_WRITE: u8 = 6;
 const SSH_FXP_LSTAT: u8 = 7;
 const SSH_FXP_FSTAT: u8 = 8;
+const SSH_FXP_SETSTAT: u8 = 9;
+const SSH_FXP_FSETSTAT: u8 = 10;
 const SSH_FXP_OPENDIR: u8 = 11;
 const SSH_FXP_READDIR: u8 = 12;
 const SSH_FXP_REMOVE: u8 = 13;
@@ -296,6 +300,48 @@ impl<'a> PacketReader<'a> {
 
     fn read_str(&mut self) -> Option<&'a str> {
         std::str::from_utf8(self.read_bytes()?).ok()
+    }
+
+    fn read_attrs(&mut self) -> Option<AttributeUpdates> {
+        let flags = self.read_u32()?;
+        let mut attrs = AttributeUpdates::default();
+
+        if flags & 0x01 != 0 {
+            attrs.size = Some(self.read_u64()?);
+        }
+        if flags & 0x02 != 0 {
+            let _uid = self.read_u32()?;
+            let _gid = self.read_u32()?;
+        }
+        if flags & 0x04 != 0 {
+            attrs.permissions = Some(self.read_u32()?);
+        }
+        if flags & 0x08 != 0 {
+            attrs.atime = Some(self.read_u32()?);
+            attrs.mtime = Some(self.read_u32()?);
+        }
+        if flags & 0x8000_0000 != 0 {
+            let ext_count = self.read_u32()?;
+            if ext_count > 64 {
+                return None;
+            }
+            for _ in 0..ext_count {
+                let _ext_type = self.read_bytes()?;
+                let _ext_data = self.read_bytes()?;
+            }
+        }
+
+        Some(attrs)
+    }
+}
+
+fn map_io_status(id: u32, error: &std::io::Error) -> Vec<u8> {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => status_packet(id, SSH_FX_NO_SUCH_FILE, "No such file"),
+        std::io::ErrorKind::PermissionDenied => {
+            status_packet(id, SSH_FX_PERMISSION_DENIED, "Permission denied")
+        }
+        _ => status_packet(id, SSH_FX_FAILURE, "Failed to update attributes"),
     }
 }
 
@@ -404,6 +450,91 @@ impl SftpSession {
                         sftp_packet(SSH_FXP_ATTRS, &payload)
                     }
                     Err(_) => status_packet(id, SSH_FX_NO_SUCH_FILE, "No such file"),
+                }
+            }
+            SSH_FXP_SETSTAT => {
+                let (Some(path_str), Some(attrs)) = (reader.read_str(), reader.read_attrs()) else {
+                    return Some(status_packet(id, SSH_FX_FAILURE, "Malformed request"));
+                };
+
+                let cleaned = path_str.trim_start_matches('/');
+                match self.volume_path() {
+                    Ok(volume) => {
+                        #[cfg(unix)]
+                        {
+                            match volume_fs::set_attributes(&volume, Path::new(cleaned), attrs) {
+                                Ok(()) => status_packet(id, SSH_FX_OK, "OK"),
+                                Err(err) => map_io_status(id, &err),
+                            }
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            let _ = (volume, cleaned, attrs);
+                            status_packet(id, SSH_FX_OK, "OK")
+                        }
+                    }
+                    Err(_) => status_packet(id, SSH_FX_FAILURE, "Not authenticated"),
+                }
+            }
+            SSH_FXP_FSETSTAT => {
+                let (Some(handle_key), Some(attrs)) =
+                    (reader.read_str().map(str::to_string), reader.read_attrs())
+                else {
+                    return Some(status_packet(id, SSH_FX_FAILURE, "Malformed request"));
+                };
+
+                let mut handles = self.handles.lock().await;
+                match handles.get_mut(&handle_key) {
+                    Some(SftpHandle::File { file, .. }) => {
+                        use tokio::io::AsyncWriteExt;
+                        let _ = file.flush().await;
+                        #[cfg(unix)]
+                        {
+                            match volume_fs::apply_fd_attributes(file.as_raw_fd(), attrs) {
+                                Ok(()) => status_packet(id, SSH_FX_OK, "OK"),
+                                Err(err) => map_io_status(id, &err),
+                            }
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            let _ = (file, attrs);
+                            status_packet(id, SSH_FX_OK, "OK")
+                        }
+                    }
+                    Some(SftpHandle::Dir { path, .. }) => {
+                        let path = path.clone();
+                        drop(handles);
+                        match self.volume_path() {
+                            Ok(volume) => {
+                                let canonical_volume =
+                                    fs::canonicalize(&volume).unwrap_or_else(|_| volume.clone());
+                                let Ok(relative) = path
+                                    .strip_prefix(&canonical_volume)
+                                    .or_else(|_| path.strip_prefix(&volume))
+                                else {
+                                    return Some(status_packet(
+                                        id,
+                                        SSH_FX_FAILURE,
+                                        "Invalid handle",
+                                    ));
+                                };
+                                #[cfg(unix)]
+                                {
+                                    match volume_fs::set_attributes(&volume, relative, attrs) {
+                                        Ok(()) => status_packet(id, SSH_FX_OK, "OK"),
+                                        Err(err) => map_io_status(id, &err),
+                                    }
+                                }
+                                #[cfg(not(unix))]
+                                {
+                                    let _ = (relative, attrs);
+                                    status_packet(id, SSH_FX_OK, "OK")
+                                }
+                            }
+                            Err(_) => status_packet(id, SSH_FX_FAILURE, "Not authenticated"),
+                        }
+                    }
+                    None => status_packet(id, SSH_FX_FAILURE, "Invalid handle"),
                 }
             }
             SSH_FXP_OPENDIR => {
@@ -557,7 +688,12 @@ impl SftpSession {
                 let Some(handle_key) = reader.read_str().map(str::to_string) else {
                     return Some(status_packet(id, SSH_FX_FAILURE, "Malformed request"));
                 };
-                self.handles.lock().await.remove(&handle_key);
+                if let Some(SftpHandle::File { mut file, .. }) =
+                    self.handles.lock().await.remove(&handle_key)
+                {
+                    use tokio::io::AsyncWriteExt;
+                    let _ = file.flush().await;
+                }
                 status_packet(id, SSH_FX_OK, "OK")
             }
             SSH_FXP_FSTAT => {
@@ -959,5 +1095,115 @@ mod tests {
         assert_eq!(written.len(), 80_000);
         assert!(written[..40_000].iter().all(|&b| b == 0x41));
         assert!(written[40_000..].iter().all(|&b| b == 0x42));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn handle_sftp_packet_supports_setstat_and_fsetstat() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = DaemonConfig::load().unwrap();
+        let mut session = SftpSession {
+            config,
+            server_id: Some(104),
+            handles: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            next_handle_id: Arc::new(tokio::sync::Mutex::new(0)),
+            channel_buffers: HashMap::new(),
+            closed_channels: HashSet::new(),
+            test_volume_root: Some(dir.path().to_path_buf()),
+        };
+
+        // 1. Open and write file
+        let mut open_payload = Vec::new();
+        write_u32(&mut open_payload, 1);
+        write_string(&mut open_payload, b"/opencode.exe");
+        write_u32(&mut open_payload, 0x02 | 0x08 | 0x10);
+        let open_frame = sftp_packet(SSH_FXP_OPEN, &open_payload);
+        let open_resp = session.handle_sftp_packet(&open_frame[4..]).await.unwrap();
+        let mut reader = PacketReader::new(&open_resp[5..]);
+        assert_eq!(reader.read_u32(), Some(1));
+        let handle = reader.read_str().unwrap().to_string();
+
+        // 2. SSH_FXP_FSETSTAT while open (permissions + atime/mtime)
+        let mut fsetstat_payload = Vec::new();
+        write_u32(&mut fsetstat_payload, 2);
+        write_string(&mut fsetstat_payload, handle.as_bytes());
+        write_u32(&mut fsetstat_payload, 0x04 | 0x08);
+        write_u32(&mut fsetstat_payload, 0o640);
+        write_u32(&mut fsetstat_payload, 1_700_000_010);
+        write_u32(&mut fsetstat_payload, 1_700_000_020);
+        let fsetstat_frame = sftp_packet(SSH_FXP_FSETSTAT, &fsetstat_payload);
+        let fsetstat_resp = session.handle_sftp_packet(&fsetstat_frame[4..]).await.unwrap();
+        assert_eq!(fsetstat_resp[4], SSH_FXP_STATUS);
+        let mut r = PacketReader::new(&fsetstat_resp[5..]);
+        assert_eq!(r.read_u32(), Some(2));
+        assert_eq!(r.read_u32(), Some(SSH_FX_OK));
+
+        // 3. Close handle
+        let mut close_payload = Vec::new();
+        write_u32(&mut close_payload, 3);
+        write_string(&mut close_payload, handle.as_bytes());
+        let close_frame = sftp_packet(SSH_FXP_CLOSE, &close_payload);
+        let _ = session.handle_sftp_packet(&close_frame[4..]).await.unwrap();
+
+        let meta_after_fsetstat = fs::metadata(dir.path().join("opencode.exe")).unwrap();
+        assert_eq!(meta_after_fsetstat.permissions().mode() & 0o777, 0o640);
+        assert_eq!(meta_after_fsetstat.mtime(), 1_700_000_020);
+
+        // 4. SSH_FXP_SETSTAT by path (like WinSCP after CLOSE)
+        let mut setstat_payload = Vec::new();
+        write_u32(&mut setstat_payload, 4);
+        write_string(&mut setstat_payload, b"/opencode.exe");
+        write_u32(&mut setstat_payload, 0x04 | 0x08);
+        write_u32(&mut setstat_payload, 0o755);
+        write_u32(&mut setstat_payload, 1_700_000_100);
+        write_u32(&mut setstat_payload, 1_700_000_200);
+        let setstat_frame = sftp_packet(SSH_FXP_SETSTAT, &setstat_payload);
+        let setstat_resp = session.handle_sftp_packet(&setstat_frame[4..]).await.unwrap();
+        assert_eq!(setstat_resp[4], SSH_FXP_STATUS);
+        let mut r = PacketReader::new(&setstat_resp[5..]);
+        assert_eq!(r.read_u32(), Some(4));
+        assert_eq!(r.read_u32(), Some(SSH_FX_OK));
+
+        let meta_after_setstat = fs::metadata(dir.path().join("opencode.exe")).unwrap();
+        assert_eq!(meta_after_setstat.permissions().mode() & 0o777, 0o755);
+        assert_eq!(meta_after_setstat.mtime(), 1_700_000_200);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn handle_sftp_packet_setstat_refuses_symlinks_and_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("secret.txt");
+        fs::write(&target, b"secret").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("link.txt")).unwrap();
+
+        let config = DaemonConfig::load().unwrap();
+        let mut session = SftpSession {
+            config,
+            server_id: Some(104),
+            handles: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            next_handle_id: Arc::new(tokio::sync::Mutex::new(0)),
+            channel_buffers: HashMap::new(),
+            closed_channels: HashSet::new(),
+            test_volume_root: Some(dir.path().to_path_buf()),
+        };
+
+        for (req_id, path) in [(10u32, b"/link.txt".as_slice()), (11u32, b"/../secret.txt".as_slice())] {
+            let mut payload = Vec::new();
+            write_u32(&mut payload, req_id);
+            write_string(&mut payload, path);
+            write_u32(&mut payload, 0x04);
+            write_u32(&mut payload, 0o777);
+            let frame = sftp_packet(SSH_FXP_SETSTAT, &payload);
+            let resp = session.handle_sftp_packet(&frame[4..]).await.unwrap();
+            assert_eq!(resp[4], SSH_FXP_STATUS);
+            let mut r = PacketReader::new(&resp[5..]);
+            assert_eq!(r.read_u32(), Some(req_id));
+            assert_ne!(r.read_u32(), Some(SSH_FX_OK));
+        }
+
+        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
     }
 }

@@ -322,14 +322,19 @@ pub(super) async fn handle_ws_client_event(
             send_stats_event(socket, &server).await?;
         }
         "set state" => {
-            if !has_permission(permissions, "power") {
-                bail!("You do not have permission to manage power for this server.");
+            let signal = parse_power_signal(event.args.first())?;
+
+            if !has_permission(permissions, power_signal_permission(signal)) {
+                bail!("You do not have permission to perform this power action.");
             }
 
-            let signal = parse_power_signal(event.args.first())?;
             apply_power_signal(registry, &server, signal).await?;
         }
         "send command" => {
+            if !has_permission(permissions, PERMISSION_CONTROL_CONSOLE) {
+                bail!("You do not have permission to send console commands to this server.");
+            }
+
             let command = event
                 .args
                 .first()
@@ -409,8 +414,50 @@ pub fn authenticate_ws_event(
     Ok(payload)
 }
 
+pub const PERMISSION_CONTROL_CONSOLE: &str = "control.console";
+pub const PERMISSION_CONTROL_START: &str = "control.start";
+pub const PERMISSION_CONTROL_STOP: &str = "control.stop";
+pub const PERMISSION_CONTROL_RESTART: &str = "control.restart";
+pub const PERMISSION_CONTROL_KILL: &str = "control.kill";
+pub const PERMISSION_CONTROL_REINSTALL: &str = "control.reinstall";
+
+/// Legacy umbrella keys and the granular keys they still grant. Destructive
+/// actions (`control.reinstall`) are never granted by an umbrella key: they
+/// need the exact key or `*`.
+const LEGACY_UMBRELLA_KEYS: &[(&str, &[&str])] = &[
+    (
+        "power",
+        &[
+            PERMISSION_CONTROL_START,
+            PERMISSION_CONTROL_STOP,
+            PERMISSION_CONTROL_RESTART,
+            PERMISSION_CONTROL_KILL,
+        ],
+    ),
+    ("console", &[PERMISSION_CONTROL_CONSOLE]),
+];
+
+/// Whether the token `permissions` grant `permission`: `*`, the exact key, or
+/// a legacy umbrella key that covers it.
 pub fn has_permission(permissions: &[String], permission: &str) -> bool {
-    permissions.iter().any(|p| p == "*" || p == permission)
+    permissions.iter().any(|granted| {
+        granted == "*"
+            || granted == permission
+            || LEGACY_UMBRELLA_KEYS
+                .iter()
+                .any(|(umbrella, covered)| granted == umbrella && covered.contains(&permission))
+    })
+}
+
+/// The granular permission a websocket `set state` signal requires.
+pub(super) fn power_signal_permission(signal: PowerSignal) -> &'static str {
+    match signal {
+        PowerSignal::Start => PERMISSION_CONTROL_START,
+        PowerSignal::Stop => PERMISSION_CONTROL_STOP,
+        PowerSignal::Restart => PERMISSION_CONTROL_RESTART,
+        PowerSignal::Kill => PERMISSION_CONTROL_KILL,
+        PowerSignal::Reinstall => PERMISSION_CONTROL_REINSTALL,
+    }
 }
 
 pub fn runtime_status_after_start_request(is_running: bool) -> &'static str {
@@ -468,3 +515,62 @@ pub fn console_event_name(source: &str) -> &'static str {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn perms(keys: &[&str]) -> Vec<String> {
+        keys.iter().map(|key| key.to_string()).collect()
+    }
+
+    #[test]
+    fn wildcard_grants_every_power_signal_including_reinstall() {
+        let all = perms(&["*"]);
+
+        for signal in [
+            PowerSignal::Start,
+            PowerSignal::Stop,
+            PowerSignal::Restart,
+            PowerSignal::Kill,
+            PowerSignal::Reinstall,
+        ] {
+            assert!(has_permission(&all, power_signal_permission(signal)));
+        }
+        assert!(has_permission(&all, PERMISSION_CONTROL_CONSOLE));
+    }
+
+    #[test]
+    fn legacy_power_key_never_grants_reinstall() {
+        let legacy = perms(&["power"]);
+
+        assert!(has_permission(&legacy, power_signal_permission(PowerSignal::Start)));
+        assert!(has_permission(&legacy, power_signal_permission(PowerSignal::Stop)));
+        assert!(has_permission(&legacy, power_signal_permission(PowerSignal::Restart)));
+        assert!(has_permission(&legacy, power_signal_permission(PowerSignal::Kill)));
+        assert!(!has_permission(&legacy, power_signal_permission(PowerSignal::Reinstall)));
+        assert!(!has_permission(&legacy, PERMISSION_CONTROL_CONSOLE));
+    }
+
+    #[test]
+    fn granular_keys_only_grant_themselves() {
+        let start_only = perms(&["control.start"]);
+
+        assert!(has_permission(&start_only, power_signal_permission(PowerSignal::Start)));
+        assert!(!has_permission(&start_only, power_signal_permission(PowerSignal::Stop)));
+        assert!(!has_permission(&start_only, power_signal_permission(PowerSignal::Kill)));
+        assert!(!has_permission(&start_only, power_signal_permission(PowerSignal::Reinstall)));
+
+        let reinstall = perms(&["control.reinstall"]);
+        assert!(has_permission(&reinstall, power_signal_permission(PowerSignal::Reinstall)));
+        assert!(!has_permission(&reinstall, power_signal_permission(PowerSignal::Start)));
+    }
+
+    #[test]
+    fn console_commands_need_control_console() {
+        assert!(has_permission(&perms(&["control.console"]), PERMISSION_CONTROL_CONSOLE));
+        assert!(has_permission(&perms(&["console"]), PERMISSION_CONTROL_CONSOLE));
+        assert!(!has_permission(&perms(&["control.start"]), PERMISSION_CONTROL_CONSOLE));
+        assert!(!has_permission(&[], PERMISSION_CONTROL_CONSOLE));
+    }
+}

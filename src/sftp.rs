@@ -1,12 +1,8 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
-#[cfg(unix)]
 use std::os::fd::AsRawFd;
-#[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -19,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::config::{DaemonConfig, managed_server_volume_path};
-use crate::volume_fs::{self, AttributeUpdates, OpenMode};
+use crate::volume_fs::{self, AttributeUpdates, Dir, EntryKind, EntryStat, OpenMode};
 
 const MAX_SFTP_PACKET_LEN: usize = 16 * 1024 * 1024;
 
@@ -67,12 +63,50 @@ struct SftpSession {
 enum SftpHandle {
     File {
         file: tokio::fs::File,
-        path: PathBuf,
     },
     Dir {
-        path: PathBuf,
-        read: bool,
+        dir: Dir,
+        /// Entries not yet returned by READDIR; read on the first call.
+        pending: Option<Vec<(std::ffi::OsString, EntryStat)>>,
     },
+}
+
+/// Directory entries returned per SSH_FXP_READDIR response.
+const READDIR_BATCH: usize = 128;
+
+/// Converts an SFTP path into a path relative to the volume root. `..`,
+/// and anything else that is not a plain name, is refused outright; clients
+/// canonicalise paths with SSH_FXP_REALPATH first.
+fn sftp_relative_path(requested: &str) -> Option<PathBuf> {
+    let mut relative = PathBuf::new();
+
+    for component in Path::new(requested.trim_start_matches('/')).components() {
+        match component {
+            Component::Normal(name) => relative.push(name),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+
+    Some(relative)
+}
+
+/// Lexically canonicalises a path for SSH_FXP_REALPATH, clamping `..` at
+/// the volume root. Nothing on disk is consulted.
+fn sftp_realpath(requested: &str) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+
+    for segment in requested.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            segment => segments.push(segment),
+        }
+    }
+
+    format!("/{}", segments.join("/"))
 }
 
 impl SftpSession {
@@ -86,38 +120,34 @@ impl SftpSession {
         managed_server_volume_path(server_id)
     }
 
-    fn resolve_path(&self, requested: &str) -> Result<PathBuf> {
-        let volume = self.volume_path()?;
-        let cleaned = requested.trim_start_matches('/');
-
-        if cleaned.is_empty() || cleaned == "." {
-            return Ok(volume);
-        }
-
-        let joined = volume.join(cleaned);
-        let canonical = if joined.exists() {
-            fs::canonicalize(&joined)?
-        } else {
-            let parent = joined.parent().context("invalid path")?;
-            let canonical_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-            canonical_parent.join(joined.file_name().context("invalid filename")?)
-        };
-
-        if !canonical.starts_with(&volume) {
-            bail!("path escapes server volume");
-        }
-
-        Ok(canonical)
+    fn volume_root(&self) -> std::io::Result<Dir> {
+        let path = self.volume_path().map_err(std::io::Error::other)?;
+        Dir::open(&path)
     }
 
-    fn relative_path(&self, abs_path: &PathBuf) -> String {
-        if let Ok(volume) = self.volume_path() {
-            if let Ok(rel) = abs_path.strip_prefix(&volume) {
-                let s = rel.to_string_lossy().replace('\\', "/");
-                return format!("/{s}");
-            }
+    /// Opens the parent directory of `requested` (refusing symlinks on every
+    /// component) and returns it with the final name.
+    fn resolve_parent(&self, requested: &str) -> std::io::Result<(Dir, std::ffi::OsString)> {
+        let relative = sftp_relative_path(requested).ok_or_else(permission_denied)?;
+        self.volume_root()?.parent_of(&relative)
+    }
+
+    /// `lstat` of `requested`; symlinks are reported as links, never followed.
+    fn stat_path(&self, requested: &str) -> std::io::Result<EntryStat> {
+        let relative = sftp_relative_path(requested).ok_or_else(permission_denied)?;
+        let root = self.volume_root()?;
+
+        if relative.as_os_str().is_empty() {
+            return volume_fs::fd_stat(&root);
         }
-        "/".to_string()
+
+        let (parent, name) = root.parent_of(&relative)?;
+        parent.stat(&name)
+    }
+
+    fn open_dir(&self, requested: &str) -> std::io::Result<Dir> {
+        let relative = sftp_relative_path(requested).ok_or_else(permission_denied)?;
+        self.volume_root()?.walk(&relative, false)
     }
 
     async fn alloc_handle(&self, handle: SftpHandle) -> String {
@@ -128,67 +158,25 @@ impl SftpSession {
         key
     }
 
-    #[cfg(unix)]
-    fn metadata_to_attrs(metadata: &fs::Metadata) -> Vec<u8> {
+    fn stat_to_attrs(stat: &EntryStat) -> Vec<u8> {
         let flags: u32 = 0x01 | 0x02 | 0x04 | 0x08; // SIZE | UIDGID | PERMISSIONS | ACMODTIME
-        let size = metadata.len();
-        let uid = metadata.uid();
-        let gid = metadata.gid();
-        let perms = metadata.permissions().mode();
-        let atime = metadata
-            .accessed()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as u32)
-            .unwrap_or(0);
-        let mtime = metadata
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as u32)
-            .unwrap_or(0);
-
-        let mut buf = Vec::with_capacity(28);
+        let mut buf = Vec::with_capacity(32);
         buf.extend_from_slice(&flags.to_be_bytes());
-        buf.extend_from_slice(&size.to_be_bytes());
-        buf.extend_from_slice(&uid.to_be_bytes());
-        buf.extend_from_slice(&gid.to_be_bytes());
-        buf.extend_from_slice(&perms.to_be_bytes());
-        buf.extend_from_slice(&atime.to_be_bytes());
-        buf.extend_from_slice(&mtime.to_be_bytes());
+        buf.extend_from_slice(&stat.size.to_be_bytes());
+        buf.extend_from_slice(&stat.uid.to_be_bytes());
+        buf.extend_from_slice(&stat.gid.to_be_bytes());
+        buf.extend_from_slice(&stat.mode.to_be_bytes());
+        buf.extend_from_slice(&(stat.atime.max(0) as u32).to_be_bytes());
+        buf.extend_from_slice(&(stat.mtime.max(0) as u32).to_be_bytes());
         buf
     }
+}
 
-    #[cfg(not(unix))]
-    fn metadata_to_attrs(metadata: &fs::Metadata) -> Vec<u8> {
-        let flags: u32 = 0x01 | 0x02 | 0x04 | 0x08; // SIZE | UIDGID | PERMISSIONS | ACMODTIME
-        let size = metadata.len();
-        let uid: u32 = 0;
-        let gid: u32 = 0;
-        let perms: u32 = if metadata.is_dir() { 0o755 } else if metadata.permissions().readonly() { 0o444 } else { 0o644 };
-        let atime = metadata
-            .accessed()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as u32)
-            .unwrap_or(0);
-        let mtime = metadata
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as u32)
-            .unwrap_or(0);
-
-        let mut buf = Vec::with_capacity(28);
-        buf.extend_from_slice(&flags.to_be_bytes());
-        buf.extend_from_slice(&size.to_be_bytes());
-        buf.extend_from_slice(&uid.to_be_bytes());
-        buf.extend_from_slice(&gid.to_be_bytes());
-        buf.extend_from_slice(&perms.to_be_bytes());
-        buf.extend_from_slice(&atime.to_be_bytes());
-        buf.extend_from_slice(&mtime.to_be_bytes());
-        buf
-    }
+fn permission_denied() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "path must stay within the server volume",
+    )
 }
 
 async fn authenticate_sftp(
@@ -341,7 +329,24 @@ fn map_io_status(id: u32, error: &std::io::Error) -> Vec<u8> {
         std::io::ErrorKind::PermissionDenied => {
             status_packet(id, SSH_FX_PERMISSION_DENIED, "Permission denied")
         }
-        _ => status_packet(id, SSH_FX_FAILURE, "Failed to update attributes"),
+        _ if error.raw_os_error() == Some(libc::ELOOP) => {
+            status_packet(id, SSH_FX_PERMISSION_DENIED, "Symbolic links are not followed")
+        }
+        _ => status_packet(id, SSH_FX_FAILURE, "Operation failed"),
+    }
+}
+
+fn attrs_packet(id: u32, stat: &EntryStat) -> Vec<u8> {
+    let mut payload = Vec::new();
+    write_u32(&mut payload, id);
+    payload.extend_from_slice(&SftpSession::stat_to_attrs(stat));
+    sftp_packet(SSH_FXP_ATTRS, &payload)
+}
+
+fn ok_or_status(id: u32, result: std::io::Result<()>) -> Vec<u8> {
+    match result {
+        Ok(()) => status_packet(id, SSH_FX_OK, "OK"),
+        Err(error) => map_io_status(id, &error),
     }
 }
 
@@ -421,13 +426,15 @@ impl SftpSession {
 
         let id = reader.read_u32()?;
 
+        macro_rules! malformed {
+            () => {
+                return Some(status_packet(id, SSH_FX_FAILURE, "Malformed request"))
+            };
+        }
+
         let response = match pkt_type {
             SSH_FXP_REALPATH => {
-                let path_str = reader.read_str().unwrap_or("/");
-                let resolved = self
-                    .resolve_path(path_str)
-                    .map(|p| self.relative_path(&p))
-                    .unwrap_or_else(|_| "/".to_string());
+                let resolved = sftp_realpath(reader.read_str().unwrap_or("/"));
 
                 let mut payload = Vec::new();
                 write_u32(&mut payload, id);
@@ -438,40 +445,24 @@ impl SftpSession {
                 sftp_packet(SSH_FXP_NAME, &payload)
             }
             SSH_FXP_STAT | SSH_FXP_LSTAT => {
-                let Some(path_str) = reader.read_str() else {
-                    return Some(status_packet(id, SSH_FX_FAILURE, "Malformed request"));
-                };
+                let Some(path_str) = reader.read_str() else { malformed!() };
 
-                match self.resolve_path(path_str).and_then(|p| Ok(fs::metadata(&p)?)) {
-                    Ok(metadata) => {
-                        let mut payload = Vec::new();
-                        write_u32(&mut payload, id);
-                        payload.extend_from_slice(&SftpSession::metadata_to_attrs(&metadata));
-                        sftp_packet(SSH_FXP_ATTRS, &payload)
-                    }
-                    Err(_) => status_packet(id, SSH_FX_NO_SUCH_FILE, "No such file"),
+                match self.stat_path(path_str) {
+                    Ok(stat) => attrs_packet(id, &stat),
+                    Err(error) => map_io_status(id, &error),
                 }
             }
             SSH_FXP_SETSTAT => {
                 let (Some(path_str), Some(attrs)) = (reader.read_str(), reader.read_attrs()) else {
-                    return Some(status_packet(id, SSH_FX_FAILURE, "Malformed request"));
+                    malformed!()
+                };
+                let Some(relative) = sftp_relative_path(path_str) else {
+                    return Some(map_io_status(id, &permission_denied()));
                 };
 
-                let cleaned = path_str.trim_start_matches('/');
                 match self.volume_path() {
                     Ok(volume) => {
-                        #[cfg(unix)]
-                        {
-                            match volume_fs::set_attributes(&volume, Path::new(cleaned), attrs) {
-                                Ok(()) => status_packet(id, SSH_FX_OK, "OK"),
-                                Err(err) => map_io_status(id, &err),
-                            }
-                        }
-                        #[cfg(not(unix))]
-                        {
-                            let _ = (volume, cleaned, attrs);
-                            status_packet(id, SSH_FX_OK, "OK")
-                        }
+                        ok_or_status(id, volume_fs::set_attributes(&volume, &relative, attrs))
                     }
                     Err(_) => status_packet(id, SSH_FX_FAILURE, "Not authenticated"),
                 }
@@ -480,155 +471,104 @@ impl SftpSession {
                 let (Some(handle_key), Some(attrs)) =
                     (reader.read_str().map(str::to_string), reader.read_attrs())
                 else {
-                    return Some(status_packet(id, SSH_FX_FAILURE, "Malformed request"));
+                    malformed!()
                 };
 
                 let mut handles = self.handles.lock().await;
                 match handles.get_mut(&handle_key) {
-                    Some(SftpHandle::File { file, .. }) => {
+                    Some(SftpHandle::File { file }) => {
                         use tokio::io::AsyncWriteExt;
                         let _ = file.flush().await;
-                        #[cfg(unix)]
-                        {
-                            match volume_fs::apply_fd_attributes(file.as_raw_fd(), attrs) {
-                                Ok(()) => status_packet(id, SSH_FX_OK, "OK"),
-                                Err(err) => map_io_status(id, &err),
-                            }
-                        }
-                        #[cfg(not(unix))]
-                        {
-                            let _ = (file, attrs);
-                            status_packet(id, SSH_FX_OK, "OK")
-                        }
+                        ok_or_status(id, volume_fs::apply_fd_attributes(file.as_raw_fd(), attrs))
                     }
-                    Some(SftpHandle::Dir { path, .. }) => {
-                        let path = path.clone();
-                        drop(handles);
-                        match self.volume_path() {
-                            Ok(volume) => {
-                                let canonical_volume =
-                                    fs::canonicalize(&volume).unwrap_or_else(|_| volume.clone());
-                                let Ok(relative) = path
-                                    .strip_prefix(&canonical_volume)
-                                    .or_else(|_| path.strip_prefix(&volume))
-                                else {
-                                    return Some(status_packet(
-                                        id,
-                                        SSH_FX_FAILURE,
-                                        "Invalid handle",
-                                    ));
-                                };
-                                #[cfg(unix)]
-                                {
-                                    match volume_fs::set_attributes(&volume, relative, attrs) {
-                                        Ok(()) => status_packet(id, SSH_FX_OK, "OK"),
-                                        Err(err) => map_io_status(id, &err),
-                                    }
-                                }
-                                #[cfg(not(unix))]
-                                {
-                                    let _ = (relative, attrs);
-                                    status_packet(id, SSH_FX_OK, "OK")
-                                }
-                            }
-                            Err(_) => status_packet(id, SSH_FX_FAILURE, "Not authenticated"),
-                        }
+                    Some(SftpHandle::Dir { dir, .. }) => {
+                        ok_or_status(id, volume_fs::apply_fd_attributes(dir.as_raw_fd(), attrs))
                     }
                     None => status_packet(id, SSH_FX_FAILURE, "Invalid handle"),
                 }
             }
             SSH_FXP_OPENDIR => {
-                let Some(path_str) = reader.read_str() else {
-                    return Some(status_packet(id, SSH_FX_FAILURE, "Malformed request"));
-                };
+                let Some(path_str) = reader.read_str() else { malformed!() };
 
-                match self.resolve_path(path_str) {
-                    Ok(path) if path.is_dir() => {
-                        let h = self
-                            .alloc_handle(SftpHandle::Dir {
-                                path,
-                                read: false,
-                            })
+                match self.open_dir(path_str) {
+                    Ok(dir) => {
+                        let handle = self
+                            .alloc_handle(SftpHandle::Dir { dir, pending: None })
                             .await;
-                        handle_packet(id, &h)
+                        handle_packet(id, &handle)
                     }
-                    _ => status_packet(id, SSH_FX_NO_SUCH_FILE, "Not a directory"),
+                    Err(error) => map_io_status(id, &error),
                 }
             }
             SSH_FXP_READDIR => {
                 let Some(handle_key) = reader.read_str().map(str::to_string) else {
-                    return Some(status_packet(id, SSH_FX_FAILURE, "Malformed request"));
+                    malformed!()
                 };
 
                 let mut handles = self.handles.lock().await;
-                if let Some(SftpHandle::Dir { path, read }) = handles.get_mut(&handle_key) {
-                    if *read {
-                        status_packet(id, SSH_FX_EOF, "End of directory")
-                    } else {
-                        *read = true;
-                        let entries: Vec<_> = fs::read_dir(&*path)
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|e| e.ok())
-                            .collect();
+                let Some(SftpHandle::Dir { dir, pending }) = handles.get_mut(&handle_key) else {
+                    return Some(status_packet(id, SSH_FX_FAILURE, "Invalid handle"));
+                };
 
-                        let mut payload = Vec::new();
-                        write_u32(&mut payload, id);
-                        write_u32(&mut payload, entries.len() as u32);
-
-                        for entry in entries {
-                            let name = entry.file_name().to_string_lossy().to_string();
-                            let meta = entry.metadata().ok();
-                            write_string(&mut payload, name.as_bytes());
-                            write_string(&mut payload, name.as_bytes());
-                            if let Some(m) = &meta {
-                                payload.extend_from_slice(&SftpSession::metadata_to_attrs(m));
-                            } else {
-                                payload.extend_from_slice(&0u32.to_be_bytes());
-                            }
+                if pending.is_none() {
+                    match dir.entries() {
+                        Ok(mut entries) => {
+                            entries.reverse();
+                            *pending = Some(entries);
                         }
-
-                        sftp_packet(SSH_FXP_NAME, &payload)
+                        Err(error) => return Some(map_io_status(id, &error)),
                     }
+                }
+
+                let entries = pending.as_mut().expect("entries were just read");
+                if entries.is_empty() {
+                    status_packet(id, SSH_FX_EOF, "End of directory")
                 } else {
-                    status_packet(id, SSH_FX_FAILURE, "Invalid handle")
+                    let batch = entries
+                        .split_off(entries.len().saturating_sub(READDIR_BATCH))
+                        .into_iter()
+                        .rev()
+                        .collect::<Vec<_>>();
+
+                    let mut payload = Vec::new();
+                    write_u32(&mut payload, id);
+                    write_u32(&mut payload, batch.len() as u32);
+
+                    for (name, stat) in batch {
+                        let name = name.to_string_lossy();
+                        write_string(&mut payload, name.as_bytes());
+                        write_string(&mut payload, name.as_bytes());
+                        payload.extend_from_slice(&SftpSession::stat_to_attrs(&stat));
+                    }
+
+                    sftp_packet(SSH_FXP_NAME, &payload)
                 }
             }
             SSH_FXP_OPEN => {
                 let (Some(path_str), Some(pflags)) = (reader.read_str(), reader.read_u32()) else {
-                    return Some(status_packet(id, SSH_FX_FAILURE, "Malformed request"));
+                    malformed!()
                 };
 
-                match self.resolve_path(path_str) {
-                    Ok(path) => {
-                        let mode = OpenMode {
-                            read: pflags & 0x01 != 0,
-                            write: pflags & 0x02 != 0,
-                            append: pflags & 0x04 != 0,
-                            create: pflags & 0x08 != 0,
-                            truncate: pflags & 0x10 != 0,
-                            ..OpenMode::default()
-                        };
-                        let opened = self.volume_path().and_then(|volume| {
-                            let canonical_volume = fs::canonicalize(&volume).unwrap_or_else(|_| volume.clone());
-                            let relative = path
-                                .strip_prefix(&canonical_volume)
-                                .or_else(|_| path.strip_prefix(&volume))?;
+                let mode = OpenMode {
+                    read: pflags & 0x01 != 0,
+                    write: pflags & 0x02 != 0,
+                    append: pflags & 0x04 != 0,
+                    create: pflags & 0x08 != 0,
+                    truncate: pflags & 0x10 != 0,
+                    create_new: pflags & 0x08 != 0 && pflags & 0x20 != 0,
+                    ..OpenMode::default()
+                };
+                let opened = self
+                    .resolve_parent(path_str)
+                    .and_then(|(parent, name)| parent.open_file(&name, mode));
 
-                            Ok(volume_fs::open(&volume, relative, mode)?)
-                        });
-
-                        match opened.map(tokio::fs::File::from_std) {
-                            Ok(file) => {
-                                let h = self
-                                    .alloc_handle(SftpHandle::File { file, path })
-                                    .await;
-                                handle_packet(id, &h)
-                            }
-                            Err(_) => status_packet(id, SSH_FX_FAILURE, "Failed to open file"),
-                        }
+                match opened {
+                    Ok(file) => {
+                        let file = tokio::fs::File::from_std(file);
+                        let handle = self.alloc_handle(SftpHandle::File { file }).await;
+                        handle_packet(id, &handle)
                     }
-                    Err(_) => status_packet(id, SSH_FX_NO_SUCH_FILE, "No such file"),
+                    Err(error) => map_io_status(id, &error),
                 }
             }
             SSH_FXP_READ => {
@@ -637,11 +577,11 @@ impl SftpSession {
                     reader.read_u64(),
                     reader.read_u32(),
                 ) else {
-                    return Some(status_packet(id, SSH_FX_FAILURE, "Malformed request"));
+                    malformed!()
                 };
 
                 let mut handles = self.handles.lock().await;
-                if let Some(SftpHandle::File { file, .. }) = handles.get_mut(&handle_key) {
+                if let Some(SftpHandle::File { file }) = handles.get_mut(&handle_key) {
                     use tokio::io::{AsyncReadExt, AsyncSeekExt};
                     if file.seek(std::io::SeekFrom::Start(offset)).await.is_err() {
                         return Some(status_packet(id, SSH_FX_FAILURE, "Read failed"));
@@ -667,11 +607,11 @@ impl SftpSession {
                     reader.read_u64(),
                     reader.read_bytes(),
                 ) else {
-                    return Some(status_packet(id, SSH_FX_FAILURE, "Malformed request"));
+                    malformed!()
                 };
 
                 let mut handles = self.handles.lock().await;
-                if let Some(SftpHandle::File { file, .. }) = handles.get_mut(&handle_key) {
+                if let Some(SftpHandle::File { file }) = handles.get_mut(&handle_key) {
                     use tokio::io::{AsyncSeekExt, AsyncWriteExt};
                     if file.seek(std::io::SeekFrom::Start(offset)).await.is_err() {
                         return Some(status_packet(id, SSH_FX_FAILURE, "Write failed"));
@@ -686,90 +626,73 @@ impl SftpSession {
             }
             SSH_FXP_CLOSE => {
                 let Some(handle_key) = reader.read_str().map(str::to_string) else {
-                    return Some(status_packet(id, SSH_FX_FAILURE, "Malformed request"));
+                    malformed!()
                 };
-                if let Some(SftpHandle::File { mut file, .. }) =
-                    self.handles.lock().await.remove(&handle_key)
-                {
-                    use tokio::io::AsyncWriteExt;
-                    let _ = file.flush().await;
+                match self.handles.lock().await.remove(&handle_key) {
+                    Some(SftpHandle::File { mut file }) => {
+                        use tokio::io::AsyncWriteExt;
+                        let _ = file.flush().await;
+                        status_packet(id, SSH_FX_OK, "OK")
+                    }
+                    Some(SftpHandle::Dir { .. }) => status_packet(id, SSH_FX_OK, "OK"),
+                    None => status_packet(id, SSH_FX_FAILURE, "Invalid handle"),
                 }
-                status_packet(id, SSH_FX_OK, "OK")
             }
             SSH_FXP_FSTAT => {
                 let Some(handle_key) = reader.read_str().map(str::to_string) else {
-                    return Some(status_packet(id, SSH_FX_FAILURE, "Malformed request"));
+                    malformed!()
                 };
 
                 let handles = self.handles.lock().await;
-                let path = match handles.get(&handle_key) {
-                    Some(SftpHandle::File { path, .. }) => Some(path.clone()),
-                    Some(SftpHandle::Dir { path, .. }) => Some(path.clone()),
+                let stat = match handles.get(&handle_key) {
+                    Some(SftpHandle::File { file }) => Some(volume_fs::fd_stat(file)),
+                    Some(SftpHandle::Dir { dir, .. }) => Some(volume_fs::fd_stat(dir)),
                     None => None,
                 };
-                drop(handles);
 
-                match path.and_then(|p| fs::metadata(&p).ok()) {
-                    Some(metadata) => {
-                        let mut payload = Vec::new();
-                        write_u32(&mut payload, id);
-                        payload.extend_from_slice(&SftpSession::metadata_to_attrs(&metadata));
-                        sftp_packet(SSH_FXP_ATTRS, &payload)
-                    }
+                match stat {
+                    Some(Ok(stat)) => attrs_packet(id, &stat),
+                    Some(Err(error)) => map_io_status(id, &error),
                     None => status_packet(id, SSH_FX_FAILURE, "Invalid handle"),
                 }
             }
             SSH_FXP_REMOVE => {
-                let Some(path_str) = reader.read_str() else {
-                    return Some(status_packet(id, SSH_FX_FAILURE, "Malformed request"));
-                };
+                let Some(path_str) = reader.read_str() else { malformed!() };
 
-                match self.resolve_path(path_str) {
-                    Ok(path) => match fs::remove_file(&path) {
-                        Ok(()) => status_packet(id, SSH_FX_OK, "OK"),
-                        Err(_) => status_packet(id, SSH_FX_FAILURE, "Failed to remove file"),
-                    },
-                    Err(_) => status_packet(id, SSH_FX_NO_SUCH_FILE, "No such file"),
-                }
+                let result = self.resolve_parent(path_str).and_then(|(parent, name)| {
+                    if parent.stat(&name)?.kind == EntryKind::Dir {
+                        return Err(std::io::Error::other("is a directory"));
+                    }
+                    parent.remove_file(&name)
+                });
+                ok_or_status(id, result)
             }
             SSH_FXP_MKDIR => {
-                let Some(path_str) = reader.read_str() else {
-                    return Some(status_packet(id, SSH_FX_FAILURE, "Malformed request"));
-                };
+                let Some(path_str) = reader.read_str() else { malformed!() };
 
-                match self.resolve_path(path_str) {
-                    Ok(path) => match fs::create_dir(&path) {
-                        Ok(()) => status_packet(id, SSH_FX_OK, "OK"),
-                        Err(_) => status_packet(id, SSH_FX_FAILURE, "Failed to create directory"),
-                    },
-                    Err(_) => status_packet(id, SSH_FX_PERMISSION_DENIED, "Permission denied"),
-                }
+                let result = self
+                    .resolve_parent(path_str)
+                    .and_then(|(parent, name)| parent.create_dir(&name, 0o755));
+                ok_or_status(id, result)
             }
             SSH_FXP_RMDIR => {
-                let Some(path_str) = reader.read_str() else {
-                    return Some(status_packet(id, SSH_FX_FAILURE, "Malformed request"));
-                };
+                let Some(path_str) = reader.read_str() else { malformed!() };
 
-                match self.resolve_path(path_str) {
-                    Ok(path) => match fs::remove_dir_all(&path) {
-                        Ok(()) => status_packet(id, SSH_FX_OK, "OK"),
-                        Err(_) => status_packet(id, SSH_FX_FAILURE, "Failed to remove directory"),
-                    },
-                    Err(_) => status_packet(id, SSH_FX_NO_SUCH_FILE, "No such file"),
-                }
+                let result = self
+                    .resolve_parent(path_str)
+                    .and_then(|(parent, name)| parent.remove_dir(&name));
+                ok_or_status(id, result)
             }
             SSH_FXP_RENAME => {
                 let (Some(old_str), Some(new_str)) = (reader.read_str(), reader.read_str()) else {
-                    return Some(status_packet(id, SSH_FX_FAILURE, "Malformed request"));
+                    malformed!()
                 };
 
-                match (self.resolve_path(old_str), self.resolve_path(new_str)) {
-                    (Ok(old_path), Ok(new_path)) => match fs::rename(&old_path, &new_path) {
-                        Ok(()) => status_packet(id, SSH_FX_OK, "OK"),
-                        Err(_) => status_packet(id, SSH_FX_FAILURE, "Failed to rename"),
-                    },
-                    _ => status_packet(id, SSH_FX_NO_SUCH_FILE, "No such file"),
-                }
+                let result = self.resolve_parent(old_str).and_then(|(from, from_name)| {
+                    let (to, to_name) = self.resolve_parent(new_str)?;
+                    from.rename(&from_name, &to, &to_name, false)
+                });
+                ok_or_status(id, result)
             }
             _ => status_packet(id, SSH_FX_OP_UNSUPPORTED, "Operation not supported"),
         };
@@ -949,9 +872,65 @@ mod tests {
     use axum::http::HeaderMap;
     use axum::routing::post;
     use axum::{Json, Router};
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
     use tokio::net::TcpListener;
 
     use super::*;
+
+    fn test_session(root: &Path) -> SftpSession {
+        SftpSession {
+            config: DaemonConfig::load().unwrap(),
+            server_id: Some(104),
+            handles: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            next_handle_id: Arc::new(tokio::sync::Mutex::new(0)),
+            channel_buffers: HashMap::new(),
+            closed_channels: HashSet::new(),
+            test_volume_root: Some(root.to_path_buf()),
+        }
+    }
+
+    /// Sends one request and returns the response type and, for status
+    /// responses, the status code (or the handle for HANDLE responses).
+    async fn request(
+        session: &mut SftpSession,
+        packet_type: u8,
+        build: impl FnOnce(&mut Vec<u8>),
+    ) -> (u8, Option<u32>, Option<String>) {
+        let mut payload = Vec::new();
+        write_u32(&mut payload, 7);
+        build(&mut payload);
+        let frame = sftp_packet(packet_type, &payload);
+        let response = session.handle_sftp_packet(&frame[4..]).await.unwrap();
+        let mut reader = PacketReader::new(&response[5..]);
+        assert_eq!(reader.read_u32(), Some(7));
+        match response[4] {
+            SSH_FXP_STATUS => (SSH_FXP_STATUS, reader.read_u32(), None),
+            SSH_FXP_HANDLE => (
+                SSH_FXP_HANDLE,
+                None,
+                Some(reader.read_str().unwrap().to_string()),
+            ),
+            other => (other, None, None),
+        }
+    }
+
+    async fn path_request(session: &mut SftpSession, packet_type: u8, path: &str) -> Option<u32> {
+        request(session, packet_type, |payload| write_string(payload, path.as_bytes()))
+            .await
+            .1
+    }
+
+    async fn open_request(session: &mut SftpSession, path: &str, pflags: u32) -> Option<String> {
+        request(session, SSH_FXP_OPEN, |payload| {
+            write_string(payload, path.as_bytes());
+            write_u32(payload, pflags);
+            write_u32(payload, 0);
+        })
+        .await
+        .2
+    }
 
     #[tokio::test]
     async fn authenticate_sftp_uses_daemon_secret_bearer_token() {
@@ -1034,16 +1013,7 @@ mod tests {
     #[tokio::test]
     async fn handle_sftp_packet_uploads_large_split_write_without_truncation() {
         let dir = tempfile::tempdir().unwrap();
-        let config = DaemonConfig::load().unwrap();
-        let mut session = SftpSession {
-            config,
-            server_id: Some(104),
-            handles: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            next_handle_id: Arc::new(tokio::sync::Mutex::new(0)),
-            channel_buffers: HashMap::new(),
-            closed_channels: HashSet::new(),
-            test_volume_root: Some(dir.path().to_path_buf()),
-        };
+        let mut session = test_session(dir.path());
 
         // 1. SSH_FXP_OPEN (WRITE | CREAT | TRUNC)
         let mut open_payload = Vec::new();
@@ -1101,16 +1071,7 @@ mod tests {
     #[tokio::test]
     async fn handle_sftp_packet_supports_setstat_and_fsetstat() {
         let dir = tempfile::tempdir().unwrap();
-        let config = DaemonConfig::load().unwrap();
-        let mut session = SftpSession {
-            config,
-            server_id: Some(104),
-            handles: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            next_handle_id: Arc::new(tokio::sync::Mutex::new(0)),
-            channel_buffers: HashMap::new(),
-            closed_channels: HashSet::new(),
-            test_volume_root: Some(dir.path().to_path_buf()),
-        };
+        let mut session = test_session(dir.path());
 
         // 1. Open and write file
         let mut open_payload = Vec::new();
@@ -1177,18 +1138,9 @@ mod tests {
         let target = outside.path().join("secret.txt");
         fs::write(&target, b"secret").unwrap();
         fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
-        std::os::unix::fs::symlink(&target, dir.path().join("link.txt")).unwrap();
+        symlink(&target, dir.path().join("link.txt")).unwrap();
 
-        let config = DaemonConfig::load().unwrap();
-        let mut session = SftpSession {
-            config,
-            server_id: Some(104),
-            handles: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            next_handle_id: Arc::new(tokio::sync::Mutex::new(0)),
-            channel_buffers: HashMap::new(),
-            closed_channels: HashSet::new(),
-            test_volume_root: Some(dir.path().to_path_buf()),
-        };
+        let mut session = test_session(dir.path());
 
         for (req_id, path) in [(10u32, b"/link.txt".as_slice()), (11u32, b"/../secret.txt".as_slice())] {
             let mut payload = Vec::new();
@@ -1205,5 +1157,99 @@ mod tests {
         }
 
         assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[tokio::test]
+    async fn sftp_paths_cannot_escape_the_volume() {
+        let temp = tempfile::tempdir().unwrap();
+        let volume = temp.path().join("volume");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(volume.join("real")).unwrap();
+        fs::create_dir_all(outside.join("victim_dir")).unwrap();
+        fs::write(outside.join("victim.txt"), "secret").unwrap();
+        symlink(&outside, volume.join("link")).unwrap();
+        symlink(outside.join("victim.txt"), volume.join("file_link")).unwrap();
+        symlink("../outside", volume.join("relative")).unwrap();
+        let mut session = test_session(&volume);
+
+        // `..` with a missing parent used to pass a lexical starts_with check.
+        for prefix in ["/missing/../../outside", "/../outside", "/link", "/relative"] {
+            let victim = format!("{prefix}/victim.txt");
+            let victim_dir = format!("{prefix}/victim_dir");
+            assert_ne!(path_request(&mut session, SSH_FXP_REMOVE, &victim).await, Some(SSH_FX_OK));
+            assert_ne!(path_request(&mut session, SSH_FXP_RMDIR, &victim_dir).await, Some(SSH_FX_OK));
+            assert_ne!(
+                path_request(&mut session, SSH_FXP_MKDIR, &format!("{prefix}/made")).await,
+                Some(SSH_FX_OK)
+            );
+            assert!(open_request(&mut session, &victim, 0x01).await.is_none());
+            assert!(open_request(&mut session, &format!("{prefix}/new"), 0x02 | 0x08).await.is_none());
+            assert_eq!(
+                request(&mut session, SSH_FXP_OPENDIR, |p| write_string(p, prefix.as_bytes()))
+                    .await
+                    .0,
+                SSH_FXP_STATUS
+            );
+            let (_, status, _) = request(&mut session, SSH_FXP_RENAME, |p| {
+                write_string(p, victim.as_bytes());
+                write_string(p, b"/stolen.txt");
+            })
+            .await;
+            assert_ne!(status, Some(SSH_FX_OK));
+            let (_, status, _) = request(&mut session, SSH_FXP_RENAME, |p| {
+                write_string(p, b"/real");
+                write_string(p, format!("{prefix}/moved").as_bytes());
+            })
+            .await;
+            assert_ne!(status, Some(SSH_FX_OK));
+        }
+
+        // Symlinked files are neither opened nor stat-followed.
+        assert!(open_request(&mut session, "/file_link", 0x01).await.is_none());
+        assert!(open_request(&mut session, "/file_link", 0x02 | 0x10).await.is_none());
+        assert_eq!(path_request(&mut session, SSH_FXP_REMOVE, "/file_link").await, Some(SSH_FX_OK));
+
+        assert_eq!(fs::read_to_string(outside.join("victim.txt")).unwrap(), "secret");
+        assert!(outside.join("victim_dir").is_dir());
+        assert!(!outside.join("made").exists());
+        assert!(!outside.join("new").exists());
+        assert!(!outside.join("moved").exists());
+        assert!(volume.join("real").is_dir());
+        assert!(!volume.join("stolen.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn sftp_directory_operations_work_inside_the_volume() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut session = test_session(temp.path());
+
+        assert_eq!(path_request(&mut session, SSH_FXP_MKDIR, "/a").await, Some(SSH_FX_OK));
+        for index in 0..300 {
+            fs::write(temp.path().join(format!("a/{index}")), "").unwrap();
+        }
+        let handle = request(&mut session, SSH_FXP_OPENDIR, |p| write_string(p, b"/a"))
+            .await
+            .2
+            .unwrap();
+        let mut batches = 0;
+        loop {
+            let (kind, status, _) =
+                request(&mut session, SSH_FXP_READDIR, |p| write_string(p, handle.as_bytes())).await;
+            if kind == SSH_FXP_STATUS {
+                assert_eq!(status, Some(SSH_FX_EOF));
+                break;
+            }
+            batches += 1;
+        }
+        assert_eq!(batches, 3);
+
+        let (_, status, _) = request(&mut session, SSH_FXP_RENAME, |p| {
+            write_string(p, b"/a/0");
+            write_string(p, b"/a/1");
+        })
+        .await;
+        assert_ne!(status, Some(SSH_FX_OK), "rename must not replace");
+        assert_ne!(path_request(&mut session, SSH_FXP_RMDIR, "/a").await, Some(SSH_FX_OK));
+        assert_eq!(sftp_realpath("/a/../../b/./c"), "/b/c");
     }
 }

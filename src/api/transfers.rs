@@ -251,7 +251,7 @@ impl TransferManager {
         }
     }
 
-    fn volume_path_for(&self, server_id: u64) -> Result<PathBuf> {
+    pub(super) fn volume_path_for(&self, server_id: u64) -> Result<PathBuf> {
         #[cfg(test)]
         if let Some(root) = &self.root_override {
             return Ok(root.join("volumes").join(server_id.to_string()));
@@ -277,6 +277,22 @@ impl TransferManager {
                 .incoming
                 .values()
                 .any(|entry| entry.server_id == server_id && entry.in_flight)
+    }
+
+    /// Whether any transfer of `server_id` is still running on this node in
+    /// either direction, including an incoming one that is prepared, between
+    /// chunks or unpacking. Used to refuse deleting files mid-transfer.
+    pub fn has_pending_server_transfer(&self, server_id: u64) -> bool {
+        let state = self.lock();
+        state
+            .outbound
+            .values()
+            .any(|entry| entry.server_id == server_id && !entry.cancel_token.is_cancelled())
+            || state.incoming.values().any(|entry| {
+                entry.server_id == server_id
+                    && !entry.cancel_token.is_cancelled()
+                    && matches!(entry.phase, IncomingPhase::Receiving | IncomingPhase::Extracting)
+            })
     }
 
     /// Marks any unfinalized incoming transfers for `server_id` as finalized so
@@ -708,14 +724,10 @@ pub(super) fn cleanup_orphaned_transfers_in(root: &Path) {
         }
     }
 
-    let staging_root = root.join("volumes").join(STAGING_DIR_NAME);
-    if staging_root.is_dir() {
-        if let Ok(dir) = Dir::open(&staging_root) {
-            if let Ok(entries) = dir.entries() {
-                for (name, _) in entries {
-                    let _ = dir.remove_tree(&name);
-                }
-            }
+    let volumes = root.join("volumes");
+    for leftover in [STAGING_DIR_NAME, volume_fs::TRASH_DIR_NAME] {
+        if let Err(error) = volume_fs::empty_private_daemon_dir(&volumes, leftover) {
+            warn!(directory = leftover, error = %error, "failed to clean up leftover daemon directory");
         }
     }
 }
@@ -5037,5 +5049,137 @@ mod tests {
             data
         );
         let _ = archive_sha;
+    }
+
+    #[tokio::test]
+    async fn delete_with_purge_volume_removes_files_only_when_asked_and_not_mid_transfer() {
+        let root = tempdir().unwrap();
+        let node_uuid = "550e8400-e29b-41d4-a716-446655440071";
+        let (addr, registry, transfers) =
+            spawn_daemon_router(root.path(), test_config(1, node_uuid, "http://127.0.0.1:9")).await;
+        let client = reqwest::Client::new();
+        let delete = |server_id: u64, purge: bool| {
+            client
+                .delete(format!("http://{addr}/api/daemon/servers/{server_id}"))
+                .bearer_auth("callback-token-1")
+                .json(&json!({
+                    "uuid": node_uuid,
+                    "panel_version": "1.0.0-alpha2",
+                    "protocol_version": PROTOCOL_VERSION,
+                    "purge_volume": purge,
+                }))
+                .send()
+        };
+
+        for server_id in [61_u64, 62, 63, 64, 65] {
+            registry
+                .upsert_server(&test_server_record(server_id, 1, 1024, "offline"))
+                .unwrap();
+            let volume = root.path().join(format!("volumes/{server_id}"));
+            std::fs::create_dir_all(volume.join("world")).unwrap();
+            std::fs::write(volume.join("world/level.dat"), "level").unwrap();
+        }
+
+        let legacy = delete(61, false).await.unwrap();
+        assert!(legacy.status().is_success());
+        assert_eq!(legacy.json::<Value>().await.unwrap()["volume_purged"], false);
+        assert!(registry.get_server(61).unwrap().is_none());
+        assert!(root.path().join("volumes/61/world/level.dat").exists());
+
+        let purged = delete(62, true).await.unwrap();
+        assert!(purged.status().is_success());
+        assert_eq!(purged.json::<Value>().await.unwrap()["volume_purged"], true);
+        assert!(registry.get_server(62).unwrap().is_none());
+        assert!(!root.path().join("volumes/62").exists());
+        assert!(delete(62, true).await.unwrap().status().is_success());
+
+        let _cancel = transfers.begin_outbound_archive(63, 7063).unwrap();
+        let busy = delete(63, true).await.unwrap();
+        assert_eq!(busy.status(), reqwest::StatusCode::CONFLICT);
+        assert!(registry.get_server(63).unwrap().is_some());
+        assert!(root.path().join("volumes/63/world/level.dat").exists());
+
+        // An incoming transfer counts even between chunks (not in flight).
+        transfers
+            .register_incoming(
+                7064,
+                IncomingTransfer {
+                    server_id: 64,
+                    token_hash: sha256_bytes(b"token"),
+                    token_used: false,
+                    expires_at: Instant::now() + Duration::from_secs(60),
+                    expected_size: 10,
+                    archive_sha256: "0".repeat(64),
+                    server_record: test_server_record(64, 1, 1024, "offline"),
+                    cancel_token: CancellationToken::new(),
+                    in_flight: false,
+                    registered_in_registry: false,
+                    volume_path: root.path().join("volumes/64"),
+                    bytes_received: 4,
+                    session: None,
+                    token_ttl: Duration::from_secs(60),
+                    phase: IncomingPhase::Receiving,
+                    extract_progress: Arc::new(ProgressCounter::default()),
+                },
+            )
+            .unwrap();
+        let incoming_busy = delete(64, true).await.unwrap();
+        assert_eq!(incoming_busy.status(), reqwest::StatusCode::CONFLICT);
+        assert!(root.path().join("volumes/64/world/level.dat").exists());
+
+        // Files stay when Docker cannot confirm the containers are gone.
+        super::super::test_docker::FAILING_CONTAINERS
+            .lock()
+            .unwrap()
+            .insert(super::super::runtime_container_name(65));
+        let docker_down = delete(65, true).await.unwrap();
+        assert_eq!(docker_down.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(root.path().join("volumes/65/world/level.dat").exists());
+        super::super::test_docker::FAILING_CONTAINERS
+            .lock()
+            .unwrap()
+            .remove(&super::super::runtime_container_name(65));
+        assert!(delete(65, true).await.unwrap().status().is_success());
+        assert!(!root.path().join("volumes/65").exists());
+
+        for _ in 0..50 {
+            let trash = root.path().join("volumes").join(volume_fs::TRASH_DIR_NAME);
+            if std::fs::read_dir(&trash).map(|entries| entries.count()).unwrap_or(0) == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("trashed volume was not purged in the background");
+    }
+
+    #[test]
+    fn container_removal_counts_a_missing_container_as_removed() {
+        let result = super::super::container_removal_result;
+        assert!(result("skyport-server-1", true, "").is_ok());
+        assert!(result("skyport-server-1", false, "Error: No such container: skyport-server-1").is_ok());
+        let error = result(
+            "skyport-server-1",
+            false,
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock.",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("Cannot connect to the Docker daemon"));
+    }
+
+    #[test]
+    fn boot_cleanup_empties_trash_and_staging_but_never_follows_a_symlinked_trash() {
+        let root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        std::fs::write(outside.path().join("keep"), "keep").unwrap();
+
+        let volumes = root.path().join("volumes");
+        std::fs::create_dir_all(volumes.join(STAGING_DIR_NAME).join("stage-1/world")).unwrap();
+        std::fs::write(volumes.join(STAGING_DIR_NAME).join("stage-1/world/level.dat"), "x").unwrap();
+        symlink(outside.path(), volumes.join(volume_fs::TRASH_DIR_NAME)).unwrap();
+
+        cleanup_orphaned_transfers_in(root.path());
+
+        assert_eq!(std::fs::read_dir(volumes.join(STAGING_DIR_NAME)).unwrap().count(), 0);
+        assert_eq!(std::fs::read_to_string(outside.path().join("keep")).unwrap(), "keep");
     }
 }

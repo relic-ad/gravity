@@ -92,6 +92,11 @@ struct ServerDeleteRequest {
     #[allow(dead_code)]
     panel_version: String,
     protocol_version: u32,
+    /// Also delete the server's volume. Sent when the panel cleans up the
+    /// node a server was transferred away from. Absent in older panels, so
+    /// it defaults to keeping the files.
+    #[serde(default)]
+    purge_volume: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -411,6 +416,14 @@ struct ServerCargoPayload {
 #[derive(Debug, Serialize)]
 struct ApiSuccessResponse {
     ok: bool,
+}
+
+/// `volume_purged` lets the panel tell a daemon that removed the files from
+/// an older one that ignored `purge_volume` and kept them.
+#[derive(Debug, Serialize)]
+struct ServerDeleteResponse {
+    ok: bool,
+    volume_purged: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -906,11 +919,18 @@ async fn delete_server(
     State(state): State<ApiState>,
     headers: HeaderMap,
     Json(payload): Json<ServerDeleteRequest>,
-) -> std::result::Result<Json<ApiSuccessResponse>, (StatusCode, Json<ApiErrorResponse>)> {
+) -> std::result::Result<Json<ServerDeleteResponse>, (StatusCode, Json<ApiErrorResponse>)> {
     let config = state.config_rx.borrow().clone();
 
     authorize_request(&config, &headers)?;
     ensure_compatible_request(&config, &payload.uuid, payload.protocol_version)?;
+
+    if payload.purge_volume && state.transfers.has_pending_server_transfer(server_id) {
+        return Err(error_response(
+            StatusCode::CONFLICT,
+            "A transfer is still in progress for this server.".to_string(),
+        ));
+    }
 
     let deleted = state
         .server_registry
@@ -922,7 +942,18 @@ async fn delete_server(
             )
         })?;
 
-    if let Err(error) = remove_runtime_and_install_containers(server_id).await {
+    if payload.purge_volume {
+        // Files are only deleted once Docker confirms no container can still
+        // have them bind-mounted; otherwise the panel retries later.
+        remove_server_containers_strictly(server_id)
+            .await
+            .map_err(|error| {
+                error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to remove server containers: {error:#}"),
+                )
+            })?;
+    } else if let Err(error) = remove_runtime_and_install_containers(server_id).await {
         warn!(
             server_id,
             error = %error,
@@ -933,6 +964,10 @@ async fn delete_server(
     forget_resource_snapshot(server_id);
     crate::firewall::forget_server_firewall_lock(server_id);
 
+    if payload.purge_volume {
+        purge_server_volume(&state, server_id).await?;
+    }
+
     if deleted {
         info!(server_id, "server state deleted");
     } else {
@@ -942,7 +977,46 @@ async fn delete_server(
         );
     }
 
-    Ok(Json(ApiSuccessResponse { ok: true }))
+    Ok(Json(ServerDeleteResponse {
+        ok: true,
+        volume_purged: payload.purge_volume,
+    }))
+}
+
+/// Detaches the volume immediately (so the path is free again) and deletes it
+/// in the background. Idempotent: a missing volume is not an error.
+async fn purge_server_volume(
+    state: &ApiState,
+    server_id: u64,
+) -> std::result::Result<(), (StatusCode, Json<ApiErrorResponse>)> {
+    let volume_path = state
+        .transfers
+        .volume_path_for(server_id)
+        .map_err(internal_error)?;
+
+    let trashed = tokio::task::spawn_blocking(move || crate::volume_fs::trash_volume(&volume_path))
+        .await
+        .context("failed to join volume trash task")
+        .map_err(internal_error)?
+        .map_err(|error| {
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to remove server files: {error}"),
+            )
+        })?;
+
+    let Some(trashed) = trashed else {
+        return Ok(());
+    };
+
+    info!(server_id, "server volume detached; deleting in the background");
+    tokio::task::spawn_blocking(move || {
+        if let Err(error) = trashed.purge() {
+            warn!(server_id, error = %error, "failed to delete trashed server volume; it will be retried on restart");
+        }
+    });
+
+    Ok(())
 }
 
 async fn list_server_files(
@@ -2187,6 +2261,60 @@ async fn remove_runtime_and_install_containers(server_id: u64) -> Result<()> {
     remove_container(&install_container_name(server_id)).await?;
 
     Ok(())
+}
+
+/// Like [`remove_runtime_and_install_containers`], but fails unless Docker
+/// confirms each container is gone (removed now, or never existed).
+async fn remove_server_containers_strictly(server_id: u64) -> Result<()> {
+    crate::firewall::cleanup_server_firewall(server_id).await;
+    force_remove_container(&runtime_container_name(server_id)).await?;
+    force_remove_container(&install_container_name(server_id)).await?;
+
+    Ok(())
+}
+
+#[cfg(not(test))]
+async fn force_remove_container(name: &str) -> Result<()> {
+    let output = docker_command()
+        .arg("rm")
+        .arg("-f")
+        .arg(name)
+        .docker_output()
+        .await
+        .with_context(|| format!("failed to run docker rm for {name}"))?;
+
+    container_removal_result(
+        name,
+        output.status.success(),
+        &String::from_utf8_lossy(&output.stderr),
+    )
+}
+
+#[cfg(test)]
+async fn force_remove_container(name: &str) -> Result<()> {
+    if test_docker::FAILING_CONTAINERS.lock().unwrap().contains(name) {
+        bail!("Cannot connect to the Docker daemon (test)");
+    }
+    Ok(())
+}
+
+/// Docker reports a missing container as an error; for removal it is success.
+fn container_removal_result(name: &str, success: bool, stderr: &str) -> Result<()> {
+    if success || stderr.contains("No such container") {
+        return Ok(());
+    }
+
+    bail!("docker could not remove {name}: {}", stderr.trim())
+}
+
+/// Test-only switch to simulate Docker failing to remove a container.
+#[cfg(test)]
+pub(crate) mod test_docker {
+    use std::collections::HashSet;
+    use std::sync::{LazyLock, Mutex};
+
+    pub(crate) static FAILING_CONTAINERS: LazyLock<Mutex<HashSet<String>>> =
+        LazyLock::new(|| Mutex::new(HashSet::new()));
 }
 
 async fn remove_container(name: &str) -> Result<()> {

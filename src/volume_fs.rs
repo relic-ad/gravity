@@ -903,42 +903,11 @@ impl StagingDir {
             .parent()
             .ok_or_else(|| invalid_input("volume path has no parent"))?;
         let volumes = Dir::open(volumes_root)?;
-        let staging_name = OsStr::new(STAGING_DIR_NAME);
+        let parent = open_private_daemon_dir(&volumes, OsStr::new(STAGING_DIR_NAME))?;
+        let name = reserve_unique_name("stage", |name| parent.create_dir(name, 0o700))?;
+        let dir = parent.open_dir(&name)?;
 
-        match volumes.create_dir(staging_name, 0o700) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-
-        // Refuses a symlink; then make sure it is ours and private.
-        let parent = volumes.open_dir(staging_name)?;
-        let stat = fd_stat(&parent)?;
-        // SAFETY: geteuid has no preconditions.
-        if stat.kind != EntryKind::Dir || u64::from(unsafe { libc::geteuid() }) != owner_of(&parent)? {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "staging directory is not owned by the daemon",
-            ));
-        }
-        set_fd_mode(&parent, 0o700)?;
-
-        for _ in 0..16 {
-            let name = OsString::from(format!("stage-{:016x}", rand::random::<u64>()));
-            match parent.create_dir(&name, 0o700) {
-                Ok(()) => {
-                    let dir = parent.open_dir(&name)?;
-                    return Ok(StagingDir { parent, name, dir });
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error),
-            }
-        }
-
-        Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "failed to reserve a staging directory",
-        ))
+        Ok(StagingDir { parent, name, dir })
     }
 
     pub fn dir(&self) -> &Dir {
@@ -954,6 +923,138 @@ impl Drop for StagingDir {
 
 /// Name of the staging directory created next to the server volumes.
 pub const STAGING_DIR_NAME: &str = ".skyport-staging";
+
+/// Name of the directory next to the server volumes holding volumes that
+/// were detached from their server and are being deleted in the background.
+pub const TRASH_DIR_NAME: &str = ".skyport-trash";
+
+/// Creates (or reuses) a daemon-private directory `name` inside `volumes`,
+/// refusing symlinks and directories the daemon does not own.
+fn open_private_daemon_dir(volumes: &Dir, name: &OsStr) -> io::Result<Dir> {
+    match volumes.create_dir(name, 0o700) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+
+    let dir = open_existing_private_daemon_dir(volumes, name)?;
+    set_fd_mode(&dir, 0o700)?;
+
+    Ok(dir)
+}
+
+/// Opens an existing daemon-private directory, refusing a symlink (via
+/// `O_NOFOLLOW`) or a directory the daemon does not own.
+fn open_existing_private_daemon_dir(volumes: &Dir, name: &OsStr) -> io::Result<Dir> {
+    let dir = volumes.open_dir(name)?;
+    let stat = fd_stat(&dir)?;
+    // SAFETY: geteuid has no preconditions.
+    if stat.kind != EntryKind::Dir || u64::from(unsafe { libc::geteuid() }) != owner_of(&dir)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "daemon directory is not owned by the daemon",
+        ));
+    }
+
+    Ok(dir)
+}
+
+/// Calls `create` with fresh `<prefix>-<random>` names until one does not
+/// already exist, and returns that name.
+fn reserve_unique_name(
+    prefix: &str,
+    mut create: impl FnMut(&OsStr) -> io::Result<()>,
+) -> io::Result<OsString> {
+    for _ in 0..16 {
+        let name = OsString::from(format!("{prefix}-{:016x}", rand::random::<u64>()));
+        match create(&name) {
+            Ok(()) => return Ok(name),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("failed to reserve a unique {prefix} entry"),
+    ))
+}
+
+/// Deletes every entry inside the daemon-private directory `name` next to
+/// the volumes (staging leftovers, trashed volumes). A missing directory is
+/// fine; a symlinked or foreign-owned one is refused. Returns the first error
+/// after trying every entry.
+pub fn empty_private_daemon_dir(volumes_root: &Path, name: &str) -> io::Result<()> {
+    let volumes = match Dir::open(volumes_root) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let dir = match open_existing_private_daemon_dir(&volumes, OsStr::new(name)) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+
+    let mut first_error = None;
+    for (entry, _) in dir.entries()? {
+        if let Err(error) = dir.remove_tree(&entry) {
+            if error.kind() != io::ErrorKind::NotFound && first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
+    }
+
+    first_error.map_or(Ok(()), Err)
+}
+
+/// A volume moved into the trash, waiting for [`TrashedVolume::purge`].
+pub struct TrashedVolume {
+    trash: Dir,
+    name: OsString,
+}
+
+impl TrashedVolume {
+    /// Deletes the trashed tree. Symlinks are unlinked, never followed.
+    pub fn purge(self) -> io::Result<()> {
+        match self.trash.remove_tree(&self.name) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Atomically detaches the volume at `volume_path` by renaming it into the
+/// trash directory, so the path is immediately free (e.g. for the server to
+/// be transferred back) while the slow deletion runs separately.
+/// Returns `None` when there is no volume. The rename never follows links:
+/// a symlink planted at `volume_path` is moved, not its target.
+pub fn trash_volume(volume_path: &Path) -> io::Result<Option<TrashedVolume>> {
+    let (Some(volumes_root), Some(volume_name)) = (volume_path.parent(), volume_path.file_name())
+    else {
+        return Err(invalid_input("volume path has no parent or name"));
+    };
+
+    let volumes = match Dir::open(volumes_root) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+
+    if volumes.try_stat(volume_name)?.is_none() {
+        return Ok(None);
+    }
+
+    let trash = open_private_daemon_dir(&volumes, OsStr::new(TRASH_DIR_NAME))?;
+
+    match reserve_unique_name(&volume_name.to_string_lossy(), |name| {
+        volumes.rename(volume_name, &trash, name, false)
+    }) {
+        Ok(name) => Ok(Some(TrashedVolume { trash, name })),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
 
 #[derive(Clone, Copy)]
 enum SymlinkCopyMode {
@@ -1337,5 +1438,90 @@ mod tests {
             std::fs::read_to_string(outside.path().join("nested_dir/inside.txt")).unwrap(),
             "host-only"
         );
+    }
+
+    #[test]
+    fn trash_volume_detaches_and_purges_without_following_any_symlink() {
+        let root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), "host-data").unwrap();
+        std::fs::create_dir_all(outside.path().join("plugins")).unwrap();
+        std::fs::write(outside.path().join("plugins/host.jar"), "jar").unwrap();
+        std::fs::create_dir_all(root.path().join("etc")).unwrap();
+        std::fs::write(root.path().join("etc/passwd"), "root:x").unwrap();
+
+        let volumes = root.path().join("volumes");
+        let volume = volumes.join("7");
+        std::fs::create_dir_all(volume.join("world/region")).unwrap();
+        std::fs::write(volume.join("world/region/r.0.0.mca"), "region").unwrap();
+        // Direct link, symlinked parent directory, dangling link and relative
+        // traversal links, as a container could plant them.
+        symlink(outside.path().join("secret"), volume.join("secret-link")).unwrap();
+        symlink(outside.path().join("plugins"), volume.join("plugins")).unwrap();
+        symlink(Path::new("../nonexistent-target"), volume.join("dangling-link")).unwrap();
+        symlink(Path::new("../../etc"), volume.join("world/etc-link")).unwrap();
+        symlink(Path::new("../../.."), volume.join("world/region/up-link")).unwrap();
+
+        let trashed = trash_volume(&volume).unwrap().expect("volume should be trashed");
+        assert!(!volume.exists(), "the volume path must be free immediately");
+        assert_eq!(
+            std::fs::read_dir(volumes.join(TRASH_DIR_NAME)).unwrap().count(),
+            1
+        );
+
+        trashed.purge().unwrap();
+
+        assert_eq!(std::fs::read_dir(volumes.join(TRASH_DIR_NAME)).unwrap().count(), 0);
+        assert_eq!(std::fs::read_to_string(outside.path().join("secret")).unwrap(), "host-data");
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("plugins/host.jar")).unwrap(),
+            "jar"
+        );
+        assert_eq!(std::fs::read_to_string(root.path().join("etc/passwd")).unwrap(), "root:x");
+    }
+
+    #[test]
+    fn trash_volume_moves_a_planted_volume_symlink_without_touching_its_target() {
+        let root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        std::fs::write(outside.path().join("keep"), "keep").unwrap();
+
+        let volumes = root.path().join("volumes");
+        std::fs::create_dir_all(&volumes).unwrap();
+        symlink(outside.path(), volumes.join("8")).unwrap();
+
+        trash_volume(&volumes.join("8")).unwrap().unwrap().purge().unwrap();
+
+        assert!(std::fs::symlink_metadata(volumes.join("8")).is_err());
+        assert_eq!(std::fs::read_to_string(outside.path().join("keep")).unwrap(), "keep");
+    }
+
+    #[test]
+    fn trash_volume_is_a_no_op_for_missing_volumes_and_trash_is_emptied_on_boot() {
+        let root = tempdir().unwrap();
+        let volumes = root.path().join("volumes");
+        assert!(trash_volume(&volumes.join("9")).unwrap().is_none());
+
+        std::fs::create_dir_all(volumes.join("9/logs")).unwrap();
+        std::fs::write(volumes.join("9/logs/latest.log"), "log").unwrap();
+        // Simulate a crash between the rename and the purge.
+        drop(trash_volume(&volumes.join("9")).unwrap().unwrap());
+        assert_eq!(std::fs::read_dir(volumes.join(TRASH_DIR_NAME)).unwrap().count(), 1);
+
+        empty_private_daemon_dir(&volumes, TRASH_DIR_NAME).unwrap();
+        assert_eq!(std::fs::read_dir(volumes.join(TRASH_DIR_NAME)).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn trash_volume_refuses_a_symlinked_trash_directory() {
+        let root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let volumes = root.path().join("volumes");
+        std::fs::create_dir_all(volumes.join("10")).unwrap();
+        symlink(outside.path(), volumes.join(TRASH_DIR_NAME)).unwrap();
+
+        assert!(trash_volume(&volumes.join("10")).is_err());
+        assert!(volumes.join("10").is_dir(), "nothing is moved when the trash is unsafe");
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 }

@@ -512,14 +512,17 @@ pub fn authenticate_ws_event(
         .split_once('.')
         .context("The websocket token is malformed.")?;
 
-    let expected_signature = hmac::sign(
+    // `hmac::verify` compares the tag in constant time.
+    let signature = hex_decode(signature_hex)
+        .ok()
+        .context("The websocket token signature is invalid.")?;
+    hmac::verify(
         &hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes()),
         payload_hex.as_bytes(),
-    );
-
-    if hex_encode(expected_signature.as_ref()) != signature_hex {
-        bail!("The websocket token signature is invalid.");
-    }
+        &signature,
+    )
+    .ok()
+    .context("The websocket token signature is invalid.")?;
 
     let payload_json = String::from_utf8(hex_decode(payload_hex)?)
         .context("The websocket token payload is invalid UTF-8.")?;
@@ -631,6 +634,7 @@ pub(super) fn hex_decode(value: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(test)]
 pub fn hex_encode(value: &[u8]) -> String {
     value.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -658,6 +662,54 @@ mod tests {
 
     fn perms(keys: &[&str]) -> Vec<String> {
         keys.iter().map(|key| key.to_string()).collect()
+    }
+
+    #[test]
+    fn secrets_are_compared_by_value() {
+        assert!(super::super::constant_time_eq(b"secret", b"secret"));
+        assert!(!super::super::constant_time_eq(b"secret", b"secreT"));
+        assert!(!super::super::constant_time_eq(b"secret", b"secret-longer"));
+        assert!(!super::super::constant_time_eq(b"", b"secret"));
+    }
+
+    #[test]
+    fn token_signature_is_verified_from_its_hex_encoding() {
+        let event = |token: &str| WsClientEvent {
+            event: "auth".to_string(),
+            args: vec![token.to_string()],
+        };
+        let payload_hex = hex_encode(
+            json!({
+                "daemon_uuid": "daemon",
+                "exp": unix_now() + 600,
+                "panel_version": "test",
+                "permissions": ["*"],
+                "protocol_version": 1,
+                "server_id": 7,
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, b"secret"), payload_hex.as_bytes());
+        let signature = hex_encode(tag.as_ref());
+
+        let valid = format!("{payload_hex}.{signature}");
+        assert!(authenticate_ws_event(Some("secret"), &event(&valid), 7, "daemon", 1).is_ok());
+        // Upper-case hex encodes the same signature bytes.
+        let upper = format!("{payload_hex}.{}", signature.to_uppercase());
+        assert!(authenticate_ws_event(Some("secret"), &event(&upper), 7, "daemon", 1).is_ok());
+
+        let mut tampered = signature.clone();
+        tampered.replace_range(0..2, if &signature[0..2] == "00" { "01" } else { "00" });
+        for bad in [
+            format!("{payload_hex}.{tampered}"),
+            format!("{payload_hex}.{}", &signature[..signature.len() - 2]),
+            format!("{payload_hex}.zz"),
+            format!("{payload_hex}."),
+        ] {
+            assert!(authenticate_ws_event(Some("secret"), &event(&bad), 7, "daemon", 1).is_err());
+        }
+        assert!(authenticate_ws_event(Some("other"), &event(&valid), 7, "daemon", 1).is_err());
     }
 
     #[test]

@@ -2183,7 +2183,7 @@ fn authorize_request(
             )
         })?;
 
-    if provided != expected {
+    if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
         return Err(error_response(
             StatusCode::UNAUTHORIZED,
             "The callback token is invalid.".to_string(),
@@ -2191,6 +2191,13 @@ fn authorize_request(
     }
 
     Ok(())
+}
+
+/// Compares secrets without an early exit on the first differing byte.
+pub(super) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    use subtle::ConstantTimeEq;
+
+    left.ct_eq(right).into()
 }
 
 pub async fn container_is_running(server_id: u64) -> Result<bool> {

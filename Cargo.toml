@@ -19,6 +19,7 @@ russh = "0.49"
 russh-keys = "0.49"
 russh-sftp = "2.1"
 ssh-key = { version = "0.6", features = ["ed25519"] }
+subtle = "2.6"
 rand = "0.8"
 rustls = { version = "0.23.31", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.219", features = ["derive"] }

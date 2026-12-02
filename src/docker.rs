@@ -76,3 +76,43 @@ pub async fn running_runtime_containers() -> Result<HashSet<String>> {
         .filter(|line| !line.is_empty())
         .collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::fake_docker;
+
+    #[tokio::test(start_paused = true)]
+    async fn hung_docker_commands_time_out() {
+        let docker = fake_docker(700_001);
+        docker.on("inspect", "exec sleep 600");
+
+        let started = tokio::time::Instant::now();
+        let error = docker_command()
+            .args(["inspect", "skyport-server-700001"])
+            .docker_output()
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "docker command timed out after 90s");
+        assert!(started.elapsed() >= DOCKER_COMMAND_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn docker_commands_report_their_output() {
+        let docker = fake_docker(700_002);
+        docker.on("inspect", "echo out; echo err >&2; exit 4");
+
+        let output = docker_command()
+            .args(["inspect", "skyport-server-700002"])
+            .docker_output()
+            .await
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(4));
+        assert_eq!(output.stdout, b"out\n");
+        assert_eq!(output.stderr, b"err\n");
+        assert_eq!(docker.calls(), vec!["inspect skyport-server-700002"]);
+    }
+}

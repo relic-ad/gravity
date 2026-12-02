@@ -91,7 +91,7 @@ state='@STATE@'
 id=global
 for arg in "$@"; do
   case "$arg" in
-    skyport-server-[0-9]*|skyport-install-[0-9]*) id="${arg##*-}" ;;
+    skyport-server-[0-9]*|skyport-install-[0-9]*|skyport-image-[0-9]*) id="${arg##*-}" ;;
     publish=[0-9]*) id="port-${arg#publish=}" ;;
   esac
 done
@@ -135,7 +135,7 @@ pub fn docker_program() -> OsString {
 }
 
 /// Behaviour of the fake `docker` for one key: a server id (any argument
-/// `skyport-server-<id>` / `skyport-install-<id>`), `port-<n>` for
+/// `skyport-server-<id>` / `skyport-install-<id>` / image `skyport-image-<id>`), `port-<n>` for
 /// `ps --filter publish=<n>`, or `global` for everything else.
 ///
 /// A handler is a shell snippet stored as `<command>.sh` (or
@@ -280,7 +280,9 @@ pub fn server(id: u64) -> ManagedServerRecord {
             features: vec![],
             docker_images: BTreeMap::from([(
                 "Default".to_string(),
-                "example/runtime:latest".to_string(),
+                // Named after the server so the fake docker CLI files
+                // `pull`/`image inspect` calls under the server's key.
+                format!("skyport-image-{id}"),
             )]),
             file_denylist: vec![],
             file_hidden_list: vec![],

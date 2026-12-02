@@ -1965,6 +1965,7 @@ async fn run_streaming_command(
 #[cfg(test)]
 mod tests {
     mod docker_tests;
+    mod fake_docker_tests;
 
     #[test]
     fn follower_claim_is_exclusive_and_released_on_drop() {

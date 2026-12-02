@@ -197,4 +197,136 @@ mod tests {
 
         assert_eq!(filter.to_string(), "debug");
     }
+
+    /// A `MakeWriter` collecting everything written into a shared buffer.
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Captured;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn capture(log: impl FnOnce()) -> Vec<String> {
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(Level::TRACE)
+            .with_writer(captured.clone())
+            .event_format(SkyportPrettyFormatter)
+            .finish();
+        tracing::subscriber::with_default(subscriber, log);
+        let output = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        output.lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn pretty_lines_show_time_level_target_message_fields_and_spans() {
+        let lines = capture(|| {
+            let span = tracing::info_span!("reconcile");
+            let _entered = span.enter();
+            tracing::warn!(server_id = 5, name = "lobby", "server stalled");
+        });
+
+        assert_eq!(lines.len(), 1);
+        let line = &lines[0];
+        let (time, rest) = line
+            .strip_prefix(GRAY)
+            .unwrap()
+            .split_once(RESET)
+            .unwrap();
+        assert!(time.ends_with('Z') && time.contains('T'), "{time}");
+        assert_eq!(
+            rest,
+            format!(
+                " {ORANGE}WARN {RESET} {GRAY}skyportd::logging::tests{RESET} {ORANGE}server stalled{RESET} {GRAY}server_id=5 name=lobby{RESET} {GRAY}span=reconcile{RESET}"
+            )
+        );
+    }
+
+    #[test]
+    fn every_level_has_its_label_and_colors() {
+        let lines = capture(|| {
+            tracing::error!("e");
+            tracing::warn!("w");
+            tracing::info!("i");
+            tracing::debug!("d");
+            tracing::trace!("t");
+        });
+
+        let expected = [
+            (ORANGE_DARK, "ERROR", ORANGE_DARK, "e"),
+            (ORANGE, "WARN ", ORANGE, "w"),
+            (DEFAULT, "INFO ", DEFAULT, "i"),
+            (GRAY, "DEBUG", DEFAULT, "d"),
+            (GRAY, "TRACE", DEFAULT, "t"),
+        ];
+        assert_eq!(lines.len(), expected.len());
+        for (line, (level_color, label, message_color, message)) in lines.iter().zip(expected) {
+            assert!(
+                line.contains(&format!(
+                    "{level_color}{label}{RESET} {GRAY}skyportd::logging::tests{RESET} {message_color}{message}{RESET}"
+                )),
+                "{line:?}"
+            );
+            assert!(line.ends_with(&format!("{message}{RESET}")), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn events_without_a_message_only_show_fields() {
+        let lines = capture(|| {
+            tracing::info!(flag = true, label = ?"quoted");
+        });
+
+        assert!(
+            lines[0].ends_with(&format!(
+                "{GRAY}skyportd::logging::tests{RESET} {GRAY}flag=true label=\"quoted\"{RESET}"
+            )),
+            "{:?}",
+            lines[0]
+        );
+    }
+
+    #[test]
+    fn formatted_and_string_messages_render_plainly() {
+        let lines = capture(|| {
+            let text = "formatted";
+            tracing::info!("{text} message");
+            tracing::info!(message = "explicit");
+        });
+        assert!(lines[0].ends_with(&format!("{DEFAULT}formatted message{RESET}")), "{:?}", lines[0]);
+        assert!(lines[1].ends_with(&format!("{DEFAULT}explicit{RESET}")), "{:?}", lines[1]);
+    }
+
+    #[test]
+    fn env_filters_come_from_the_override_or_the_config() {
+        let config = |level: &str| LoggingSection {
+            level: level.to_string(),
+            format: LogFormat::Json,
+        };
+
+        assert!(build_env_filter(&config("info"), Some("[[[")).is_err());
+        if std::env::var_os("RUST_LOG").is_none() {
+            assert_eq!(build_env_filter(&config("warn"), None).unwrap().to_string(), "warn");
+            assert_eq!(
+                build_env_filter(&config("skyportd=debug"), None).unwrap().to_string(),
+                "skyportd=debug"
+            );
+            assert!(build_env_filter(&config("[[["), None).is_err());
+        }
+    }
 }

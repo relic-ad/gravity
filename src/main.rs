@@ -26,7 +26,11 @@ use crate::config::DaemonConfig;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let options = CliOptions::parse(std::env::args().skip(1))?;
+    run(std::env::args().skip(1)).await
+}
+
+async fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
+    let options = CliOptions::parse(args)?;
 
     if options.help {
         print_help();
@@ -104,6 +108,8 @@ fn print_help() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod process_tests;
 
     #[test]
     fn parse_configure_flag() {

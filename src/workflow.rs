@@ -668,6 +668,8 @@ async fn execute_action(
 mod tests {
     use super::*;
 
+    mod engine_tests;
+
     #[test]
     fn schedule_triggers_fire_once_per_interval() {
         let trigger = ManagedServerWorkflowStep {

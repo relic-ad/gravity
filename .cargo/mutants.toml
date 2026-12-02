@@ -1,0 +1,7 @@
+# cargo-mutants configuration. See README.md ("Coverage and mutation testing").
+
+# Build mutants without debug info: faster links and much less disk per job.
+profile = "mutants"
+# Generous: some tests wait on timers and sockets.
+timeout_multiplier = 3.0
+minimum_test_timeout = 60

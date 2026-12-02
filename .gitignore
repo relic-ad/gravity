@@ -7,3 +7,5 @@ skyportd.db
 backups/
 target-check
 .ari
+.DS_Store
+mutants.out*

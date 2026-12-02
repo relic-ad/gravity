@@ -16,7 +16,13 @@ pub const DOCKER_COMMAND_TIMEOUT: Duration = Duration::from_secs(90);
 pub const RUNTIME_CONTAINER_PREFIX: &str = "skyport-server-";
 
 pub fn docker_command() -> Command {
-    let mut command = Command::new("docker");
+    #[cfg(not(test))]
+    let program = std::ffi::OsString::from("docker");
+    // Unit tests run a fake docker CLI (see `test_support::fake_docker`).
+    #[cfg(test)]
+    let program = crate::test_support::docker_program();
+
+    let mut command = Command::new(program);
     command.kill_on_drop(true);
     command
 }

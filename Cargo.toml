@@ -42,3 +42,9 @@ tempfile = "3.19.1"
 tokio = { version = "1.44.2", features = ["net"] }
 tokio-tungstenite = "0.26"
 futures-util = { version = "0.3", default-features = false, features = ["std", "alloc", "sink"] }
+
+# Used by cargo-mutants (.cargo/mutants.toml): no debug info keeps per-mutant
+# builds fast and small.
+[profile.mutants]
+inherits = "test"
+debug = 0

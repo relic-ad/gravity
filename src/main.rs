@@ -16,6 +16,8 @@ mod denylist;
 mod quota;
 mod workflow;
 mod shutdown;
+#[cfg(test)]
+mod test_support;
 
 use anyhow::Result;
 

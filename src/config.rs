@@ -470,21 +470,35 @@ fn upsert_node_tls_paths(local: &mut toml::Table, cert_path: &str, key_path: &st
 }
 
 pub fn project_root() -> Result<PathBuf> {
-    let current_dir = std::env::current_dir().context("failed to resolve current directory")?;
+    // Tests get a private root so they never write into the checkout.
+    #[cfg(test)]
+    return Ok(crate::test_support::root().to_path_buf());
 
-    if current_dir.join("config/default.toml").exists() {
-        return Ok(current_dir);
+    #[cfg(not(test))]
+    {
+        let current_dir =
+            std::env::current_dir().context("failed to resolve current directory")?;
+        let current_exe = std::env::current_exe().context("failed to resolve current executable")?;
+
+        Ok(locate_project_root(&current_dir, &current_exe))
     }
+}
 
-    let current_exe = std::env::current_exe().context("failed to resolve current executable")?;
+/// The daemon's root directory: the working directory when it holds
+/// `config/default.toml`, else the closest ancestor of the executable that
+/// does, else the working directory (without a trailing `src`).
+fn locate_project_root(current_dir: &Path, current_exe: &Path) -> PathBuf {
+    if current_dir.join("config/default.toml").exists() {
+        return current_dir.to_path_buf();
+    }
 
     for ancestor in current_exe.ancestors() {
         if ancestor.join("config/default.toml").exists() {
-            return Ok(ancestor.to_path_buf());
+            return ancestor.to_path_buf();
         }
     }
 
-    Ok(normalize_root(&current_dir))
+    normalize_root(current_dir)
 }
 
 pub fn managed_server_volume_path(server_id: u64) -> Result<PathBuf> {
@@ -576,6 +590,214 @@ mod tests {
 
         // Already private: untouched.
         assert_eq!(super::restrict_to_owner(&path).unwrap(), None);
+    }
+
+    #[test]
+    fn project_root_prefers_the_working_directory_then_the_executable() {
+        let temp = tempfile::tempdir().unwrap();
+        let with_config = temp.path().join("install");
+        std::fs::create_dir_all(with_config.join("config")).unwrap();
+        std::fs::write(with_config.join("config/default.toml"), "").unwrap();
+        let exe = with_config.join("target/release/skyportd");
+        let elsewhere = temp.path().join("elsewhere");
+
+        // The working directory wins when it has the default config.
+        assert_eq!(locate_project_root(&with_config, &elsewhere.join("bin")), with_config);
+        // Otherwise the closest ancestor of the executable that has it.
+        assert_eq!(locate_project_root(&elsewhere, &exe), with_config);
+        // Otherwise the working directory, without a trailing `src`.
+        assert_eq!(
+            locate_project_root(&elsewhere.join("src"), &elsewhere.join("bin/skyportd")),
+            elsewhere
+        );
+        assert_eq!(
+            locate_project_root(&elsewhere, &elsewhere.join("bin/skyportd")),
+            elsewhere
+        );
+        assert_eq!(normalize_root(Path::new("/srv/skyportd/src")), Path::new("/srv/skyportd"));
+        assert_eq!(normalize_root(Path::new("/")), Path::new("/"));
+    }
+
+    #[test]
+    fn volumes_live_under_the_project_root() {
+        assert_eq!(
+            managed_server_volume_path(42).unwrap(),
+            project_root().unwrap().join("volumes/42")
+        );
+    }
+
+    fn sample_node() -> NodeSection {
+        NodeSection {
+            name: "Node".to_string(),
+            fqdn: "node.example.com".to_string(),
+            daemon_port: 2800,
+            sftp_port: 2022,
+            use_ssl: false,
+            location_name: "Here".to_string(),
+            location_country: "NL".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+            tls_cert_path: Some("/certs/fullchain.pem".to_string()),
+            tls_key_path: Some("/certs/privkey.pem".to_string()),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persisted_settings_round_trip_through_load() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = crate::test_support::local_config_lock();
+        let local_path = local_config_path().unwrap();
+        let mut config = DaemonConfig::load().unwrap();
+        assert_eq!(config.panel.url, "http://127.0.0.1:8000");
+        assert!(config.node.is_none());
+
+        config
+            .persist_bootstrap("https://panel.example.com", "bootstrap-token")
+            .unwrap();
+        let loaded = DaemonConfig::load().unwrap();
+        assert_eq!(loaded.panel.url, "https://panel.example.com");
+        assert_eq!(loaded.panel.configuration_token.as_deref(), Some("bootstrap-token"));
+        assert_eq!(
+            std::fs::metadata(&local_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        config
+            .persist_configuration(7, "secret", "callback", "11111111-2222-3333-4444-555555555555")
+            .unwrap();
+        config.persist_node_configuration(&sample_node()).unwrap();
+        config.persist_node_tls_paths("/tls/cert.pem", "/tls/key.pem").unwrap();
+        let loaded = DaemonConfig::load().unwrap();
+        assert_eq!(loaded.panel.node_id, Some(7));
+        assert_eq!(loaded.panel.daemon_secret.as_deref(), Some("secret"));
+        assert_eq!(loaded.panel.daemon_callback_token.as_deref(), Some("callback"));
+        assert_eq!(loaded.panel.configuration_token.as_deref(), Some(""), "the default applies again");
+        assert_eq!(loaded.daemon.uuid, "11111111-2222-3333-4444-555555555555");
+        let node = loaded.node.unwrap();
+        assert_eq!(node.fqdn, "node.example.com");
+        assert_eq!(node.daemon_port, 2800);
+        assert_eq!(node.tls_cert_path.as_deref(), Some("/tls/cert.pem"));
+        assert_eq!(node.tls_key_path.as_deref(), Some("/tls/key.pem"));
+
+        config.clear_enrollment().unwrap();
+        assert_eq!(config.panel.node_id, None);
+        assert_eq!(config.panel.daemon_secret, None);
+        assert_eq!(config.panel.daemon_callback_token, None);
+        assert_eq!(config.panel.configuration_token, None);
+        let loaded = DaemonConfig::load().unwrap();
+        assert_eq!(loaded.panel.node_id, None);
+        assert_eq!(loaded.panel.daemon_secret, None);
+        assert_eq!(loaded.panel.daemon_callback_token, None);
+        assert_eq!(loaded.panel.url, "https://panel.example.com", "other settings are kept");
+        assert!(loaded.node.is_some());
+
+        // A world-readable config left by an older version is tightened.
+        std::fs::set_permissions(&local_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        secure_local_config_permissions().unwrap();
+        assert_eq!(
+            std::fs::metadata(&local_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        secure_local_config_permissions().unwrap();
+        std::fs::remove_file(&local_path).unwrap();
+        secure_local_config_permissions().unwrap();
+    }
+
+    #[test]
+    fn broken_local_config_is_reported() {
+        let _lock = crate::test_support::local_config_lock();
+        let local_path = local_config_path().unwrap();
+        std::fs::write(&local_path, "this is [not toml").unwrap();
+        let config = DaemonConfig::load().unwrap_err();
+        assert!(format!("{config:#}").contains("failed to build config"), "{config:#}");
+
+        let error = load_local_table(&local_path).unwrap_err().to_string();
+        assert!(error.contains("failed to parse"), "{error}");
+
+        // A table where a section is expected is refused, not overwritten.
+        std::fs::write(&local_path, "panel = 1\nnode = 2\n").unwrap();
+        let config = crate::test_support::config("http://panel");
+        assert!(config.persist_bootstrap("u", "t").is_err());
+        assert!(config.persist_configuration(1, "s", "c", "u").is_err());
+        assert!(config.persist_node_configuration(&sample_node()).is_err());
+        assert!(config.persist_node_tls_paths("c", "k").is_err());
+        std::fs::write(&local_path, "daemon = 1\n").unwrap();
+        assert!(config.persist_configuration(1, "s", "c", "u").is_err());
+
+        // Missing values make the config unusable.
+        std::fs::write(&local_path, "[logging]\nformat = \"xml\"\n").unwrap();
+        let error = DaemonConfig::load().unwrap_err();
+        assert!(format!("{error:#}").contains("failed to deserialize"), "{error:#}");
+        std::fs::remove_file(&local_path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_writes_clean_up_and_report_failures() {
+        let directory = tempfile::tempdir().unwrap();
+
+        // The parent directory is created on demand.
+        let nested = directory.path().join("a/b/local.toml");
+        write_private_file_atomically(&nested, b"x = 1").unwrap();
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "x = 1");
+
+        // Renaming over a directory fails and leaves no temporary file.
+        let blocked = directory.path().join("blocked");
+        std::fs::create_dir_all(blocked.join("inside")).unwrap();
+        let error = write_private_file_atomically(&blocked, b"x").unwrap_err();
+        assert!(error.to_string().contains("failed to write"), "{error}");
+        let leftovers = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect::<Vec<_>>();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        // A path without a file name cannot be written.
+        assert!(write_private_file_atomically(Path::new("/"), b"x").is_err());
+        // Neither can one below a file.
+        let file = directory.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        assert!(write_private_file_atomically(&file.join("child"), b"x").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restrict_to_owner_reports_unreadable_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        // `file/child` is ENOTDIR, which is not "missing".
+        let error = restrict_to_owner(&file.join("child")).unwrap_err();
+        assert!(error.to_string().contains("failed to inspect"), "{error}");
+    }
+
+    #[test]
+    fn safe_join_relative_rejects_empty_paths_and_skips_dots() {
+        let base = Path::new("/tmp/skyportd-test");
+        assert!(safe_join_relative(base, "  ").is_err());
+        assert_eq!(safe_join_relative(base, "./a/./b").unwrap(), base.join("a/b"));
+    }
+
+    #[test]
+    fn rotation_options_are_only_passed_to_local_drivers() {
+        let local = DockerSection {
+            container_log_driver: " local ".to_string(),
+            container_log_max_size: " ".to_string(),
+            container_log_max_file: 0,
+            allow_privileged_installs: false,
+        };
+        assert_eq!(local.container_log_args(), vec!["--log-driver=local".to_string()]);
+
+        let sized = DockerSection {
+            container_log_max_file: 1,
+            ..DockerSection::default()
+        };
+        assert_eq!(
+            sized.container_log_args().last().map(String::as_str),
+            Some("--log-opt=max-file=1")
+        );
     }
 
     #[test]

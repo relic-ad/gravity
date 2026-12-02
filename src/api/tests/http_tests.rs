@@ -10,6 +10,8 @@ use crate::test_support::{
     fake_docker, fresh_volume,
 };
 
+mod backup_tests;
+
 struct Api {
     url: String,
     client: reqwest::Client,

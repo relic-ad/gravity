@@ -546,19 +546,9 @@ fn chrono_now_hhmm(now: u64) -> String {
 
 /// Weekday abbreviation (UTC) of the unix time `now`.
 fn chrono_today_abbrev(now: u64) -> String {
-    // Jan 1 1970 was a Thursday
-    let days = now / 86400;
-    match (days + 4) % 7 {
-        0 => "Sun",
-        1 => "Mon",
-        2 => "Tue",
-        3 => "Wed",
-        4 => "Thu",
-        5 => "Fri",
-        6 => "Sat",
-        _ => "Mon",
-    }
-    .to_string()
+    // 1 January 1970 was a Thursday.
+    const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    WEEKDAYS[((now / 86_400) % 7) as usize].to_string()
 }
 
 async fn execute_action(

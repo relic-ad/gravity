@@ -411,3 +411,21 @@ async fn the_service_serves_sftp_on_the_node_port() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn every_kind_of_write_open_needs_the_update_permission() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("a.txt"), "a").unwrap();
+    let mut session = super::test_session(directory.path());
+    session.permissions = SftpPermissions(vec![PERMISSION_READ.to_string()]);
+
+    // WRITE, APPEND and TRUNC each modify an existing file.
+    for pflags in [0x02, 0x04, 0x10, 0x01 | 0x02] {
+        assert!(
+            super::open_request(&mut session, "/a.txt", pflags).await.is_none(),
+            "pflags {pflags:#x} opened"
+        );
+    }
+    assert!(super::open_request(&mut session, "/a.txt", 0x01).await.is_some());
+    assert_eq!(std::fs::read_to_string(directory.path().join("a.txt")).unwrap(), "a");
+}

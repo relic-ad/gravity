@@ -787,3 +787,25 @@ fn cooldowns_count_from_the_last_run_of_that_workflow() {
     let malformed = condition("cooldown", &[("minutes", "soon")]);
     assert!(check_condition(&malformed, 7, &server, &state, 1_000).unwrap());
 }
+
+#[test]
+fn addresses_next_to_reserved_ranges_are_public() {
+    // Each address shares a prefix with a refused range but lies outside it.
+    for ip in [
+        "1.0.0.1", "11.0.0.1", "100.63.255.255", "126.255.255.255", "128.0.0.1",
+        "169.253.0.1", "169.255.0.1", "172.15.255.255", "192.0.1.1", "192.0.3.1",
+        "192.1.0.1", "192.88.98.1", "192.88.100.1", "192.89.99.1", "192.167.0.1",
+        "192.169.0.1", "198.17.0.1", "198.20.0.1", "198.51.99.1", "198.51.101.1",
+        "198.52.100.1", "203.0.112.1", "203.0.114.1", "203.1.113.1", "223.255.255.255",
+    ] {
+        assert!(is_public_ip(ip.parse().unwrap()), "{ip} was refused");
+    }
+    for ip in [
+        "0.1.2.3", "10.1.2.3", "100.64.0.1", "127.1.2.3", "169.254.169.254",
+        "172.16.0.1", "172.31.255.255", "192.0.0.9", "192.0.2.1", "192.88.99.1",
+        "192.168.1.1", "198.18.0.1", "198.19.255.255", "198.51.100.1", "203.0.113.1",
+        "224.0.0.1", "255.255.255.255",
+    ] {
+        assert!(!is_public_ip(ip.parse().unwrap()), "{ip} was allowed");
+    }
+}

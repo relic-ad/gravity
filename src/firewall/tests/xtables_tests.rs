@@ -306,3 +306,17 @@ async fn missing_iptables_is_reported_as_not_found() {
     assert_eq!(error.kind(), ErrorKind::NotFound);
     assert_eq!(IpFamily::V6.binary(), "ip6tables");
 }
+
+#[test]
+fn jump_deletes_are_parsed_from_short_and_long_rules() {
+    let listing = "-N DOCKER-USER\n-A DOCKER-USER -j SKYPORT-SRV-1\n-A DOCKER-USER -j\n-A OTHER -s 10.0.0.1 -j SKYPORT-SRV-1\n-A DOCKER-USER -d 172.17.0.2/32 -j SKYPORT-SRV-1\n";
+
+    assert_eq!(
+        parse_docker_user_jump_delete_args(listing, "SKYPORT-SRV-1"),
+        vec![
+            strings(&["-D", "DOCKER-USER", "-j", "SKYPORT-SRV-1"]),
+            strings(&["-D", "DOCKER-USER", "-d", "172.17.0.2/32", "-j", "SKYPORT-SRV-1"]),
+        ]
+    );
+    assert!(parse_docker_user_jump_delete_args(listing, "SKYPORT-SRV-2").is_empty());
+}

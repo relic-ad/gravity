@@ -295,8 +295,9 @@ impl TransferManager {
             })
     }
 
-    /// Marks any unfinalized incoming transfers for `server_id` as finalized so
-    /// a late `cancel` cannot delete a live synced server.
+    /// Clears non-in-flight incoming transfer entries for `server_id` (used when
+    /// syncing or deleting a server) so a late `cancel` cannot delete a live
+    /// synced server and subsequent `prepare` requests are not blocked.
     pub fn mark_server_finalized(&self, server_id: u64) {
         let mut state = self.lock();
         state
@@ -1499,6 +1500,20 @@ async fn push_archive_chunks(
             ChunkAttempt::Failed(failure) => failure,
         };
 
+        if failure.fatal {
+            if let Ok(Some(status)) = fetch_remote_status(client, params).await {
+                if matches!(status.state, ReceiveState::Failed) {
+                    if let Some(message) = status.error.filter(|msg| !msg.is_empty()) {
+                        bail!("{message}");
+                    }
+                }
+            }
+            if params.cancel_token.is_cancelled() {
+                bail!("Transfer was cancelled.");
+            }
+            bail!("{}", failure.message);
+        }
+
         failures += 1;
         if failures > MAX_CONSECUTIVE_CHUNK_FAILURES {
             bail!(
@@ -1535,7 +1550,6 @@ async fn push_archive_chunks(
             Resync::Extracting => return Ok(PushEnd::Extracting),
             Resync::Completed => return Ok(PushEnd::Completed),
             Resync::Failed(message) => bail!("{message}"),
-            Resync::Unknown if failure.fatal => bail!("{}", failure.message),
             Resync::Unknown => {}
         }
     }
@@ -2391,6 +2405,26 @@ fn extract_staging_into_volume(
     cancel_token: &CancellationToken,
     progress: Option<&ProgressCounter>,
 ) -> Result<()> {
+    extract_staging_into_volume_with_hook(
+        staging,
+        archive_name,
+        volume_path,
+        disk_limit,
+        cancel_token,
+        progress,
+        |_| {},
+    )
+}
+
+fn extract_staging_into_volume_with_hook(
+    staging: StagingDir,
+    archive_name: &OsStr,
+    volume_path: &Path,
+    disk_limit: u64,
+    cancel_token: &CancellationToken,
+    progress: Option<&ProgressCounter>,
+    mut on_entry_moved: impl FnMut(&OsStr),
+) -> Result<()> {
     let extracted_name = OsStr::new("extracted");
     staging.dir().create_dir(extracted_name, 0o755)?;
     let extracted_dir = staging.dir().open_dir(extracted_name)?;
@@ -2427,6 +2461,7 @@ fn extract_staging_into_volume(
         }
     };
 
+    let mut verified_empty = false;
     let move_result = (|| -> Result<()> {
         let target_root = volumes_dir
             .open_dir(volume_name)
@@ -2435,6 +2470,7 @@ fn extract_staging_into_volume(
         if !target_root.entries()?.is_empty() {
             bail!("Target server volume directory already exists and is not empty.");
         }
+        verified_empty = true;
 
         for (name, _) in extracted_dir.entries()? {
             if cancel_token.is_cancelled() {
@@ -2443,6 +2479,7 @@ fn extract_staging_into_volume(
             extracted_dir
                 .move_entry_exdev_safe(&name, &target_root, &name)
                 .with_context(|| format!("failed to move {}", name.to_string_lossy()))?;
+            on_entry_moved(&name);
         }
         Ok(())
     })();
@@ -2450,6 +2487,14 @@ fn extract_staging_into_volume(
     if let Err(error) = move_result {
         if created_volume {
             let _ = volume_fs::remove_dir_tree(volume_path);
+        } else if verified_empty {
+            if let Ok(target_root) = volumes_dir.open_dir(volume_name) {
+                if let Ok(entries) = target_root.entries() {
+                    for (name, _) in entries {
+                        let _ = target_root.remove_tree(&name);
+                    }
+                }
+            }
         }
         return Err(error);
     }
@@ -3886,6 +3931,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_server_clears_completed_incoming_transfer_for_subsequent_prepare() {
+        let src_root = tempdir().unwrap();
+        let dst_root = tempdir().unwrap();
+        let dst_uuid = "550e8400-e29b-41d4-a716-446655440004";
+        let config = test_config(2, dst_uuid, "http://127.0.0.1:9");
+        let (dst_addr, dst_registry, _) = spawn_daemon_router(dst_root.path(), config).await;
+        let client = reqwest::Client::new();
+
+        let src_vol = src_root.path().join("volumes/32");
+        std::fs::create_dir_all(&src_vol).unwrap();
+        std::fs::write(src_vol.join("data.txt"), "payload").unwrap();
+        let (archive_path, archive_size, archive_sha) = create_test_archive(
+            &src_vol,
+            &src_root.path().join("transfers"),
+            603,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let archive_bytes = std::fs::read(&archive_path).unwrap();
+
+        let tok1 = "tok1_0123456789abcdef0123456789abcdef0123456789abcdef";
+        client
+            .post(format!("http://{dst_addr}/api/daemon/servers/32/transfer"))
+            .bearer_auth("callback-token-2")
+            .json(&json!({
+                "action": "prepare",
+                "transfer_id": 603,
+                "panel_version": "1.0.0-alpha2",
+                "protocol_version": PROTOCOL_VERSION,
+                "uuid": dst_uuid,
+                "transfer_token": tok1,
+                "expected_size": archive_size,
+                "archive_sha256": archive_sha,
+                "server": test_server_payload_json(32, 2, 1024),
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        client
+            .post(format!("http://{dst_addr}/api/daemon/servers/32/transfer/receive"))
+            .bearer_auth(tok1)
+            .header("X-Skyport-Transfer-Id", "603")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .body(archive_bytes)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        assert!(dst_registry.get_server(32).unwrap().is_some());
+        assert!(dst_root.path().join("volumes/32/data.txt").exists());
+
+        // Delete without calling /api/daemon/servers/sync first.
+        client
+            .delete(format!("http://{dst_addr}/api/daemon/servers/32"))
+            .bearer_auth("callback-token-2")
+            .json(&json!({
+                "uuid": dst_uuid,
+                "panel_version": "1.0.0-alpha2",
+                "protocol_version": PROTOCOL_VERSION,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        assert!(dst_registry.get_server(32).unwrap().is_none());
+        volume_fs::remove_dir_tree(&dst_root.path().join("volumes/32")).unwrap();
+
+        let tok2 = "tok2_0123456789abcdef0123456789abcdef0123456789abcdef";
+        let response = client
+            .post(format!("http://{dst_addr}/api/daemon/servers/32/transfer"))
+            .bearer_auth("callback-token-2")
+            .json(&json!({
+                "action": "prepare",
+                "transfer_id": 604,
+                "panel_version": "1.0.0-alpha2",
+                "protocol_version": PROTOCOL_VERSION,
+                "uuid": dst_uuid,
+                "transfer_token": tok2,
+                "expected_size": archive_size,
+                "archive_sha256": archive_sha,
+                "server": test_server_payload_json(32, 2, 1024),
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn end_to_end_transfer_between_two_daemon_routers_streams_verifies_and_unpacks() {
         let src_root = tempdir().unwrap();
         let dst_root = tempdir().unwrap();
@@ -5181,5 +5323,268 @@ mod tests {
 
         assert_eq!(std::fs::read_dir(volumes.join(STAGING_DIR_NAME)).unwrap().count(), 0);
         assert_eq!(std::fs::read_to_string(outside.path().join("keep")).unwrap(), "keep");
+    }
+
+    #[tokio::test]
+    async fn push_aborts_immediately_on_fatal_chunk_error_even_when_target_reports_receiving() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::AtomicUsize;
+
+        let src_root = tempdir().unwrap();
+        let src_vol = src_root.path().join("volumes/97");
+        std::fs::create_dir_all(&src_vol).unwrap();
+        std::fs::write(src_vol.join("data.bin"), vec![42_u8; 4096]).unwrap();
+
+        let (archive_path, archive_size, archive_sha) = create_test_archive(
+            &src_vol,
+            &src_root.path().join("transfers"),
+            907,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+
+        for (status_code, body_message) in [
+            (StatusCode::UNPROCESSABLE_ENTITY, "Transfer archive size does not match expected size."),
+            (StatusCode::FORBIDDEN, "Blocked by upstream WAF."),
+            (StatusCode::NOT_FOUND, "Route not found."),
+        ] {
+            let post_attempts = Arc::new(AtomicUsize::new(0));
+            let post_counter = Arc::clone(&post_attempts);
+
+            let target_app = Router::new().route(
+                "/api/daemon/servers/{server_id}/transfer/receive",
+                post(move || {
+                    let post_counter = Arc::clone(&post_counter);
+                    async move {
+                        post_counter.fetch_add(1, Ordering::Relaxed);
+                        (status_code, AxumJson(json!({ "message": body_message }))).into_response()
+                    }
+                })
+                .get(move || async move {
+                    AxumJson(json!({
+                        "state": "receiving",
+                        "received": 0,
+                        "expected": archive_size,
+                        "in_flight": false,
+                        "extract_done": 0,
+                        "extract_total": 0,
+                        "error": null
+                    }))
+                }),
+            );
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                axum::serve(listener, target_app).await.unwrap();
+            });
+
+            let push_params = PushTaskParams {
+                registry: ServerRegistry::new(src_root.path().join("unused.db")),
+                transfers: TransferManager::new(),
+                config: test_config(1, "550e8400-e29b-41d4-a716-446655440064", "http://127.0.0.1:9"),
+                server_id: 97,
+                transfer_id: 907,
+                archive_path: archive_path.clone(),
+                archive_size,
+                archive_sha256: archive_sha.clone(),
+                target_url: format!("http://{addr}/api/daemon/servers/97/transfer/receive"),
+                transfer_token: "fatal_0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+                cancel_token: CancellationToken::new(),
+            };
+
+            let err = tokio::time::timeout(
+                Duration::from_secs(2),
+                stream_archive_to_target(&push_params),
+            )
+            .await
+            .expect("fatal chunk rejection must abort immediately without retry backoff")
+            .expect_err("fatal chunk rejection must fail the transfer");
+
+            assert!(
+                err.to_string().contains(body_message),
+                "expected error containing {body_message:?} for {status_code}, got: {err}"
+            );
+            assert_eq!(
+                post_attempts.load(Ordering::Relaxed),
+                1,
+                "expected exactly 1 POST attempt for fatal {status_code}"
+            );
+        }
+
+        // Also verify against a real target daemon returning 422 on mismatched total_size
+        // while GET .../transfer/receive still reports ReceiveState::Receiving.
+        let dst_root = tempdir().unwrap();
+        let dst_uuid = "550e8400-e29b-41d4-a716-446655440065";
+        let (dst_addr, _, _) =
+            spawn_daemon_router(dst_root.path(), test_config(2, dst_uuid, "http://127.0.0.1:9")).await;
+        let token = "real422_0123456789abcdef0123456789abcdef0123456789abcd";
+        reqwest::Client::new()
+            .post(format!("http://{dst_addr}/api/daemon/servers/98/transfer"))
+            .bearer_auth("callback-token-2")
+            .json(&json!({
+                "action": "prepare",
+                "transfer_id": 908,
+                "panel_version": "1.0.0-alpha2",
+                "protocol_version": PROTOCOL_VERSION,
+                "uuid": dst_uuid,
+                "transfer_token": token,
+                "expected_size": archive_size + 1,
+                "archive_sha256": archive_sha,
+                "server": test_server_payload_json(98, 2, 0),
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        let real_post_attempts = Arc::new(AtomicUsize::new(0));
+        let real_post_counter = Arc::clone(&real_post_attempts);
+        let counting_proxy = Router::new()
+            .route(
+                "/api/daemon/servers/{server_id}/transfer/receive",
+                post(move |AxumPath(srv): AxumPath<u64>, req: axum::extract::Request| {
+                    let real_post_counter = Arc::clone(&real_post_counter);
+                    async move {
+                        real_post_counter.fetch_add(1, Ordering::Relaxed);
+                        let mut fwd = reqwest::Client::new().post(format!(
+                            "http://{dst_addr}/api/daemon/servers/{srv}/transfer/receive"
+                        ));
+                        for (name, val) in req.headers() {
+                            if name != header::HOST {
+                                fwd = fwd.header(name, val);
+                            }
+                        }
+                        let body = axum::body::to_bytes(req.into_body(), 1024 * 1024).await.unwrap();
+                        let resp = fwd.body(body).send().await.unwrap();
+                        let status = resp.status();
+                        let text = resp.text().await.unwrap_or_default();
+                        (status, text).into_response()
+                    }
+                }),
+            )
+            .merge(status_forwarding_routes(dst_addr));
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(proxy_listener, counting_proxy).await.unwrap();
+        });
+
+        let real_push_params = PushTaskParams {
+            registry: ServerRegistry::new(src_root.path().join("unused.db")),
+            transfers: TransferManager::new(),
+            config: test_config(1, "550e8400-e29b-41d4-a716-446655440066", "http://127.0.0.1:9"),
+            server_id: 98,
+            transfer_id: 908,
+            archive_path,
+            archive_size,
+            archive_sha256: archive_sha,
+            target_url: format!("http://{proxy_addr}/api/daemon/servers/98/transfer/receive"),
+            transfer_token: token.to_string(),
+            cancel_token: CancellationToken::new(),
+        };
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            stream_archive_to_target(&real_push_params),
+        )
+        .await
+        .expect("real 422 rejection must abort immediately without retry backoff")
+        .expect_err("real 422 rejection must fail the transfer");
+
+        assert!(
+            err.to_string().contains("Transfer archive size does not match expected size."),
+            "unexpected error: {err}"
+        );
+        assert_eq!(real_post_attempts.load(Ordering::Relaxed), 1);
+    }
+
+    fn write_test_staging_archive(
+        staging: &StagingDir,
+        archive_name: &OsStr,
+        entries: &[(&str, &[u8])],
+    ) {
+        let encoder = GzEncoder::new(
+            staging
+                .dir()
+                .open_file(archive_name, OpenMode::overwrite())
+                .unwrap(),
+            Compression::fast(),
+        );
+        let mut builder = tar::Builder::new(encoder);
+        for &(name, data) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, name, data).unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+
+    #[test]
+    fn extract_staging_into_volume_cleans_up_preexisting_empty_volume_on_mid_move_cancel() {
+        let root = tempdir().unwrap();
+        let volume_path = root.path().join("volumes/42");
+        std::fs::create_dir_all(&volume_path).unwrap();
+
+        let staging = StagingDir::new(&volume_path).unwrap();
+        let archive_name = OsStr::new("incoming.tar.gz");
+        write_test_staging_archive(
+            &staging,
+            archive_name,
+            &[("first.txt", b"one"), ("nested/second.txt", b"two")],
+        );
+
+        let cancel_token = CancellationToken::new();
+        let mut moved_count = 0usize;
+        let result = extract_staging_into_volume_with_hook(
+            staging,
+            archive_name,
+            &volume_path,
+            u64::MAX,
+            &cancel_token,
+            None,
+            |_| {
+                moved_count += 1;
+                cancel_token.cancel();
+            },
+        );
+
+        assert!(result.is_err());
+        assert_eq!(moved_count, 1);
+        assert!(volume_path.is_dir());
+        assert!(!volume_has_existing_files(&volume_path).unwrap());
+        assert!(std::fs::read_dir(&volume_path).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn extract_staging_into_volume_preserves_preexisting_nonempty_volume_on_error() {
+        let root = tempdir().unwrap();
+        let volume_path = root.path().join("volumes/43");
+        std::fs::create_dir_all(&volume_path).unwrap();
+        std::fs::write(volume_path.join("keep.txt"), b"existing-data").unwrap();
+
+        let staging = StagingDir::new(&volume_path).unwrap();
+        let archive_name = OsStr::new("incoming.tar.gz");
+        write_test_staging_archive(&staging, archive_name, &[("new.txt", b"new")]);
+
+        let cancel_token = CancellationToken::new();
+        let result = extract_staging_into_volume(
+            staging,
+            archive_name,
+            &volume_path,
+            u64::MAX,
+            &cancel_token,
+            None,
+        );
+
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read(volume_path.join("keep.txt")).unwrap(),
+            b"existing-data"
+        );
+        assert!(!volume_path.join("new.txt").exists());
     }
 }

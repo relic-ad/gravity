@@ -942,6 +942,8 @@ async fn delete_server(
             )
         })?;
 
+    state.transfers.mark_server_finalized(server_id);
+
     if payload.purge_volume {
         // Files are only deleted once Docker confirms no container can still
         // have them bind-mounted; otherwise the panel retries later.

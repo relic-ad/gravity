@@ -5179,6 +5179,15 @@ mod tests {
             .write_all(&archive[first as usize..(first + remaining / 2) as usize])
             .await
             .unwrap();
+        // Drop the connection only once the daemon has claimed the chunk;
+        // otherwise the resumed upload below can race the dropped request.
+        for _ in 0..100 {
+            if status().await["in_flight"] == true {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(status().await["in_flight"], true, "the interrupted chunk was never claimed");
         socket.shutdown().await.unwrap();
         drop(socket);
 

@@ -1,4 +1,6 @@
-use std::io::{self, IsTerminal, Write};
+#[cfg(not(test))]
+use std::io::IsTerminal;
+use std::io::{self, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -343,9 +345,20 @@ fn path_exists(path: &str) -> bool {
     Path::new(path).exists()
 }
 
+#[cfg(not(test))]
 fn terminal_attached() -> bool {
     io::stdin().is_terminal() && io::stdout().is_terminal()
 }
+
+#[cfg(not(test))]
+fn read_input_line() -> io::Result<String> {
+    let mut input = String::new();
+    io::stdin().read_line(&mut input)?;
+    Ok(input)
+}
+
+#[cfg(test)]
+use tests::{read_input_line, terminal_attached};
 
 fn ensure_interactive_terminal() -> Result<()> {
     if terminal_attached() {
@@ -550,10 +563,7 @@ fn prompt_line(label: &str, default: Option<&str>) -> Result<String> {
     print!(": ");
     io::stdout().flush().context("failed to flush stdout")?;
 
-    let mut input = String::new();
-    io::stdin()
-        .read_line(&mut input)
-        .context("failed to read setup input")?;
+    let input = read_input_line().context("failed to read setup input")?;
 
     let trimmed = input.trim();
 
@@ -578,7 +588,56 @@ fn is_valid_panel_url(url: &str) -> bool {
 mod tests {
     use super::*;
     use crate::config::{DaemonSection, LogFormat, LoggingSection, PanelSection, RuntimeSection};
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
     use std::time::Duration;
+
+    mod enrollment_tests;
+
+    thread_local! {
+        /// Scripted input of the terminal attached to this test thread, if any.
+        static TERMINAL: RefCell<Option<VecDeque<String>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn terminal_attached() -> bool {
+        TERMINAL.with(|terminal| terminal.borrow().is_some())
+    }
+
+    pub(super) fn read_input_line() -> io::Result<String> {
+        TERMINAL
+            .with(|terminal| terminal.borrow_mut().as_mut().and_then(VecDeque::pop_front))
+            .map(|line| format!("{line}\n"))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "no scripted input left"))
+    }
+
+    /// A scripted terminal attached to the current thread until dropped.
+    pub(super) struct Terminal;
+
+    impl Terminal {
+        pub(super) fn attach(lines: &[&str]) -> Terminal {
+            TERMINAL.with(|terminal| {
+                *terminal.borrow_mut() = Some(lines.iter().map(|line| line.to_string()).collect());
+            });
+            Terminal
+        }
+
+        /// Scripted lines not read yet.
+        pub(super) fn remaining(&self) -> Vec<String> {
+            TERMINAL.with(|terminal| {
+                terminal
+                    .borrow()
+                    .as_ref()
+                    .map(|lines| lines.iter().cloned().collect())
+                    .unwrap_or_default()
+            })
+        }
+    }
+
+    impl Drop for Terminal {
+        fn drop(&mut self) {
+            TERMINAL.with(|terminal| *terminal.borrow_mut() = None);
+        }
+    }
 
     fn sample_config(url: &str, token: Option<&str>) -> DaemonConfig {
         DaemonConfig {

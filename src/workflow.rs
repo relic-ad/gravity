@@ -500,15 +500,21 @@ fn check_condition(
             if start.is_empty() || end.is_empty() {
                 return Ok(true);
             }
-            let now_time = chrono_now_hhmm();
-            Ok(now_time.as_str() >= start && now_time.as_str() <= end)
+            let now_time = chrono_now_hhmm(now);
+            let now_time = now_time.as_str();
+            if start <= end {
+                Ok(start <= now_time && now_time <= end)
+            } else {
+                // The window wraps past midnight, e.g. 22:00-06:00.
+                Ok(now_time >= start || now_time <= end)
+            }
         }
         "day_of_week" => {
             let days = condition.config.get("days").map(|s| s.as_str()).unwrap_or("");
             if days.is_empty() {
                 return Ok(true);
             }
-            let today = chrono_today_abbrev();
+            let today = chrono_today_abbrev(now);
             Ok(days.split(',').any(|d| d.trim().eq_ignore_ascii_case(&today)))
         }
         "cooldown" => {
@@ -530,22 +536,16 @@ fn check_condition(
     }
 }
 
-fn chrono_now_hhmm() -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+/// `HH:MM` (UTC) of the unix time `now`.
+fn chrono_now_hhmm(now: u64) -> String {
     let secs_in_day = now % 86400;
     let hours = secs_in_day / 3600;
     let minutes = (secs_in_day % 3600) / 60;
     format!("{hours:02}:{minutes:02}")
 }
 
-fn chrono_today_abbrev() -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+/// Weekday abbreviation (UTC) of the unix time `now`.
+fn chrono_today_abbrev(now: u64) -> String {
     // Jan 1 1970 was a Thursday
     let days = now / 86400;
     match (days + 4) % 7 {

@@ -161,45 +161,60 @@ fn conditions_without_data_or_configuration_pass() {
     assert!(holds("cooldown", &[("minutes", "0")], "offline"));
 }
 
-#[test]
-fn day_of_week_conditions_match_today_only() {
-    let today = chrono_today_abbrev();
-    let other = if today == "Mon" { "Tue" } else { "Mon" };
+fn holds_at(kind: &str, config: &[(&str, &str)], now: u64) -> bool {
+    let server = support::server(1);
+    check_condition(&condition(kind, config), 1, &server, &state(None), now).unwrap()
+}
 
-    assert!(holds("day_of_week", &[("days", &today)], "offline"));
-    assert!(holds(
-        "day_of_week",
-        &[("days", &format!("{other}, {}", today.to_ascii_lowercase()))],
-        "offline"
-    ));
-    assert!(!holds("day_of_week", &[("days", other)], "offline"));
-    assert!(holds(
-        "day_of_week",
-        &[("days", "Mon,Tue,Wed,Thu,Fri,Sat,Sun")],
-        "offline"
-    ));
+/// Unix time of `hh:mm` UTC on Thursday 1 January 1970 plus `days`.
+fn at(days: u64, hours: u64, minutes: u64) -> u64 {
+    days * 86_400 + hours * 3_600 + minutes * 60
 }
 
 #[test]
-fn time_between_conditions_compare_against_the_clock() {
-    assert!(holds("time_between", &[("start", "00:00"), ("end", "23:59")], "offline"));
-    assert!(!holds("time_between", &[("start", "24:00"), ("end", "24:30")], "offline"));
+fn day_of_week_conditions_match_the_day() {
+    // 1 January 1970 was a Thursday.
+    let thursday = at(0, 12, 0);
+    let monday = at(4, 0, 0);
+
+    assert!(holds_at("day_of_week", &[("days", "Thu")], thursday));
+    assert!(holds_at("day_of_week", &[("days", "mon, thu")], thursday));
+    assert!(!holds_at("day_of_week", &[("days", "Fri")], thursday));
+    assert!(holds_at("day_of_week", &[("days", "Mon")], monday));
+    assert!(!holds_at("day_of_week", &[("days", "Thu")], monday));
+}
+
+#[test]
+fn time_between_conditions_compare_against_the_tick_time() {
+    let day = [("start", "09:00"), ("end", "17:30")];
+    assert!(holds_at("time_between", &day, at(3, 9, 0)));
+    assert!(holds_at("time_between", &day, at(3, 12, 0)));
+    assert!(holds_at("time_between", &day, at(3, 17, 30)));
+    assert!(!holds_at("time_between", &day, at(3, 8, 59)));
+    assert!(!holds_at("time_between", &day, at(3, 17, 31)));
+}
+
+#[test]
+fn time_between_windows_may_wrap_past_midnight() {
+    let night = [("start", "22:00"), ("end", "06:00")];
+    assert!(holds_at("time_between", &night, at(9, 22, 0)));
+    assert!(holds_at("time_between", &night, at(9, 23, 30)));
+    assert!(holds_at("time_between", &night, at(9, 0, 0)));
+    assert!(holds_at("time_between", &night, at(9, 6, 0)));
+    assert!(!holds_at("time_between", &night, at(9, 6, 1)));
+    assert!(!holds_at("time_between", &night, at(9, 12, 0)));
+    assert!(!holds_at("time_between", &night, at(9, 21, 59)));
 }
 
 #[test]
 fn clock_helpers_format_utc_time() {
-    let hhmm = chrono_now_hhmm();
-    assert_eq!(hhmm.len(), 5, "{hhmm}");
-    assert_eq!(&hhmm[2..3], ":");
-    let hours: u32 = hhmm[..2].parse().unwrap();
-    let minutes: u32 = hhmm[3..].parse().unwrap();
-    assert!(hours < 24 && minutes < 60, "{hhmm}");
+    assert_eq!(chrono_now_hhmm(0), "00:00");
+    assert_eq!(chrono_now_hhmm(at(400, 7, 5) + 59), "07:05");
+    assert_eq!(chrono_now_hhmm(at(1, 23, 59)), "23:59");
 
-    let today = chrono_today_abbrev();
-    assert!(
-        ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].contains(&today.as_str()),
-        "{today}"
-    );
+    let names: Vec<String> = (0..7).map(|day| chrono_today_abbrev(at(day, 1, 0))).collect();
+    assert_eq!(names, ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]);
+    assert_eq!(chrono_today_abbrev(at(7, 23, 59)), "Thu");
 }
 
 #[test]

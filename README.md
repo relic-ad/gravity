@@ -238,6 +238,44 @@ cargo test depot_ -- --ignored
 
 The Paper test also needs internet access.
 
+`cargo test` never talks to a real Docker daemon, panel or network host. Unit tests use:
+
+- a fake `docker` CLI: a shell script whose behaviour each test sets per server id
+  (`test_support::fake_docker`)
+- a fake panel on a local port (`test_support::Panel`)
+- a private temporary project root instead of the checkout's `config/`, `volumes/` and `backups/`
+- a fake `iptables`, so the Linux firewall code also runs on macOS
+
+The Docker tests (`docker_tests.rs`) switch back to the real `docker` binary.
+
+### Coverage and mutation testing
+
+CI fails when line coverage drops below 90%. Pull requests also fail when the mutation score of
+the changed lines drops below 75%. The score counts timeouts as caught and leaves unviable mutants
+out. A weekly workflow (`mutants.yml`) runs every mutant in 16 shards.
+
+To run them locally:
+
+```bash
+rustup component add llvm-tools-preview
+cargo install cargo-llvm-cov cargo-mutants
+
+# Line coverage. The Docker-only tests are excluded because they never run without Docker.
+cargo llvm-cov --ignore-filename-regex 'docker_tests\.rs$' --fail-under-lines 90
+cargo llvm-cov --ignore-filename-regex 'docker_tests\.rs$' --html --open
+
+# Mutation testing. A full run takes many hours, so scope it.
+cargo mutants --jobs 1 --file src/workflow.rs     # one file
+git diff origin/main... > pr.diff && cargo mutants --jobs 1 --in-diff pr.diff
+cargo mutants --jobs 1 --shard 0/16               # one sixteenth of all mutants
+```
+
+`.cargo/mutants.toml` holds the cargo-mutants settings: a per-test timeout, so a mutant that hangs
+a test is killed and counted as a timeout, and `exclude_re` for the mutants that cannot be caught
+without root, each with its reason. Results go to `mutants.out/`, which git ignores. If you stop a
+run early, stop the whole process group (Ctrl-C does), or test binaries from its scratch copy can
+keep running.
+
 ## License
 
 See the repository license.

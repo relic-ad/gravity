@@ -5,3 +5,11 @@ profile = "mutants"
 # Generous: some tests wait on timers and sockets.
 timeout_multiplier = 3.0
 minimum_test_timeout = 60
+
+# Mutants that cannot be caught without root are excluded by name, with the reason.
+exclude_re = [
+    # `||` -> `&&` in the ownership check. Killing it needs a directory owned by
+    # another user inside a test volume, which only root can create. The
+    # symlink half of the check is covered by tests.
+    'replace \|\| with && in open_existing_private_daemon_dir',
+]

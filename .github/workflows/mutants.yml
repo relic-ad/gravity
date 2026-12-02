@@ -1,0 +1,60 @@
+name: mutants
+
+# The full mutation run takes many hours on one runner, so it runs weekly in
+# shards and the scores are combined at the end.
+on:
+  schedule:
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  shard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants
+
+      - name: Mutants, shard ${{ matrix.shard }} of 16
+        run: cargo mutants --no-shuffle --jobs 1 --shard ${{ matrix.shard }}/16 || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mutants-shard-${{ matrix.shard }}
+          path: mutants.out
+
+  score:
+    needs: shard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: mutants-shard-*
+
+      - name: Mutation score (at least 75%)
+        run: |
+          cat mutants-shard-*/missed.txt > missed.txt || true
+          echo "Missed mutants:"; cat missed.txt
+          jq -s '{caught: map(.caught) | add, timeout: map(.timeout) | add,
+                  missed: map(.missed) | add, unviable: map(.unviable) | add}' \
+            mutants-shard-*/outcomes.json | tee totals.json
+          jq -e '(.caught + .timeout) as $killed
+                 | ($killed / ($killed + .missed)) >= 0.75' totals.json

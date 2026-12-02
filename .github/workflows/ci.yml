@@ -24,3 +24,75 @@ jobs:
 
       - name: Run tests
         run: cargo test
+
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      # The toolchain pinned in rust-toolchain.toml needs llvm-tools too.
+      - name: Install llvm-tools
+        run: rustup component add llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+
+      # docker_tests.rs files hold the #[ignore]d tests that need a real
+      # Docker daemon; they never run here. Test modules under */tests/
+      # are left out of the report by cargo-llvm-cov itself.
+      - name: Line coverage (at least 90%)
+        run: >
+          cargo llvm-cov
+          --ignore-filename-regex 'docker_tests\.rs$'
+          --fail-under-lines 90
+          --lcov --output-path lcov.info
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lcov
+          path: lcov.info
+
+  mutants-diff:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants
+
+      - name: Mutants in the changed lines
+        run: |
+          git diff "origin/${{ github.base_ref }}...HEAD" -- '*.rs' > pr.diff
+          cargo mutants --no-shuffle --jobs 1 --in-diff pr.diff || true
+
+      - name: Mutation score (at least 75%)
+        run: |
+          jq -r '"caught=\(.caught) timeout=\(.timeout) missed=\(.missed) unviable=\(.unviable)"' mutants.out/outcomes.json
+          jq -e '(.caught + .timeout) as $killed
+                 | ($killed + .missed) as $viable
+                 | $viable == 0 or ($killed / $viable) >= 0.75' mutants.out/outcomes.json
+        if: hashFiles('mutants.out/outcomes.json') != ''
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutants-diff
+          path: mutants.out
+          if-no-files-found: ignore

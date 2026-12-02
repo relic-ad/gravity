@@ -372,7 +372,7 @@ async fn evaluate_workflow(
 
     // Check all conditions
     for condition in &conditions {
-        if !check_condition(condition, server, state, now)? {
+        if !check_condition(condition, workflow.id, server, state, now)? {
             return Ok(());
         }
     }
@@ -482,9 +482,10 @@ fn schedule_due(
 
 fn check_condition(
     condition: &ManagedServerWorkflowStep,
+    workflow_id: u64,
     server: &ManagedServerRecord,
-    _state: &WorkflowState,
-    _now: u64,
+    state: &WorkflowState,
+    now: u64,
 ) -> Result<bool> {
     match condition.kind.as_str() {
         "server_online" => Ok(server.status == "running"),
@@ -519,9 +520,11 @@ fn check_condition(
             if minutes == 0 {
                 return Ok(true);
             }
-            // Check the parent workflow's last trigger time
-            // Since we don't have workflow_id here, use a general approach
-            Ok(true) // Cooldown is checked at workflow level in evaluate_workflow
+            // Holds once `minutes` have passed since the workflow last ran.
+            Ok(state
+                .cooldowns
+                .get(&workflow_id)
+                .is_none_or(|last| now.saturating_sub(*last) >= minutes.saturating_mul(60)))
         }
         _ => Ok(true),
     }

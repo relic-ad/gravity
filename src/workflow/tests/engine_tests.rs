@@ -133,7 +133,7 @@ fn schedule_triggers_need_a_positive_interval() {
 
 fn holds(kind: &str, config: &[(&str, &str)], status: &str) -> bool {
     let server = server_with_status(1, status);
-    check_condition(&condition(kind, config), &server, &state(None), 0).unwrap()
+    check_condition(&condition(kind, config), 1, &server, &state(None), 0).unwrap()
 }
 
 #[test]
@@ -715,4 +715,60 @@ async fn the_engine_idles_until_the_daemon_is_enrolled() {
         .unwrap()
         .unwrap();
     assert!(console(&registry, server.id).is_empty());
+}
+
+#[tokio::test]
+async fn cooldown_conditions_hold_back_repeat_runs() {
+    let (_dir, registry) = support::registry();
+    let server = server_with_status(300_040, "running");
+    registry.upsert_server(&server).unwrap();
+    let workflow = workflow(
+        40,
+        vec![
+            trigger("startup", &[]),
+            condition("cooldown", &[("minutes", "10")]),
+            action("create_backup", &[]),
+        ],
+    );
+    let runs = || {
+        console(&registry, server.id)
+            .iter()
+            .filter(|line| line.contains("triggered"))
+            .count()
+    };
+
+    // The first start runs the workflow.
+    let mut state = state(Some("starting"));
+    evaluate(&registry, &server, &workflow, &mut state).await;
+    assert_eq!(runs(), 1);
+
+    // The server restarts right away: still cooling down.
+    state.last_server_status = Some("offline".to_string());
+    evaluate(&registry, &server, &workflow, &mut state).await;
+    assert_eq!(runs(), 1);
+
+    // Ten minutes after the last run it may run again.
+    let last = state.cooldowns[&40];
+    state.cooldowns.insert(40, last - 600);
+    state.last_server_status = Some("offline".to_string());
+    evaluate(&registry, &server, &workflow, &mut state).await;
+    assert_eq!(runs(), 2);
+}
+
+#[test]
+fn cooldowns_count_from_the_last_run_of_that_workflow() {
+    let server = support::server(1);
+    let cooldown = condition("cooldown", &[("minutes", "2")]);
+    let mut state = state(None);
+
+    assert!(check_condition(&cooldown, 7, &server, &state, 1_000).unwrap());
+    state.cooldowns.insert(7, 1_000);
+    assert!(!check_condition(&cooldown, 7, &server, &state, 1_000).unwrap());
+    assert!(!check_condition(&cooldown, 7, &server, &state, 1_119).unwrap());
+    assert!(check_condition(&cooldown, 7, &server, &state, 1_120).unwrap());
+    // Another workflow's runs do not count.
+    assert!(check_condition(&cooldown, 8, &server, &state, 1_000).unwrap());
+    // A malformed duration means no cooldown.
+    let malformed = condition("cooldown", &[("minutes", "soon")]);
+    assert!(check_condition(&malformed, 7, &server, &state, 1_000).unwrap());
 }

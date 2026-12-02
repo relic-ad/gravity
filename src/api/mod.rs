@@ -3195,6 +3195,9 @@ mod tests {
 
         // Invalid Bearer token + oversized body (> MAX_API_JSON_BODY_BYTES) must fail with 401
         // before Json<T> buffers or checks the body limit (which would otherwise return 413).
+        // The server answers before reading the body, so the client may see
+        // the connection reset or closed while it is still writing the body.
+        // That is also a rejection without buffering; a 413 is not.
         let oversized_body = vec![b' '; MAX_API_JSON_BODY_BYTES + 1024];
         let invalid_auth = client
             .post(&sync_url)
@@ -3202,9 +3205,15 @@ mod tests {
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(oversized_body)
             .send()
-            .await
-            .unwrap();
-        assert_eq!(invalid_auth.status(), StatusCode::UNAUTHORIZED);
+            .await;
+        match invalid_auth {
+            Ok(response) => assert_eq!(response.status(), StatusCode::UNAUTHORIZED),
+            // hyper reports a reset or broken pipe while sending as BodyWrite.
+            Err(error) => assert!(
+                error.is_request() && format!("{error:?}").contains("BodyWrite"),
+                "unexpected error: {error:?}"
+            ),
+        }
 
         // Declared 1.1 GB Content-Length with invalid token must immediately reject with 401
         // without waiting for or buffering the body.

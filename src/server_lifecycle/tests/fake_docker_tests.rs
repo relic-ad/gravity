@@ -640,3 +640,33 @@ async fn running_container_listing_uses_one_docker_ps() {
     assert_eq!(error.to_string(), "docker ps failed: daemon down");
     global.off("ps");
 }
+
+#[tokio::test]
+async fn stderr_written_after_stdout_closes_is_still_logged() {
+    let (_directory, registry) = support::registry();
+    let volume = fresh_volume(200_131);
+    reset_install_log(&volume).unwrap();
+    let docker = fake_docker(200_131);
+    // Like an install script whose last words go to stderr after its stdout
+    // is already closed.
+    docker.on(
+        "run",
+        "echo step; exec 1>&-; sleep 0.3; echo 'fatal: checksum mismatch' >&2; exit 1",
+    );
+
+    let mut command = docker_command();
+    command.args(["run", "skyport-install-200131"]);
+    let status = run_streaming_command(command, &registry, 200_131, "install", &CancellationToken::new(), Some(&volume))
+        .await
+        .unwrap();
+
+    assert_eq!(status.code(), Some(1));
+    assert!(console_contains(&registry, 200_131, "step"));
+    assert!(
+        console_contains(&registry, 200_131, "fatal: checksum mismatch"),
+        "{:?}",
+        support::console(&registry, 200_131)
+    );
+    let log = std::fs::read_to_string(volume.join("install.log")).unwrap();
+    assert!(log.contains("[install] fatal: checksum mismatch"), "{log}");
+}

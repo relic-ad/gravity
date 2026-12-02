@@ -1923,15 +1923,18 @@ async fn run_streaming_command(
     let stderr = child.stderr.take().context("missing child stderr")?;
     let mut stdout_lines = BoundedLines::new(stdout);
     let mut stderr_lines = BoundedLines::new(stderr);
+    let mut stdout_open = true;
     let mut stderr_open = true;
 
-    loop {
+    // Read until both streams end: a command may close one stream and keep
+    // writing to the other (e.g. a final error on stderr).
+    while stdout_open || stderr_open {
         select! {
             _ = cancellation.cancelled() => {
                 let _ = child.kill().await;
                 return child.wait().await.context("failed to stop docker command");
             }
-            line = stdout_lines.next_line() => {
+            line = stdout_lines.next_line(), if stdout_open => {
                 match tolerate_invalid_utf8(line).context("failed to read command stdout")? {
                     Some(line) => {
                         registry.append_console_message(server_id, source, &line)?;
@@ -1939,7 +1942,7 @@ async fn run_streaming_command(
                             append_install_log(volume_path, source, &line)?;
                         }
                     }
-                    None => break,
+                    None => stdout_open = false,
                 }
             }
             line = stderr_lines.next_line(), if stderr_open => {

@@ -501,7 +501,7 @@ pub async fn sync_server_firewall(server: &ManagedServerRecord) {
         return;
     }
 
-    if !cfg!(target_os = "linux") {
+    if !firewall_supported() {
         warn!(
             server_id = server.id,
             rule_count = server.firewall_rules.len(),
@@ -551,7 +551,7 @@ pub async fn sync_server_firewall(server: &ManagedServerRecord) {
 
 /// Removes any per-server firewall chains and `DOCKER-USER` jumps for `server_id`.
 pub async fn cleanup_server_firewall(server_id: u64) {
-    if !cfg!(target_os = "linux") {
+    if !firewall_supported() {
         return;
     }
 
@@ -751,8 +751,44 @@ async fn execute_firewall_ops(server_id: u64, family: IpFamily, ops: &[FirewallO
     all_ok
 }
 
+/// Whether this host enforces firewall rules (iptables is Linux-only). Tests
+/// run the Linux code paths against a fake `iptables`.
+#[cfg(not(test))]
+fn firewall_supported() -> bool {
+    cfg!(target_os = "linux")
+}
+
+#[cfg(test)]
+fn firewall_supported() -> bool {
+    true
+}
+
+#[cfg(not(test))]
+fn xtables_command(family: IpFamily) -> std::io::Result<Command> {
+    Ok(Command::new(family.binary()))
+}
+
+/// In tests, `iptables`/`ip6tables` is the script in [`tests::FAKE_XTABLES`]
+/// (called with the binary name first); outside such a scope it is missing,
+/// as on a host without iptables.
+#[cfg(test)]
+fn xtables_command(family: IpFamily) -> std::io::Result<Command> {
+    tests::FAKE_XTABLES
+        .try_with(|script| {
+            let mut command = Command::new("/bin/sh");
+            command.arg(script).arg(family.binary());
+            command
+        })
+        .map_err(|_| {
+            std::io::Error::new(
+                ErrorKind::NotFound,
+                format!("{} is not installed", family.binary()),
+            )
+        })
+}
+
 async fn run_xtables(family: IpFamily, args: &[String]) -> std::io::Result<std::process::Output> {
-    let mut command = Command::new(family.binary());
+    let mut command = xtables_command(family)?;
     command.kill_on_drop(true);
     command.arg("-w").arg(IPTABLES_LOCK_WAIT_SECS);
     command.args(args);
@@ -786,6 +822,13 @@ fn is_missing_chain_or_rule_error(stderr: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod xtables_tests;
+
+    tokio::task_local! {
+        /// The fake iptables script used by firewall commands in this task.
+        pub(super) static FAKE_XTABLES: std::path::PathBuf;
+    }
 
     fn sample_rule(
         direction: &str,

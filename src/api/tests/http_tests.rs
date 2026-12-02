@@ -375,14 +375,18 @@ async fn uploads_stream_into_place_and_respect_overwrite_and_the_quota() {
     assert_eq!(std::fs::read_to_string(volume.join("a.txt")).unwrap(), "again");
 
     // Larger than the 1 MiB disk limit: refused from the declared length.
-    // (The daemon may answer and close before the body is sent.)
-    if let Ok(response) = upload("big.bin", "", vec![0; 2 * 1024 * 1024]).await {
-        let too_big = respond(response).await;
-        assert_message(&too_big, HttpStatus::PAYLOAD_TOO_LARGE, QUOTA_EXCEEDED_MESSAGE);
+    // The daemon may answer and close before the whole body is sent, so the
+    // client can also see the write fail; either way nothing is stored.
+    for size in [2 * 1024 * 1024, 1024 * 1024 + 1] {
+        match upload("big.bin", "", vec![0; size]).await {
+            Ok(response) => {
+                let too_big = respond(response).await;
+                assert_message(&too_big, HttpStatus::PAYLOAD_TOO_LARGE, QUOTA_EXCEEDED_MESSAGE);
+            }
+            Err(error) => assert!(error.is_request(), "{size} bytes: {error:?}"),
+        }
+        assert!(!volume.join("big.bin").exists());
     }
-    let too_big = respond(upload("big.bin", "", vec![0; 1024 * 1024 + 1]).await.unwrap()).await;
-    assert_message(&too_big, HttpStatus::PAYLOAD_TOO_LARGE, QUOTA_EXCEEDED_MESSAGE);
-    assert!(!volume.join("big.bin").exists());
 
     let bad_target = respond(upload("../x", "", b"x".to_vec()).await.unwrap()).await;
     assert_eq!(bad_target.0, HttpStatus::UNPROCESSABLE_ENTITY);

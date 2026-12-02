@@ -1245,6 +1245,8 @@ mod tests {
 
     use super::*;
 
+    mod ssh_tests;
+
     fn test_session(root: &Path) -> SftpSession {
         SftpSession {
             config: DaemonConfig::load().unwrap(),

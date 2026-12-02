@@ -2380,6 +2380,7 @@ fn error_response(status: StatusCode, message: String) -> (StatusCode, Json<ApiE
 #[cfg(test)]
 mod tests {
     mod docker_tests;
+    mod http_tests;
 
     use axum::body::Body;
     use serde_json::json;

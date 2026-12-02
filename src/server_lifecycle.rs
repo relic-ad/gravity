@@ -2993,4 +2993,144 @@ mod tests {
             let _ = std::fs::remove_dir_all(crate::config::managed_server_volume_path(id).unwrap());
         }
     }
+
+    fn test_lifecycle_config(node_id: Option<u64>) -> DaemonConfig {
+        DaemonConfig {
+            daemon: crate::config::DaemonSection {
+                name: "skyportd".to_string(),
+                uuid: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+                tick_interval: Duration::from_secs(30),
+                shutdown_timeout: Duration::from_secs(30),
+                allow_private_webhooks: false,
+            },
+            panel: crate::config::PanelSection {
+                url: "http://localhost".to_string(),
+                configuration_token: None,
+                daemon_secret: None,
+                daemon_callback_token: None,
+                node_id,
+            },
+            logging: crate::config::LoggingSection {
+                level: "info".to_string(),
+                format: crate::config::LogFormat::Pretty,
+            },
+            runtime: crate::config::RuntimeSection { worker_threads: 1 },
+            node: None,
+            docker: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn should_reconcile_and_reconcile_server_skip_servers_with_active_transfer() {
+        let tempdir = tempdir().unwrap();
+        let registry = ServerRegistry::new(tempdir.path().join("registry.db"));
+        registry.initialize().unwrap();
+        let config = test_lifecycle_config(Some(1));
+
+        for (idx, status) in ["running", "starting"].iter().enumerate() {
+            let server_id = 991_001 + idx as u64;
+            let mut server = sample_server();
+            server.id = server_id;
+            server.node_id = 1;
+            server.status = (*status).to_string();
+            registry.upsert_server(&server).unwrap();
+
+            assert!(should_reconcile(&server, &config).await);
+
+            let _guard = crate::api::register_test_active_transfer(server_id, 880_000 + server_id);
+            assert!(
+                !should_reconcile(&server, &config).await,
+                "should_reconcile must return false for {status} server during active transfer"
+            );
+
+            reconcile_server(
+                registry.clone(),
+                server.clone(),
+                config.clone(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("reconcile_server must skip without invoking docker when transfer is active");
+
+            assert_eq!(
+                registry.get_server_status(server_id).unwrap().as_deref(),
+                Some(*status)
+            );
+            assert!(
+                registry.recent_console_messages(server_id, 50).unwrap().is_empty(),
+                "skipped reconciliation must not append console messages"
+            );
+
+            drop(_guard);
+            assert!(should_reconcile(&server, &config).await);
+        }
+
+        // Mismatched node_id also skips reconciliation.
+        let mut wrong_node_server = sample_server();
+        wrong_node_server.id = 991_010;
+        wrong_node_server.node_id = 2;
+        wrong_node_server.status = "running".to_string();
+        assert!(!should_reconcile(&wrong_node_server, &config).await);
+    }
+
+    #[test]
+    fn is_server_transferring_detects_transferring_status_and_active_transfer() {
+        let tempdir = tempdir().unwrap();
+        let registry = ServerRegistry::new(tempdir.path().join("registry.db"));
+        registry.initialize().unwrap();
+
+        let server_id = 991_003;
+        let mut server = sample_server();
+        server.id = server_id;
+        server.status = "running".to_string();
+        registry.upsert_server(&server).unwrap();
+
+        assert!(!is_server_transferring(&registry, server_id).unwrap());
+
+        // Status == "transferring" in registry without an entry in TransferManager.
+        registry
+            .set_server_runtime(server_id, "transferring", None, None)
+            .unwrap();
+        assert!(is_server_transferring(&registry, server_id).unwrap());
+
+        // Status == "running" in registry WITH an active transfer in TransferManager.
+        registry
+            .set_server_runtime(server_id, "running", None, None)
+            .unwrap();
+        assert!(!is_server_transferring(&registry, server_id).unwrap());
+
+        let guard = crate::api::register_test_active_transfer(server_id, 880_003);
+        assert!(is_server_transferring(&registry, server_id).unwrap());
+
+        drop(guard);
+        assert!(!is_server_transferring(&registry, server_id).unwrap());
+    }
+
+    #[tokio::test]
+    async fn boot_server_skips_when_server_is_transferring() {
+        let tempdir = tempdir().unwrap();
+        let registry = ServerRegistry::new(tempdir.path().join("registry.db"));
+        registry.initialize().unwrap();
+        let config = test_lifecycle_config(Some(1));
+
+        let server_id = 991_004;
+        let mut server = sample_server();
+        server.id = server_id;
+        server.status = "transferring".to_string();
+        registry.upsert_server(&server).unwrap();
+
+        boot_server(&registry, &mut server, &config, &CancellationToken::new())
+            .await
+            .expect("boot_server must return early when status is transferring");
+        assert!(registry.recent_console_messages(server_id, 50).unwrap().is_empty());
+
+        server.status = "offline".to_string();
+        registry.upsert_server(&server).unwrap();
+        let _guard = crate::api::register_test_active_transfer(server_id, 880_004);
+
+        boot_server(&registry, &mut server, &config, &CancellationToken::new())
+            .await
+            .expect("boot_server must return early when active transfer exists");
+        assert!(registry.recent_console_messages(server_id, 50).unwrap().is_empty());
+    }
 }

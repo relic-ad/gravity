@@ -1524,4 +1524,257 @@ mod tests {
         assert!(volumes.join("10").is_dir(), "nothing is moved when the trash is unsafe");
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
     }
+
+    #[test]
+    fn move_entry_exdev_safe_moves_nested_files_empty_dirs_and_symlinks_on_same_fs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        std::fs::write(outside.path().join("keep.txt"), "host-keep").unwrap();
+
+        let src_base = root.path().join("src");
+        let dst_base = root.path().join("dst");
+        std::fs::create_dir_all(src_base.join("payload/a/b")).unwrap();
+        std::fs::create_dir_all(src_base.join("payload/empty_dir")).unwrap();
+        std::fs::create_dir_all(&dst_base).unwrap();
+
+        std::fs::write(src_base.join("payload/a/b/file.txt"), "nested-payload").unwrap();
+        std::fs::set_permissions(
+            src_base.join("payload/a/b/file.txt"),
+            std::fs::Permissions::from_mode(0o640),
+        )
+        .unwrap();
+        symlink(Path::new("../outside"), src_base.join("payload/rel_link")).unwrap();
+        symlink(Path::new("no_such_target"), src_base.join("payload/dangling_link")).unwrap();
+        symlink(outside.path(), src_base.join("payload/ext_dir_link")).unwrap();
+
+        // Single file and symlink moves as well as nested directory move.
+        std::fs::write(src_base.join("single.txt"), "solo").unwrap();
+        symlink(Path::new("target-a"), src_base.join("solo_link")).unwrap();
+
+        let src_dir = Dir::open(&src_base).unwrap();
+        let dst_dir = Dir::open(&dst_base).unwrap();
+
+        src_dir
+            .move_entry_exdev_safe(OsStr::new("payload"), &dst_dir, OsStr::new("moved"))
+            .unwrap();
+        src_dir
+            .move_entry_exdev_safe(OsStr::new("single.txt"), &dst_dir, OsStr::new("single.txt"))
+            .unwrap();
+        src_dir
+            .move_entry_exdev_safe(OsStr::new("solo_link"), &dst_dir, OsStr::new("solo_link"))
+            .unwrap();
+
+        assert!(src_dir.try_stat(OsStr::new("payload")).unwrap().is_none());
+        assert!(src_dir.try_stat(OsStr::new("single.txt")).unwrap().is_none());
+        assert!(src_dir.try_stat(OsStr::new("solo_link")).unwrap().is_none());
+
+        assert_eq!(
+            std::fs::read_to_string(dst_base.join("moved/a/b/file.txt")).unwrap(),
+            "nested-payload"
+        );
+        assert_eq!(
+            std::fs::metadata(dst_base.join("moved/a/b/file.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
+        assert!(dst_base.join("moved/empty_dir").is_dir());
+        assert_eq!(
+            std::fs::read_dir(dst_base.join("moved/empty_dir")).unwrap().count(),
+            0
+        );
+        assert_eq!(
+            std::fs::read_link(dst_base.join("moved/rel_link")).unwrap(),
+            Path::new("../outside")
+        );
+        assert_eq!(
+            std::fs::read_link(dst_base.join("moved/dangling_link")).unwrap(),
+            Path::new("no_such_target")
+        );
+        assert_eq!(
+            std::fs::read_link(dst_base.join("moved/ext_dir_link")).unwrap(),
+            outside.path()
+        );
+        assert!(
+            dst_base
+                .join("moved/ext_dir_link")
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(dst_base.join("single.txt")).unwrap(), "solo");
+        assert_eq!(
+            std::fs::read_link(dst_base.join("solo_link")).unwrap(),
+            Path::new("target-a")
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("keep.txt")).unwrap(),
+            "host-keep"
+        );
+
+        // Must never overwrite an existing destination entry.
+        std::fs::write(src_base.join("clash.txt"), "new").unwrap();
+        std::fs::write(dst_base.join("clash.txt"), "existing").unwrap();
+        let err = src_dir
+            .move_entry_exdev_safe(OsStr::new("clash.txt"), &dst_dir, OsStr::new("clash.txt"))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read_to_string(dst_base.join("clash.txt")).unwrap(),
+            "existing"
+        );
+    }
+
+    #[test]
+    fn copy_tree_preserving_symlinks_preserves_modes_nested_trees_and_enforces_max_depth() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let src_dir = tempdir().unwrap();
+        let dst_dir = tempdir().unwrap();
+
+        let tree = src_dir.path().join("tree");
+        std::fs::create_dir_all(tree.join("nested/empty_sub")).unwrap();
+        std::fs::write(tree.join("nested/exec.sh"), "#!/bin/sh\n").unwrap();
+        std::fs::write(tree.join("nested/secret.key"), "k").unwrap();
+        symlink(Path::new("../nowhere"), tree.join("nested/dangling")).unwrap();
+        symlink(Path::new("secret.key"), tree.join("nested/rel")).unwrap();
+
+        std::fs::set_permissions(tree.join("nested/exec.sh"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        std::fs::set_permissions(
+            tree.join("nested/secret.key"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            tree.join("nested/empty_sub"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        std::fs::set_permissions(tree.join("nested"), std::fs::Permissions::from_mode(0o750))
+            .unwrap();
+        std::fs::set_permissions(&tree, std::fs::Permissions::from_mode(0o710)).unwrap();
+
+        let src_root = Dir::open(src_dir.path()).unwrap();
+        let dst_root = Dir::open(dst_dir.path()).unwrap();
+
+        src_root
+            .copy_tree_preserving_symlinks(OsStr::new("tree"), &dst_root, OsStr::new("tree"), 0)
+            .unwrap();
+
+        assert_eq!(
+            std::fs::metadata(dst_dir.path().join("tree")).unwrap().permissions().mode() & 0o777,
+            0o710
+        );
+        assert_eq!(
+            std::fs::metadata(dst_dir.path().join("tree/nested"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o750
+        );
+        assert_eq!(
+            std::fs::metadata(dst_dir.path().join("tree/nested/empty_sub"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(dst_dir.path().join("tree/nested/exec.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::metadata(dst_dir.path().join("tree/nested/secret.key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::read_link(dst_dir.path().join("tree/nested/dangling")).unwrap(),
+            Path::new("../nowhere")
+        );
+        assert_eq!(
+            std::fs::read_link(dst_dir.path().join("tree/nested/rel")).unwrap(),
+            Path::new("secret.key")
+        );
+
+        // Passing depth > MAX_TREE_DEPTH rejects immediately before creating destination.
+        let err = src_root
+            .copy_tree_preserving_symlinks(
+                OsStr::new("tree"),
+                &dst_root,
+                OsStr::new("too_deep_immediate"),
+                MAX_TREE_DEPTH + 1,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!dst_dir.path().join("too_deep_immediate").exists());
+
+        // Real deep tree exceeding MAX_TREE_DEPTH starting from depth 0 fails cleanly.
+        let deep_base = tempdir().unwrap();
+        let deep_dst = tempdir().unwrap();
+        let deep_src_root = Dir::open(deep_base.path()).unwrap();
+        let deep_dst_root = Dir::open(deep_dst.path()).unwrap();
+        deep_src_root.create_dir(OsStr::new("deep"), 0o755).unwrap();
+        let mut cursor = deep_src_root.open_dir(OsStr::new("deep")).unwrap();
+        for _ in 0..=MAX_TREE_DEPTH {
+            cursor.create_dir(OsStr::new("d"), 0o755).unwrap();
+            cursor = cursor.open_dir(OsStr::new("d")).unwrap();
+        }
+        let err = deep_src_root
+            .copy_tree_preserving_symlinks(OsStr::new("deep"), &deep_dst_root, OsStr::new("deep"), 0)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("too deep"));
+    }
+
+    #[test]
+    fn remove_dir_tree_is_idempotent_on_missing_paths_and_unlinks_symlinked_roots() {
+        let root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        std::fs::write(outside.path().join("keep.txt"), "protected").unwrap();
+
+        // Missing entry under existing parent.
+        remove_dir_tree(&root.path().join("missing")).unwrap();
+        // Missing parent directory as well.
+        remove_dir_tree(&root.path().join("missing_parent/missing_child")).unwrap();
+
+        // Removing an existing tree twice is idempotent.
+        let tree = root.path().join("volume");
+        std::fs::create_dir_all(tree.join("sub")).unwrap();
+        std::fs::write(tree.join("sub/data.txt"), "x").unwrap();
+        remove_dir_tree(&tree).unwrap();
+        assert!(!tree.exists());
+        remove_dir_tree(&tree).unwrap();
+
+        // Symlinked root is unlinked without touching the target directory's contents.
+        let symlink_root = root.path().join("symlink_root");
+        symlink(outside.path(), &symlink_root).unwrap();
+        remove_dir_tree(&symlink_root).unwrap();
+        assert!(std::fs::symlink_metadata(&symlink_root).is_err());
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("keep.txt")).unwrap(),
+            "protected"
+        );
+
+        // Dangling symlink root is also unlinked cleanly.
+        let dangling_root = root.path().join("dangling_root");
+        symlink(Path::new("/nonexistent/target"), &dangling_root).unwrap();
+        remove_dir_tree(&dangling_root).unwrap();
+        assert!(std::fs::symlink_metadata(&dangling_root).is_err());
+    }
 }

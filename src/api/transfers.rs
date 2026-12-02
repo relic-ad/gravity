@@ -701,6 +701,26 @@ pub fn has_active_transfer(server_id: u64) -> bool {
     TransferManager::shared().has_active_server_transfer(server_id)
 }
 
+#[cfg(test)]
+pub(crate) struct ActiveTransferGuard {
+    transfer_id: u64,
+}
+
+#[cfg(test)]
+impl Drop for ActiveTransferGuard {
+    fn drop(&mut self) {
+        TransferManager::shared().remove_outbound(self.transfer_id);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn register_test_active_transfer(server_id: u64, transfer_id: u64) -> ActiveTransferGuard {
+    TransferManager::shared()
+        .begin_outbound_archive(server_id, transfer_id)
+        .expect("register test active transfer");
+    ActiveTransferGuard { transfer_id }
+}
+
 /// Removes orphaned transfer archives, temporary archive files, and stale
 /// staging directories left behind by a previous daemon crash or restart.
 pub fn cleanup_orphaned_transfers() {
@@ -2675,8 +2695,10 @@ struct CancellableReader<'a, R> {
 impl<R: Read> Read for CancellableReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.cancel_token.is_cancelled() {
+            // Must not be ErrorKind::Interrupted because std::io::copy inside
+            // tar::Builder::append_data retries Interrupted in an infinite loop.
             return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
+                io::ErrorKind::Other,
                 "Transfer was cancelled.",
             ));
         }
@@ -5586,5 +5608,2541 @@ mod tests {
             b"existing-data"
         );
         assert!(!volume_path.join("new.txt").exists());
+    }
+
+    #[test]
+    fn create_transfer_archive_handles_missing_and_empty_volume_dirs() {
+        let root = tempdir().unwrap();
+        let transfers_dir = root.path().join("transfers");
+        let cancel = CancellationToken::new();
+
+        // Missing volume directory.
+        let missing_volume = root.path().join("volumes/missing");
+        let (missing_archive, missing_size, missing_sha) =
+            create_test_archive(&missing_volume, &transfers_dir, 101, &cancel).unwrap();
+        assert!(missing_archive.exists());
+        assert_eq!(std::fs::metadata(&missing_archive).unwrap().len(), missing_size);
+        assert!(missing_size > 0);
+        assert_eq!(missing_sha.len(), 64);
+        assert_eq!(
+            hex_encode(&sha256_bytes(&std::fs::read(&missing_archive).unwrap())),
+            missing_sha
+        );
+        {
+            let file = std::fs::File::open(&missing_archive).unwrap();
+            let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
+            assert_eq!(archive.entries().unwrap().count(), 0);
+        }
+
+        // Empty existing volume directory.
+        let empty_volume = root.path().join("volumes/empty");
+        std::fs::create_dir_all(&empty_volume).unwrap();
+        let progress = ProgressCounter::default();
+        let (empty_archive, empty_size, empty_sha) = create_transfer_archive(
+            &empty_volume,
+            &transfers_dir,
+            102,
+            &cancel,
+            Some(&progress),
+        )
+        .unwrap();
+        assert!(empty_archive.exists());
+        assert_eq!(std::fs::metadata(&empty_archive).unwrap().len(), empty_size);
+        assert_eq!(
+            hex_encode(&sha256_bytes(&std::fs::read(&empty_archive).unwrap())),
+            empty_sha
+        );
+        assert_eq!(progress.snapshot(), (0, 0));
+        {
+            let file = std::fs::File::open(&empty_archive).unwrap();
+            let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
+            assert_eq!(archive.entries().unwrap().count(), 0);
+        }
+
+        let mut names: Vec<String> = std::fs::read_dir(&transfers_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["transfer-101.tar.gz", "transfer-102.tar.gz"]);
+    }
+
+    #[test]
+    fn create_transfer_archive_preserves_modes_nested_and_empty_subdirectories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempdir().unwrap();
+        let volume = root.path().join("volumes/103");
+        let transfers_dir = root.path().join("transfers");
+
+        std::fs::create_dir_all(volume.join("empty_dir")).unwrap();
+        std::fs::create_dir_all(volume.join("nested/sub/empty_leaf")).unwrap();
+        std::fs::write(volume.join("nested/sub/run.sh"), b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(volume.join("nested/secret.env"), b"SECRET=1\n").unwrap();
+
+        std::fs::set_permissions(volume.join("nested/sub/run.sh"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        std::fs::set_permissions(volume.join("nested/secret.env"), std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        std::fs::set_permissions(volume.join("empty_dir"), std::fs::Permissions::from_mode(0o750))
+            .unwrap();
+        std::fs::set_permissions(
+            volume.join("nested/sub/empty_leaf"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        std::fs::set_permissions(volume.join("nested/sub"), std::fs::Permissions::from_mode(0o710))
+            .unwrap();
+        std::fs::set_permissions(volume.join("nested"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        let progress = ProgressCounter::default();
+        let (archive_path, _, _) = create_transfer_archive(
+            &volume,
+            &transfers_dir,
+            103,
+            &CancellationToken::new(),
+            Some(&progress),
+        )
+        .unwrap();
+
+        let expected_bytes = (b"#!/bin/sh\nexit 0\n".len() + b"SECRET=1\n".len()) as u64;
+        assert_eq!(progress.snapshot(), (expected_bytes, expected_bytes));
+
+        let file = std::fs::File::open(&archive_path).unwrap();
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
+        let mut dirs: BTreeMap<String, u32> = BTreeMap::new();
+        let mut files: BTreeMap<String, (u32, Vec<u8>)> = BTreeMap::new();
+
+        for entry in archive.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let path = entry
+                .path()
+                .unwrap()
+                .to_string_lossy()
+                .trim_end_matches('/')
+                .to_string();
+            let mode = entry.header().mode().unwrap() & 0o777;
+            if entry.header().entry_type().is_dir() {
+                dirs.insert(path, mode);
+            } else if entry.header().entry_type().is_file() {
+                let mut content = Vec::new();
+                entry.read_to_end(&mut content).unwrap();
+                files.insert(path, (mode, content));
+            }
+        }
+
+        assert_eq!(dirs.get("empty_dir"), Some(&0o750));
+        assert_eq!(dirs.get("nested"), Some(&0o755));
+        assert_eq!(dirs.get("nested/sub"), Some(&0o710));
+        assert_eq!(dirs.get("nested/sub/empty_leaf"), Some(&0o700));
+        assert_eq!(
+            files.get("nested/sub/run.sh"),
+            Some(&(0o755, b"#!/bin/sh\nexit 0\n".to_vec()))
+        );
+        assert_eq!(
+            files.get("nested/secret.env"),
+            Some(&(0o600, b"SECRET=1\n".to_vec()))
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_archive_action_rejects_concurrent_archive_with_conflict() {
+        let root = tempdir().unwrap();
+        let panel_app = Router::new().route(
+            "/api/daemon/servers/{server_id}/runtime",
+            post(|| async { AxumJson(json!({ "ok": true })) }),
+        );
+        let panel_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let panel_addr = panel_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(panel_listener, panel_app).await.unwrap();
+        });
+
+        let uuid = "550e8400-e29b-41d4-a716-446655440081";
+        let config = test_config(1, uuid, &format!("http://{panel_addr}"));
+        let (addr, registry, transfers) = spawn_daemon_router(root.path(), config).await;
+
+        registry
+            .upsert_server(&test_server_record(55, 1, 1024, "offline"))
+            .unwrap();
+        let vol = root.path().join("volumes/55");
+        std::fs::create_dir_all(&vol).unwrap();
+        std::fs::write(vol.join("world.dat"), b"hello").unwrap();
+
+        let client = reqwest::Client::new();
+        let first = client
+            .post(format!("http://{addr}/api/daemon/servers/55/transfer"))
+            .bearer_auth("callback-token-1")
+            .json(&json!({
+                "action": "archive",
+                "transfer_id": 1001,
+                "panel_version": "1.0.0-alpha2",
+                "protocol_version": PROTOCOL_VERSION,
+                "uuid": uuid,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+
+        let second = client
+            .post(format!("http://{addr}/api/daemon/servers/55/transfer"))
+            .bearer_auth("callback-token-1")
+            .json(&json!({
+                "action": "archive",
+                "transfer_id": 1002,
+                "panel_version": "1.0.0-alpha2",
+                "protocol_version": PROTOCOL_VERSION,
+                "uuid": uuid,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::CONFLICT);
+        let body: Value = second.json().await.unwrap();
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap()
+                .contains("already in progress"),
+            "unexpected conflict message: {body}"
+        );
+        assert!(transfers.has_active_server_transfer(55));
+        assert!(!transfers.has_active_server_transfer(56));
+
+        // Clean up outbound transfer cleanly.
+        let cancel = client
+            .post(format!("http://{addr}/api/daemon/servers/55/transfer"))
+            .bearer_auth("callback-token-1")
+            .json(&json!({
+                "action": "cancel",
+                "transfer_id": 1001,
+                "panel_version": "1.0.0-alpha2",
+                "protocol_version": PROTOCOL_VERSION,
+                "uuid": uuid,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cancel.status(), StatusCode::OK);
+        assert!(!transfers.has_active_server_transfer(55));
+    }
+
+    #[tokio::test]
+    async fn run_archive_task_cancelled_during_archive_cleans_up_and_skips_transferring_callback() {
+        let root = tempdir().unwrap();
+        let callbacks: Arc<AsyncMutex<Vec<Value>>> = Arc::new(AsyncMutex::new(Vec::new()));
+        let recorded = Arc::clone(&callbacks);
+
+        let panel_app = Router::new().route(
+            "/api/daemon/servers/{server_id}/runtime",
+            post(move |AxumJson(payload): AxumJson<Value>| {
+                let recorded = Arc::clone(&recorded);
+                async move {
+                    recorded.lock().await.push(payload);
+                    AxumJson(json!({ "ok": true }))
+                }
+            }),
+        );
+        let panel_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let panel_addr = panel_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(panel_listener, panel_app).await.unwrap();
+        });
+
+        let registry = ServerRegistry::new(root.path().join("registry.db"));
+        registry.initialize().unwrap();
+        let server = test_server_record(57, 1, 1024, "transferring");
+        registry.upsert_server(&server).unwrap();
+
+        let volume_path = root.path().join("volumes/57");
+        let transfers_dir = root.path().join("transfers");
+        std::fs::create_dir_all(&volume_path).unwrap();
+
+        // Write 16 MiB of incompressible data so archiving takes long enough to observe the temp file
+        // and cancel mid-stream deterministically.
+        let mut data = vec![0_u8; 16 * 1024 * 1024];
+        let mut rng: u64 = 0x517c_c1b7_2722_0a95;
+        for byte in &mut data {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            *byte = (rng >> 24) as u8;
+        }
+        std::fs::write(volume_path.join("world.bin"), &data).unwrap();
+
+        let transfers = TransferManager::with_root(root.path().to_path_buf());
+        let cancel_token = transfers.begin_outbound_archive(57, 1057).unwrap();
+        let config = test_config(
+            1,
+            "550e8400-e29b-41d4-a716-446655440082",
+            &format!("http://{panel_addr}"),
+        );
+
+        let params = ArchiveTaskParams {
+            registry: registry.clone(),
+            transfers: transfers.clone(),
+            config,
+            server,
+            previous_status: "offline".to_string(),
+            transfer_id: 1057,
+            volume_path,
+            transfers_dir: transfers_dir.clone(),
+            cancel_token: cancel_token.clone(),
+        };
+
+        let task = tokio::spawn(run_archive_task(params));
+
+        // Wait until create_transfer_archive has created the temp archive file, then cancel.
+        let mut saw_temp = false;
+        for _ in 0..5000 {
+            if let Ok(entries) = std::fs::read_dir(&transfers_dir) {
+                if entries
+                    .flatten()
+                    .any(|e| e.file_name().to_string_lossy().starts_with(".tmp-transfer-1057-"))
+                {
+                    saw_temp = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_micros(200)).await;
+        }
+        assert!(saw_temp, "expected temp archive file to appear before cancellation");
+        cancel_token.cancel();
+
+        let task_result = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("cancelled archive task must finish promptly")
+            .expect("archive task must not panic");
+        assert!(task_result.is_ok());
+
+        assert_eq!(
+            std::fs::read_dir(&transfers_dir).unwrap().count(),
+            0,
+            "cancelled archive task must leave no temp or final archive files"
+        );
+        assert_eq!(
+            registry.get_server_status(57).unwrap().as_deref(),
+            Some("offline")
+        );
+        assert!(!transfers.has_active_server_transfer(57));
+        assert!(!transfers.has_pending_server_transfer(57));
+
+        let sent = callbacks.lock().await;
+        assert!(
+            !sent
+                .iter()
+                .any(|cb| cb["transfer_status"] == "transferring" || cb["transfer_status"] == "failed"),
+            "cancelled archive task must not emit transferring or failed callback: {:?}",
+            *sent
+        );
+    }
+
+    #[test]
+    fn transfer_manager_tracks_active_and_pending_across_all_phases_and_cancellations() {
+        let root = tempdir().unwrap();
+        let manager = TransferManager::with_root(root.path().to_path_buf());
+
+        let make_incoming = |server_id: u64| IncomingTransfer {
+            server_id,
+            token_hash: sha256_bytes(b"secret-token-value"),
+            token_used: false,
+            expires_at: Instant::now() + Duration::from_secs(60),
+            expected_size: 100,
+            archive_sha256: "a".repeat(64),
+            server_record: test_server_record(server_id, 1, 1024, "offline"),
+            cancel_token: CancellationToken::new(),
+            in_flight: false,
+            registered_in_registry: false,
+            volume_path: root.path().join(format!("volumes/{server_id}")),
+            bytes_received: 0,
+            session: None,
+            token_ttl: Duration::from_secs(60),
+            phase: IncomingPhase::Receiving,
+            extract_progress: Arc::new(ProgressCounter::default()),
+        };
+
+        // Outbound phases: Archiving -> Ready -> Pushing -> cancelled.
+        assert!(!manager.has_active_server_transfer(10));
+        assert!(!manager.has_pending_server_transfer(10));
+
+        let outbound_cancel = manager.begin_outbound_archive(10, 1).unwrap();
+        assert!(manager.has_active_server_transfer(10));
+        assert!(manager.has_pending_server_transfer(10));
+        assert!(!manager.has_active_server_transfer(11));
+        assert!(!manager.has_pending_server_transfer(11));
+
+        assert!(manager.mark_outbound_ready(
+            1,
+            root.path().join("transfers/transfer-1.tar.gz"),
+            64,
+            "b".repeat(64),
+        ));
+        assert!(manager.has_active_server_transfer(10));
+        assert!(manager.has_pending_server_transfer(10));
+
+        manager.begin_outbound_push(10, 1).unwrap();
+        assert!(manager.has_active_server_transfer(10));
+        assert!(manager.has_pending_server_transfer(10));
+
+        outbound_cancel.cancel();
+        assert!(!manager.has_active_server_transfer(10));
+        assert!(!manager.has_pending_server_transfer(10));
+
+        manager.cancel(10, 1);
+        assert!(!manager.has_active_server_transfer(10));
+        assert!(!manager.has_pending_server_transfer(10));
+
+        // Incoming phases: Receiving (idle -> in_flight) -> Extracting -> Completed.
+        let token_hash = sha256_bytes(b"secret-token-value");
+        manager.register_incoming(2, make_incoming(20)).unwrap();
+        assert!(!manager.has_active_server_transfer(20));
+        assert!(manager.has_pending_server_transfer(20));
+
+        let claimed = manager
+            .authenticate_and_claim_incoming(
+                20,
+                2,
+                &token_hash,
+                Some(ChunkSpec {
+                    offset: 0,
+                    total_size: 100,
+                }),
+                Instant::now(),
+            )
+            .unwrap();
+        assert!(manager.has_active_server_transfer(20));
+        assert!(manager.has_pending_server_transfer(20));
+
+        assert!(manager
+            .begin_incoming_extraction(2, &claimed.cancel_token)
+            .is_some());
+        assert!(!manager.has_active_server_transfer(20));
+        assert!(manager.has_pending_server_transfer(20));
+
+        manager.complete_incoming_extraction(2);
+        assert!(!manager.has_active_server_transfer(20));
+        assert!(!manager.has_pending_server_transfer(20));
+
+        // IncomingPhase::Failed clears both active and pending.
+        manager.register_incoming(3, make_incoming(21)).unwrap();
+        manager
+            .authenticate_and_claim_incoming(21, 3, &token_hash, None, Instant::now())
+            .unwrap();
+        assert!(manager.has_active_server_transfer(21));
+        assert!(manager.has_pending_server_transfer(21));
+
+        manager.finish_incoming_failure(3, "checksum mismatch");
+        assert!(!manager.has_active_server_transfer(21));
+        assert!(!manager.has_pending_server_transfer(21));
+
+        // Cancelled incoming transfers (both in-flight and idle).
+        manager.register_incoming(4, make_incoming(22)).unwrap();
+        manager
+            .authenticate_and_claim_incoming(22, 4, &token_hash, None, Instant::now())
+            .unwrap();
+        assert!(manager.has_active_server_transfer(22));
+        manager.cancel(22, 4);
+        assert!(!manager.has_active_server_transfer(22));
+        assert!(!manager.has_pending_server_transfer(22));
+
+        let idle_incoming = make_incoming(23);
+        let idle_cancel = idle_incoming.cancel_token.clone();
+        manager.register_incoming(5, idle_incoming).unwrap();
+        assert!(manager.has_pending_server_transfer(23));
+        idle_cancel.cancel();
+        assert!(!manager.has_active_server_transfer(23));
+        assert!(!manager.has_pending_server_transfer(23));
+    }
+
+    async fn post_transfer_action(
+        client: &reqwest::Client,
+        addr: std::net::SocketAddr,
+        node_id: u64,
+        server_id: u64,
+        body: Value,
+    ) -> reqwest::Response {
+        client
+            .post(format!("http://{addr}/api/daemon/servers/{server_id}/transfer"))
+            .bearer_auth(format!("callback-token-{node_id}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    fn valid_transfer_token(prefix: &str) -> String {
+        format!("{prefix}_{}", "0123456789abcdef".repeat(3))
+    }
+
+    fn prepare_payload(
+        uuid: &str,
+        transfer_id: u64,
+        server_id: u64,
+        node_id: u64,
+        token: &str,
+        expected_size: u64,
+        archive_sha256: &str,
+    ) -> Value {
+        json!({
+            "action": "prepare",
+            "transfer_id": transfer_id,
+            "panel_version": "1.0.0-alpha2",
+            "protocol_version": PROTOCOL_VERSION,
+            "uuid": uuid,
+            "transfer_token": token,
+            "expected_size": expected_size,
+            "archive_sha256": archive_sha256,
+            "server": test_server_payload_json(server_id, node_id, 1024),
+        })
+    }
+
+    #[tokio::test]
+    async fn handle_prepare_action_validates_enrollment_ids_token_and_checksum() {
+        let client = reqwest::Client::new();
+        let valid_sha = "a".repeat(64);
+        let valid_tok = valid_transfer_token("prep");
+
+        // Unenrolled daemon (panel.node_id == None) -> 422.
+        let unenrolled_root = tempdir().unwrap();
+        let unenrolled_uuid = "550e8400-e29b-41d4-a716-446655440100";
+        let mut unenrolled_cfg = test_config(1, unenrolled_uuid, "http://127.0.0.1:9");
+        unenrolled_cfg.panel.node_id = None;
+        let (unenrolled_addr, _, _) =
+            spawn_daemon_router(unenrolled_root.path(), unenrolled_cfg).await;
+
+        let resp = post_transfer_action(
+            &client,
+            unenrolled_addr,
+            1,
+            10,
+            prepare_payload(unenrolled_uuid, 100, 10, 1, &valid_tok, 128, &valid_sha),
+        )
+        .await;
+        assert_eq!(resp.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = resp.json().await.unwrap();
+        assert!(body["message"].as_str().unwrap().contains("not enrolled"));
+
+        // Enrolled daemon on node 2.
+        let root = tempdir().unwrap();
+        let uuid = "550e8400-e29b-41d4-a716-446655440101";
+        let (addr, _, _) =
+            spawn_daemon_router(root.path(), test_config(2, uuid, "http://127.0.0.1:9")).await;
+
+        // Mismatched payload.server.id != server_id -> 422.
+        let resp = post_transfer_action(
+            &client,
+            addr,
+            2,
+            10,
+            prepare_payload(uuid, 101, 99, 2, &valid_tok, 128, &valid_sha),
+        )
+        .await;
+        assert_eq!(resp.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = resp.json().await.unwrap();
+        assert!(body["message"].as_str().unwrap().contains("does not match the request path"));
+
+        // Mismatched payload.server.node_id != configured_node_id -> 422.
+        let resp = post_transfer_action(
+            &client,
+            addr,
+            2,
+            10,
+            prepare_payload(uuid, 102, 10, 3, &valid_tok, 128, &valid_sha),
+        )
+        .await;
+        assert_eq!(resp.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = resp.json().await.unwrap();
+        assert!(body["message"].as_str().unwrap().contains("does not belong to this node"));
+
+        // Short / whitespace transfer_token (< 32 trimmed chars) -> 422.
+        for bad_token in ["short-token", "   short   ", &" ".repeat(40)] {
+            let resp = post_transfer_action(
+                &client,
+                addr,
+                2,
+                10,
+                prepare_payload(uuid, 103, 10, 2, bad_token, 128, &valid_sha),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+                "expected 422 for transfer_token {bad_token:?}"
+            );
+            let body: Value = resp.json().await.unwrap();
+            assert!(body["message"].as_str().unwrap().contains("transfer token"));
+        }
+
+        // Invalid archive_sha256 (wrong length or non-hex) -> 422.
+        let too_short = "a".repeat(63);
+        let too_long = "a".repeat(65);
+        let non_hex = "g".repeat(64);
+        for bad_sha in [too_short.as_str(), too_long.as_str(), non_hex.as_str(), ""] {
+            let resp = post_transfer_action(
+                &client,
+                addr,
+                2,
+                10,
+                prepare_payload(uuid, 104, 10, 2, &valid_tok, 128, bad_sha),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+                "expected 422 for archive_sha256 {bad_sha:?}"
+            );
+            let body: Value = resp.json().await.unwrap();
+            assert!(body["message"].as_str().unwrap().contains("SHA-256"));
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_prepare_action_enforces_volume_and_duplicate_conflicts_and_recovers_after_expiry_or_cancel() {
+        let root = tempdir().unwrap();
+        let uuid = "550e8400-e29b-41d4-a716-446655440102";
+        let (addr, _, transfers) =
+            spawn_daemon_router(root.path(), test_config(2, uuid, "http://127.0.0.1:9")).await;
+        let client = reqwest::Client::new();
+        let valid_sha = "b".repeat(64);
+
+        // Non-empty target volume directory -> 409 Conflict.
+        let nonempty_vol = root.path().join("volumes/11");
+        std::fs::create_dir_all(&nonempty_vol).unwrap();
+        std::fs::write(nonempty_vol.join("leftover.txt"), "data").unwrap();
+
+        let resp = post_transfer_action(
+            &client,
+            addr,
+            2,
+            11,
+            prepare_payload(uuid, 1000, 11, 2, &valid_transfer_token("vol"), 128, &valid_sha),
+        )
+        .await;
+        assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
+        let body: Value = resp.json().await.unwrap();
+        assert!(body["message"].as_str().unwrap().contains("not empty"));
+
+        // Empty target volume directory is allowed; duplicate active prepare -> 409 Conflict.
+        std::fs::create_dir_all(root.path().join("volumes/12")).unwrap();
+        let resp = post_transfer_action(
+            &client,
+            addr,
+            2,
+            12,
+            prepare_payload(uuid, 1001, 12, 2, &valid_transfer_token("dup1"), 128, &valid_sha),
+        )
+        .await;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        let dup_resp = post_transfer_action(
+            &client,
+            addr,
+            2,
+            12,
+            prepare_payload(uuid, 1002, 12, 2, &valid_transfer_token("dup2"), 128, &valid_sha),
+        )
+        .await;
+        assert_eq!(dup_resp.status(), reqwest::StatusCode::CONFLICT);
+        let body: Value = dup_resp.json().await.unwrap();
+        assert!(body["message"].as_str().unwrap().contains("already prepared"));
+
+        // Prepare succeeds again after previous prepare expired.
+        {
+            let mut state = transfers.lock();
+            state.incoming.get_mut(&1001).unwrap().expires_at =
+                Instant::now() - Duration::from_secs(1);
+        }
+        let after_expiry = post_transfer_action(
+            &client,
+            addr,
+            2,
+            12,
+            prepare_payload(uuid, 1003, 12, 2, &valid_transfer_token("exp"), 128, &valid_sha),
+        )
+        .await;
+        assert_eq!(after_expiry.status(), reqwest::StatusCode::OK);
+
+        // Prepare succeeds again after previous prepare was cancelled.
+        let cancel_resp = post_transfer_action(
+            &client,
+            addr,
+            2,
+            12,
+            json!({
+                "action": "cancel",
+                "transfer_id": 1003,
+                "panel_version": "1.0.0-alpha2",
+                "protocol_version": PROTOCOL_VERSION,
+                "uuid": uuid,
+            }),
+        )
+        .await;
+        assert_eq!(cancel_resp.status(), reqwest::StatusCode::OK);
+
+        let after_cancel = post_transfer_action(
+            &client,
+            addr,
+            2,
+            12,
+            prepare_payload(uuid, 1004, 12, 2, &valid_transfer_token("can"), 128, &valid_sha),
+        )
+        .await;
+        assert_eq!(after_cancel.status(), reqwest::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn handle_push_action_validates_server_protocol_url_token_and_outbound_state() {
+        let root = tempdir().unwrap();
+        let uuid = "550e8400-e29b-41d4-a716-446655440103";
+        let (addr, registry, transfers) =
+            spawn_daemon_router(root.path(), test_config(1, uuid, "http://127.0.0.1:9")).await;
+        let client = reqwest::Client::new();
+        let valid_url = "https://127.0.0.1:8443/api/daemon/servers/10/transfer/receive";
+        let valid_tok = valid_transfer_token("push");
+
+        let push_body = |transfer_id: u64, target_url: &str, token: &str, target_proto: u32| {
+            json!({
+                "action": "push",
+                "transfer_id": transfer_id,
+                "panel_version": "1.0.0-alpha2",
+                "protocol_version": PROTOCOL_VERSION,
+                "uuid": uuid,
+                "target_url": target_url,
+                "transfer_token": token,
+                "target_protocol_version": target_proto,
+            })
+        };
+
+        // Unknown server_id -> 404.
+        let resp = post_transfer_action(
+            &client,
+            addr,
+            1,
+            999,
+            push_body(2000, valid_url, &valid_tok, PROTOCOL_VERSION),
+        )
+        .await;
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+        registry
+            .upsert_server(&test_server_record(10, 1, 1024, "transferring"))
+            .unwrap();
+        registry
+            .upsert_server(&test_server_record(11, 1, 1024, "transferring"))
+            .unwrap();
+
+        // Mismatched target_protocol_version -> 422.
+        let resp = post_transfer_action(
+            &client,
+            addr,
+            1,
+            10,
+            push_body(2000, valid_url, &valid_tok, PROTOCOL_VERSION + 1),
+        )
+        .await;
+        assert_eq!(resp.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = resp.json().await.unwrap();
+        assert!(body["message"].as_str().unwrap().contains("protocol version"));
+
+        // Invalid target_url variants -> 422.
+        for bad_url in [
+            "ftp://127.0.0.1:8443/api/daemon/servers/10/transfer/receive",
+            "https://user:pass@127.0.0.1:8443/api/daemon/servers/10/transfer/receive",
+            "https://user@127.0.0.1:8443/api/daemon/servers/10/transfer/receive",
+            "https://127.0.0.1:8443/api/daemon/servers/10/transfer/receive#foo",
+            "/api/daemon/servers/10/transfer/receive",
+            "http://",
+        ] {
+            let resp = post_transfer_action(
+                &client,
+                addr,
+                1,
+                10,
+                push_body(2000, bad_url, &valid_tok, PROTOCOL_VERSION),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+                "expected 422 for target_url {bad_url:?}"
+            );
+            let body: Value = resp.json().await.unwrap();
+            assert_eq!(body["message"], "Invalid transfer target URL.");
+        }
+
+        // Short transfer_token -> 422.
+        for bad_tok in ["short", "   abc   ", &" ".repeat(40)] {
+            let resp = post_transfer_action(
+                &client,
+                addr,
+                1,
+                10,
+                push_body(2000, valid_url, bad_tok, PROTOCOL_VERSION),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+                "expected 422 for short token {bad_tok:?}"
+            );
+            let body: Value = resp.json().await.unwrap();
+            assert!(body["message"].as_str().unwrap().contains("transfer token"));
+        }
+
+        // Missing outbound archive -> 404.
+        let resp = post_transfer_action(
+            &client,
+            addr,
+            1,
+            10,
+            push_body(2000, valid_url, &valid_tok, PROTOCOL_VERSION),
+        )
+        .await;
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+        let body: Value = resp.json().await.unwrap();
+        assert!(body["message"].as_str().unwrap().contains("No archived transfer"));
+
+        // Wrong server_id for transfer_id -> 422.
+        let _other_cancel = transfers.begin_outbound_archive(11, 2001).unwrap();
+        let resp = post_transfer_action(
+            &client,
+            addr,
+            1,
+            10,
+            push_body(2001, valid_url, &valid_tok, PROTOCOL_VERSION),
+        )
+        .await;
+        assert_eq!(resp.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = resp.json().await.unwrap();
+        assert!(body["message"].as_str().unwrap().contains("does not belong to this server"));
+
+        // Still Archiving -> 409.
+        let cancel_archiving = transfers.begin_outbound_archive(10, 2002).unwrap();
+        let resp = post_transfer_action(
+            &client,
+            addr,
+            1,
+            10,
+            push_body(2002, valid_url, &valid_tok, PROTOCOL_VERSION),
+        )
+        .await;
+        assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
+        let body: Value = resp.json().await.unwrap();
+        assert!(body["message"].as_str().unwrap().contains("still being created"));
+
+        // Already cancelled -> 409.
+        cancel_archiving.cancel();
+        let resp = post_transfer_action(
+            &client,
+            addr,
+            1,
+            10,
+            push_body(2002, valid_url, &valid_tok, PROTOCOL_VERSION),
+        )
+        .await;
+        assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
+        let body: Value = resp.json().await.unwrap();
+        assert!(body["message"].as_str().unwrap().contains("already been cancelled"));
+        transfers.remove_outbound(2002);
+
+        // Already Pushing -> 409.
+        let dummy_archive = root.path().join("dummy-2003.tar.gz");
+        std::fs::write(&dummy_archive, b"dummy").unwrap();
+        let _push_cancel = transfers.begin_outbound_archive(10, 2003).unwrap();
+        assert!(transfers.mark_outbound_ready(2003, dummy_archive, 5, "c".repeat(64)));
+        let _ready = transfers.begin_outbound_push(10, 2003).unwrap();
+
+        let resp = post_transfer_action(
+            &client,
+            addr,
+            1,
+            10,
+            push_body(2003, valid_url, &valid_tok, PROTOCOL_VERSION),
+        )
+        .await;
+        assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
+        let body: Value = resp.json().await.unwrap();
+        assert!(body["message"].as_str().unwrap().contains("already in progress"));
+    }
+
+    #[tokio::test]
+    async fn receive_transfer_rejects_expired_token_concurrent_chunk_and_mode_mixing() {
+        let src_root = tempdir().unwrap();
+        let dst_root = tempdir().unwrap();
+        let dst_uuid = "550e8400-e29b-41d4-a716-446655440104";
+        let (dst_addr, _, transfers) =
+            spawn_daemon_router(dst_root.path(), test_config(2, dst_uuid, "http://127.0.0.1:9")).await;
+        let client = reqwest::Client::new();
+
+        // 1. Expired transfer token (expires_at < now) -> 401.
+        let expired_tok = valid_transfer_token("expired");
+        let resp = post_transfer_action(
+            &client,
+            dst_addr,
+            2,
+            30,
+            prepare_payload(dst_uuid, 3001, 30, 2, &expired_tok, 64, &"d".repeat(64)),
+        )
+        .await;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        {
+            let mut state = transfers.lock();
+            state.incoming.get_mut(&3001).unwrap().expires_at =
+                Instant::now() - Duration::from_secs(1);
+        }
+        let expired_resp = client
+            .post(format!("http://{dst_addr}/api/daemon/servers/30/transfer/receive"))
+            .bearer_auth(&expired_tok)
+            .header("X-Skyport-Transfer-Id", "3001")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .body(vec![1_u8; 64])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(expired_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // 2. Concurrent chunk when in_flight == true -> 409, then single-shot after chunked -> 409.
+        let inflight_tok = valid_transfer_token("inflight");
+        let resp = post_transfer_action(
+            &client,
+            dst_addr,
+            2,
+            31,
+            prepare_payload(dst_uuid, 3002, 31, 2, &inflight_tok, 128, &"e".repeat(64)),
+        )
+        .await;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<std::result::Result<Vec<u8>, io::Error>>(4);
+        tx.send(Ok(vec![1_u8; 16])).await.unwrap();
+        let body_stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+
+        let receive_url = format!("http://{dst_addr}/api/daemon/servers/31/transfer/receive");
+        let first_req = client
+            .post(&receive_url)
+            .bearer_auth(&inflight_tok)
+            .header("X-Skyport-Transfer-Id", "3002")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .header("X-Skyport-Transfer-Offset", "0")
+            .header("X-Skyport-Transfer-Total-Size", "128")
+            .header(reqwest::header::CONTENT_LENGTH, "64")
+            .body(reqwest::Body::wrap_stream(body_stream))
+            .send();
+        let first_handle = tokio::spawn(first_req);
+
+        // Wait deterministically until the daemon marks the first chunk in flight.
+        let mut seen_in_flight = false;
+        for _ in 0..100 {
+            let status: Value = client
+                .get(&receive_url)
+                .bearer_auth(&inflight_tok)
+                .header("X-Skyport-Transfer-Id", "3002")
+                .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if status["in_flight"] == true {
+                seen_in_flight = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(seen_in_flight, "first chunk never entered in_flight state");
+
+        let concurrent_resp = client
+            .post(&receive_url)
+            .bearer_auth(&inflight_tok)
+            .header("X-Skyport-Transfer-Id", "3002")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .header("X-Skyport-Transfer-Offset", "0")
+            .header("X-Skyport-Transfer-Total-Size", "128")
+            .body(vec![2_u8; 16])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(concurrent_resp.status(), reqwest::StatusCode::CONFLICT);
+        let body: Value = concurrent_resp.json().await.unwrap();
+        assert!(body["message"].as_str().unwrap().contains("already in flight"));
+
+        // Finish first chunk cleanly.
+        tx.send(Ok(vec![1_u8; 48])).await.unwrap();
+        drop(tx);
+        let first_resp = first_handle.await.unwrap().unwrap();
+        assert_eq!(first_resp.status(), reqwest::StatusCode::OK);
+
+        // Mixing single-shot after chunked -> 409 Conflict.
+        let mix_resp = client
+            .post(&receive_url)
+            .bearer_auth(&inflight_tok)
+            .header("X-Skyport-Transfer-Id", "3002")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .body(vec![3_u8; 128])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mix_resp.status(), reqwest::StatusCode::CONFLICT);
+        let body: Value = mix_resp.json().await.unwrap();
+        assert!(body["message"].as_str().unwrap().contains("Cannot mix single-shot and chunked"));
+
+        // 3. Vice versa: chunked request after single-shot consumes token -> 401 Unauthorized.
+        let src_vol = src_root.path().join("volumes/32");
+        std::fs::create_dir_all(&src_vol).unwrap();
+        std::fs::write(src_vol.join("ok.txt"), "ok").unwrap();
+        let (archive_path, archive_size, archive_sha) = create_test_archive(
+            &src_vol,
+            &src_root.path().join("transfers"),
+            3003,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let archive_bytes = std::fs::read(&archive_path).unwrap();
+        let single_tok = valid_transfer_token("single");
+
+        post_transfer_action(
+            &client,
+            dst_addr,
+            2,
+            32,
+            prepare_payload(dst_uuid, 3003, 32, 2, &single_tok, archive_size, &archive_sha),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+
+        let single_url = format!("http://{dst_addr}/api/daemon/servers/32/transfer/receive");
+        let single_resp = client
+            .post(&single_url)
+            .bearer_auth(&single_tok)
+            .header("X-Skyport-Transfer-Id", "3003")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .body(archive_bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(single_resp.status(), reqwest::StatusCode::OK);
+
+        let chunk_after_single = client
+            .post(&single_url)
+            .bearer_auth(&single_tok)
+            .header("X-Skyport-Transfer-Id", "3003")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .header("X-Skyport-Transfer-Offset", "0")
+            .header("X-Skyport-Transfer-Total-Size", archive_size.to_string())
+            .body(archive_bytes)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chunk_after_single.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn receive_transfer_validates_chunk_headers_content_length_and_streaming_overflow() {
+        let dst_root = tempdir().unwrap();
+        let dst_uuid = "550e8400-e29b-41d4-a716-446655440105";
+        let (dst_addr, _, _) =
+            spawn_daemon_router(dst_root.path(), test_config(2, dst_uuid, "http://127.0.0.1:9")).await;
+        let client = reqwest::Client::new();
+        let dummy_sha = "f".repeat(64);
+
+        // 1. Incomplete / non-numeric chunk headers -> 422 without burning token.
+        let hdr_tok = valid_transfer_token("hdrs");
+        post_transfer_action(
+            &client,
+            dst_addr,
+            2,
+            40,
+            prepare_payload(dst_uuid, 4001, 40, 2, &hdr_tok, 64, &dummy_sha),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        let url_40 = format!("http://{dst_addr}/api/daemon/servers/40/transfer/receive");
+
+        let only_offset = client
+            .post(&url_40)
+            .bearer_auth(&hdr_tok)
+            .header("X-Skyport-Transfer-Id", "4001")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .header("X-Skyport-Transfer-Offset", "0")
+            .body(vec![1_u8; 16])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(only_offset.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            only_offset.json::<Value>().await.unwrap()["message"],
+            "Incomplete chunked transfer headers."
+        );
+
+        let only_total = client
+            .post(&url_40)
+            .bearer_auth(&hdr_tok)
+            .header("X-Skyport-Transfer-Id", "4001")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .header("X-Skyport-Transfer-Total-Size", "64")
+            .body(vec![1_u8; 16])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(only_total.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            only_total.json::<Value>().await.unwrap()["message"],
+            "Incomplete chunked transfer headers."
+        );
+
+        let bad_offset_hdr = client
+            .post(&url_40)
+            .bearer_auth(&hdr_tok)
+            .header("X-Skyport-Transfer-Id", "4001")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .header("X-Skyport-Transfer-Offset", "not-a-u64")
+            .header("X-Skyport-Transfer-Total-Size", "64")
+            .body(vec![1_u8; 16])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_offset_hdr.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            bad_offset_hdr.json::<Value>().await.unwrap()["message"],
+            "Invalid transfer chunk offset header."
+        );
+
+        let bad_total_hdr = client
+            .post(&url_40)
+            .bearer_auth(&hdr_tok)
+            .header("X-Skyport-Transfer-Id", "4001")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .header("X-Skyport-Transfer-Offset", "0")
+            .header("X-Skyport-Transfer-Total-Size", "not-a-u64")
+            .body(vec![1_u8; 16])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_total_hdr.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            bad_total_hdr.json::<Value>().await.unwrap()["message"],
+            "Invalid transfer total size header."
+        );
+
+        // 2. Chunk Content-Length with offset + len > expected_size (at offset 0) -> 422.
+        let overflow_len = client
+            .post(&url_40)
+            .bearer_auth(&hdr_tok)
+            .header("X-Skyport-Transfer-Id", "4001")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .header("X-Skyport-Transfer-Offset", "0")
+            .header("X-Skyport-Transfer-Total-Size", "64")
+            .body(vec![1_u8; 65])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(overflow_len.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            overflow_len.json::<Value>().await.unwrap()["message"],
+            "Transfer chunk size is invalid for the expected archive size."
+        );
+
+        // 3. Chunk Content-Length with offset + len > expected_size (at non-zero offset) -> 422.
+        let tok_41 = valid_transfer_token("ovf2");
+        post_transfer_action(
+            &client,
+            dst_addr,
+            2,
+            41,
+            prepare_payload(dst_uuid, 4002, 41, 2, &tok_41, 64, &dummy_sha),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        let url_41 = format!("http://{dst_addr}/api/daemon/servers/41/transfer/receive");
+
+        let chunk0 = client
+            .post(&url_41)
+            .bearer_auth(&tok_41)
+            .header("X-Skyport-Transfer-Id", "4002")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .header("X-Skyport-Transfer-Offset", "0")
+            .header("X-Skyport-Transfer-Total-Size", "64")
+            .body(vec![1_u8; 32])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chunk0.status(), reqwest::StatusCode::OK);
+
+        let chunk1_overflow = client
+            .post(&url_41)
+            .bearer_auth(&tok_41)
+            .header("X-Skyport-Transfer-Id", "4002")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .header("X-Skyport-Transfer-Offset", "32")
+            .header("X-Skyport-Transfer-Total-Size", "64")
+            .body(vec![1_u8; 33])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chunk1_overflow.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            chunk1_overflow.json::<Value>().await.unwrap()["message"],
+            "Transfer chunk size is invalid for the expected archive size."
+        );
+
+        // 4. Chunk Content-Length == 0 when expected_size > 0 -> 422.
+        let tok_42 = valid_transfer_token("zero");
+        post_transfer_action(
+            &client,
+            dst_addr,
+            2,
+            42,
+            prepare_payload(dst_uuid, 4003, 42, 2, &tok_42, 64, &dummy_sha),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        let zero_chunk = client
+            .post(format!("http://{dst_addr}/api/daemon/servers/42/transfer/receive"))
+            .bearer_auth(&tok_42)
+            .header("X-Skyport-Transfer-Id", "4003")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .header("X-Skyport-Transfer-Offset", "0")
+            .header("X-Skyport-Transfer-Total-Size", "64")
+            .header(reqwest::header::CONTENT_LENGTH, "0")
+            .body(Vec::<u8>::new())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(zero_chunk.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            zero_chunk.json::<Value>().await.unwrap()["message"],
+            "Transfer chunk size is invalid for the expected archive size."
+        );
+
+        // 4b. Empty chunk without Content-Length when expected_size > 0 -> 422.
+        let tok_42b = valid_transfer_token("zerob");
+        post_transfer_action(
+            &client,
+            dst_addr,
+            2,
+            44,
+            prepare_payload(dst_uuid, 4005, 44, 2, &tok_42b, 64, &dummy_sha),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        let empty_stream = reqwest::Body::wrap_stream(futures_util::stream::empty::<
+            std::result::Result<Vec<u8>, io::Error>,
+        >());
+        let zero_stream_chunk = client
+            .post(format!("http://{dst_addr}/api/daemon/servers/44/transfer/receive"))
+            .bearer_auth(&tok_42b)
+            .header("X-Skyport-Transfer-Id", "4005")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .header("X-Skyport-Transfer-Offset", "0")
+            .header("X-Skyport-Transfer-Total-Size", "64")
+            .body(empty_stream)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(zero_stream_chunk.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            zero_stream_chunk.json::<Value>().await.unwrap()["message"],
+            "Transfer chunk must not be empty."
+        );
+
+        // 5. Streaming body without Content-Length exceeding expected_size -> 422.
+        let tok_43 = valid_transfer_token("stream");
+        post_transfer_action(
+            &client,
+            dst_addr,
+            2,
+            43,
+            prepare_payload(dst_uuid, 4004, 43, 2, &tok_43, 32, &dummy_sha),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        let stream_body = reqwest::Body::wrap_stream(futures_util::stream::iter(vec![
+            Ok::<_, io::Error>(vec![9_u8; 20]),
+            Ok::<_, io::Error>(vec![9_u8; 20]),
+        ]));
+        let stream_overflow = client
+            .post(format!("http://{dst_addr}/api/daemon/servers/43/transfer/receive"))
+            .bearer_auth(&tok_43)
+            .header("X-Skyport-Transfer-Id", "4004")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .body(stream_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stream_overflow.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            stream_overflow.json::<Value>().await.unwrap()["message"],
+            "Transfer archive exceeds expected size."
+        );
+
+        // 6. Chunked streaming body without Content-Length exceeding expected_size -> 422.
+        let tok_45 = valid_transfer_token("cstream");
+        post_transfer_action(
+            &client,
+            dst_addr,
+            2,
+            45,
+            prepare_payload(dst_uuid, 4006, 45, 2, &tok_45, 32, &dummy_sha),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        let chunk_stream_body = reqwest::Body::wrap_stream(futures_util::stream::iter(vec![
+            Ok::<_, io::Error>(vec![8_u8; 16]),
+            Ok::<_, io::Error>(vec![8_u8; 24]),
+        ]));
+        let chunk_stream_overflow = client
+            .post(format!("http://{dst_addr}/api/daemon/servers/45/transfer/receive"))
+            .bearer_auth(&tok_45)
+            .header("X-Skyport-Transfer-Id", "4006")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .header("X-Skyport-Transfer-Offset", "0")
+            .header("X-Skyport-Transfer-Total-Size", "32")
+            .body(chunk_stream_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            chunk_stream_overflow.status(),
+            reqwest::StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            chunk_stream_overflow.json::<Value>().await.unwrap()["message"],
+            "Transfer archive exceeds expected size."
+        );
+    }
+
+    #[tokio::test]
+    async fn receive_transfer_status_enforces_auth_cache_headers_and_exposes_failure_errors() {
+        let src_root = tempdir().unwrap();
+        let dst_root = tempdir().unwrap();
+        let dst_uuid = "550e8400-e29b-41d4-a716-446655440106";
+        let (dst_addr, _, _) =
+            spawn_daemon_router(dst_root.path(), test_config(2, dst_uuid, "http://127.0.0.1:9")).await;
+        let client = reqwest::Client::new();
+
+        let src_vol = src_root.path().join("volumes/50");
+        std::fs::create_dir_all(&src_vol).unwrap();
+        std::fs::write(src_vol.join("file.txt"), "hello").unwrap();
+        let (archive_path, archive_size, archive_sha) = create_test_archive(
+            &src_vol,
+            &src_root.path().join("transfers"),
+            5001,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let archive_bytes = std::fs::read(&archive_path).unwrap();
+
+        let tok = valid_transfer_token("status");
+        post_transfer_action(
+            &client,
+            dst_addr,
+            2,
+            50,
+            prepare_payload(dst_uuid, 5001, 50, 2, &tok, archive_size, &archive_sha),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+
+        let status_url = format!("http://{dst_addr}/api/daemon/servers/50/transfer/receive");
+
+        // Missing or wrong protocol version -> 422.
+        let missing_proto = client
+            .get(&status_url)
+            .bearer_auth(&tok)
+            .header("X-Skyport-Transfer-Id", "5001")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_proto.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+
+        let wrong_proto = client
+            .get(&status_url)
+            .bearer_auth(&tok)
+            .header("X-Skyport-Transfer-Id", "5001")
+            .header("X-Skyport-Protocol-Version", (PROTOCOL_VERSION + 1).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_proto.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Missing bearer auth, wrong token, missing/bad transfer ID, wrong server ID -> 401.
+        let missing_auth = client
+            .get(&status_url)
+            .header("X-Skyport-Transfer-Id", "5001")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_auth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let wrong_tok = client
+            .get(&status_url)
+            .bearer_auth(valid_transfer_token("wrong"))
+            .header("X-Skyport-Transfer-Id", "5001")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_tok.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let bad_id = client
+            .get(&status_url)
+            .bearer_auth(&tok)
+            .header("X-Skyport-Transfer-Id", "abc")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_id.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let wrong_server = client
+            .get(format!("http://{dst_addr}/api/daemon/servers/51/transfer/receive"))
+            .bearer_auth(&tok)
+            .header("X-Skyport-Transfer-Id", "5001")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_server.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Valid GET sets Cache-Control: no-store and returns initial receiving status.
+        let initial = client
+            .get(&status_url)
+            .bearer_auth(&tok)
+            .header("X-Skyport-Transfer-Id", "5001")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(initial.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            initial
+                .headers()
+                .get(reqwest::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let initial_json: Value = initial.json().await.unwrap();
+        assert_eq!(initial_json["state"], "receiving");
+        assert_eq!(initial_json["received"], 0);
+        assert_eq!(initial_json["expected"], archive_size);
+        assert_eq!(initial_json["in_flight"], false);
+        assert!(initial_json["error"].is_null());
+
+        // Trigger checksum mismatch -> GET exposes state: "failed" + error + Cache-Control: no-store.
+        let mut tampered = archive_bytes;
+        tampered[0] ^= 0xff;
+        let fail_post = client
+            .post(&status_url)
+            .bearer_auth(&tok)
+            .header("X-Skyport-Transfer-Id", "5001")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .body(tampered)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fail_post.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+
+        let failed_status = client
+            .get(&status_url)
+            .bearer_auth(&tok)
+            .header("X-Skyport-Transfer-Id", "5001")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(failed_status.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            failed_status
+                .headers()
+                .get(reqwest::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let failed_json: Value = failed_status.json().await.unwrap();
+        assert_eq!(failed_json["state"], "failed");
+        assert_eq!(
+            failed_json["error"],
+            "Transfer archive SHA-256 checksum mismatch."
+        );
+
+        // Async extraction failure (valid checksum, corrupt archive) -> GET exposes state: "failed" + error.
+        let corrupt_bytes = b"not-a-valid-tar-gz-payload".to_vec();
+        let corrupt_sha = hex_encode(&sha256_bytes(&corrupt_bytes));
+        let corrupt_tok = valid_transfer_token("extractfail");
+        post_transfer_action(
+            &client,
+            dst_addr,
+            2,
+            52,
+            prepare_payload(
+                dst_uuid,
+                5002,
+                52,
+                2,
+                &corrupt_tok,
+                corrupt_bytes.len() as u64,
+                &corrupt_sha,
+            ),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+
+        let extract_url = format!("http://{dst_addr}/api/daemon/servers/52/transfer/receive");
+        let accepted = client
+            .post(&extract_url)
+            .bearer_auth(&corrupt_tok)
+            .header("X-Skyport-Transfer-Id", "5002")
+            .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+            .header(ASYNC_EXTRACT_HEADER, "1")
+            .body(corrupt_bytes)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(accepted.status(), reqwest::StatusCode::ACCEPTED);
+        assert_eq!(
+            accepted
+                .headers()
+                .get(reqwest::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        let mut extract_failed = Value::Null;
+        for _ in 0..100 {
+            let resp = client
+                .get(&extract_url)
+                .bearer_auth(&corrupt_tok)
+                .header("X-Skyport-Transfer-Id", "5002")
+                .header("X-Skyport-Protocol-Version", PROTOCOL_VERSION.to_string())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            assert_eq!(
+                resp.headers()
+                    .get(reqwest::header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store")
+            );
+            extract_failed = resp.json().await.unwrap();
+            if extract_failed["state"] != "extracting" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(extract_failed["state"], "failed");
+        assert!(
+            extract_failed["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("Failed to extract transfer archive")),
+            "expected extraction failure error, got: {extract_failed:?}"
+        );
+    }
+
+    fn incompressible_bytes(len: usize, mut seed: u64) -> Vec<u8> {
+        let mut data = vec![0_u8; len];
+        for byte in &mut data {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *byte = (seed >> 24) as u8;
+        }
+        data
+    }
+
+    fn build_mock_push_fixture(
+        root: &Path,
+        server_id: u64,
+        transfer_id: u64,
+        target_url: String,
+        panel_url: &str,
+        payload: &[u8],
+    ) -> (PushTaskParams, Vec<u8>) {
+        let vol = root.join(format!("volumes/{server_id}"));
+        std::fs::create_dir_all(&vol).unwrap();
+        std::fs::write(vol.join("payload.bin"), payload).unwrap();
+
+        let (archive_path, archive_size, archive_sha) = create_test_archive(
+            &vol,
+            &root.join("transfers"),
+            transfer_id,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let archive_bytes = std::fs::read(&archive_path).unwrap();
+
+        let params = PushTaskParams {
+            registry: ServerRegistry::new(root.join("registry.db")),
+            transfers: TransferManager::with_root(root.to_path_buf()),
+            config: test_config(
+                1,
+                "550e8400-e29b-41d4-a716-446655440099",
+                panel_url,
+            ),
+            server_id,
+            transfer_id,
+            archive_path,
+            archive_size,
+            archive_sha256: archive_sha,
+            target_url,
+            transfer_token: format!("tok_{transfer_id}_0123456789abcdef0123456789abcdef0123456789"),
+            cancel_token: CancellationToken::new(),
+        };
+
+        (params, archive_bytes)
+    }
+
+    #[tokio::test]
+    async fn is_early_body_rejection_matches_disconnect_io_errors_and_rejects_others() {
+        use std::fmt;
+
+        #[derive(Debug)]
+        struct WrappedIoError(io::Error);
+
+        impl fmt::Display for WrappedIoError {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "wrapped error")
+            }
+        }
+
+        impl std::error::Error for WrappedIoError {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        // Listener that reads the request head and waits for the client to drop.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0_u8; 512];
+                    while let Ok(n) = stream.read(&mut tmp).await {
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    // Keep socket open until the client tears it down on stream error.
+                    let mut drain = [0_u8; 64];
+                    while stream.read(&mut drain).await.unwrap_or(0) > 0 {}
+                });
+            }
+        });
+
+        let client = build_transfer_client().unwrap();
+        let send_body_error = |err: Box<dyn std::error::Error + Send + Sync>| {
+            let client = client.clone();
+            async move {
+                let stream = futures_util::stream::once(async move { Err::<Vec<u8>, _>(err) });
+                client
+                    .post(format!("http://{addr}/upload"))
+                    .header(reqwest::header::CONTENT_LENGTH, 1024)
+                    .body(reqwest::Body::wrap_stream(stream))
+                    .send()
+                    .await
+                    .expect_err("stream error should fail request")
+            }
+        };
+
+        for kind in [
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::UnexpectedEof,
+        ] {
+            let err = send_body_error(Box::new(io::Error::new(kind, "simulated"))).await;
+            assert!(
+                is_early_body_rejection(&err),
+                "expected true for io::ErrorKind::{kind:?}, got false (err={err:?})"
+            );
+        }
+
+        let wrapped_disconnect = send_body_error(Box::new(WrappedIoError(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "wrapped reset",
+        ))))
+        .await;
+        assert!(is_early_body_rejection(&wrapped_disconnect));
+
+        let non_disconnect =
+            send_body_error(Box::new(io::Error::new(io::ErrorKind::InvalidData, "bad data"))).await;
+        assert!(!is_early_body_rejection(&non_disconnect));
+
+        let wrapped_non_disconnect = send_body_error(Box::new(WrappedIoError(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "wrapped invalid",
+        ))))
+        .await;
+        assert!(!is_early_body_rejection(&wrapped_non_disconnect));
+
+        // Connect error must return false.
+        let unused_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = unused_listener.local_addr().unwrap();
+        drop(unused_listener);
+        let connect_err = client
+            .post(format!("http://{closed_addr}/upload"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(connect_err.is_connect());
+        assert!(!is_early_body_rejection(&connect_err));
+
+        // Timeout error must return false even if a timeout wraps an io error.
+        let silent_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = silent_listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let timeout_err = client
+            .get(format!("http://{silent_addr}/status"))
+            .timeout(Duration::from_millis(30))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(timeout_err.is_timeout());
+        assert!(!is_early_body_rejection(&timeout_err));
+    }
+
+    #[tokio::test]
+    async fn chunked_transfer_steps_down_on_early_disconnect_and_completes_on_real_target() {
+        use std::sync::atomic::AtomicUsize;
+
+        let src_root = tempdir().unwrap();
+        let dst_root = tempdir().unwrap();
+        let dst_uuid = "550e8400-e29b-41d4-a716-446655440072";
+        let (dst_addr, dst_registry, _) =
+            spawn_daemon_router(dst_root.path(), test_config(2, dst_uuid, "http://127.0.0.1:9")).await;
+
+        let token = "edisc_0123456789abcdef0123456789abcdef0123456789abcdef";
+        let (archive_path, archive_size, archive_sha, data) = prepare_proxy_transfer_fixture(
+            src_root.path(),
+            dst_addr,
+            dst_uuid,
+            101,
+            951,
+            token,
+            900 * 1024,
+        )
+        .await;
+        assert!(archive_size > 512 * 1024);
+
+        // Raw TCP proxy that forcibly drops/resets the socket mid-body whenever
+        // a POST has Content-Length > 512 KiB, and forwards smaller chunks/GETs
+        // to the real target daemon.
+        let early_disconnects = Arc::new(AtomicUsize::new(0));
+        let forwarded_posts = Arc::new(AtomicUsize::new(0));
+        let ed_clone = Arc::clone(&early_disconnects);
+        let fp_clone = Arc::clone(&forwarded_posts);
+
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut client_stream, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                let ed = Arc::clone(&ed_clone);
+                let fp = Arc::clone(&fp_clone);
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut tmp = [0_u8; 2048];
+                    let header_end = loop {
+                        let n = client_stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+
+                    let head_str = String::from_utf8_lossy(&buf[..header_end]);
+                    let is_post = head_str.starts_with("POST ");
+                    let content_length = head_str
+                        .lines()
+                        .find_map(|line| {
+                            let (name, val) = line.split_once(':')?;
+                            if name.trim().eq_ignore_ascii_case("content-length") {
+                                val.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+
+                    if is_post && content_length > 512 * 1024 {
+                        ed.fetch_add(1, Ordering::Relaxed);
+                        // Read a small fragment of the body if not already buffered,
+                        // then drop the socket without a response to force a mid-body
+                        // disconnect/reset on the sender.
+                        if buf.len() == header_end {
+                            let mut junk = [0_u8; 1024];
+                            let _ = client_stream.read(&mut junk).await;
+                        }
+                        drop(client_stream);
+                        return;
+                    }
+
+                    if is_post {
+                        fp.fetch_add(1, Ordering::Relaxed);
+                    }
+
+                    // Rewrite Connection header to close so axum closes dst_stream
+                    // immediately after sending the full response.
+                    let mut rewritten_head = String::new();
+                    for (idx, line) in head_str.split("\r\n").enumerate() {
+                        if line.is_empty() {
+                            continue;
+                        }
+                        if idx > 0
+                            && line
+                                .split_once(':')
+                                .is_some_and(|(n, _)| n.trim().eq_ignore_ascii_case("connection"))
+                        {
+                            continue;
+                        }
+                        rewritten_head.push_str(line);
+                        rewritten_head.push_str("\r\n");
+                    }
+                    rewritten_head.push_str("Connection: close\r\n\r\n");
+
+                    let mut dst_stream = tokio::net::TcpStream::connect(dst_addr).await.unwrap();
+                    dst_stream.write_all(rewritten_head.as_bytes()).await.unwrap();
+
+                    let buffered_body = &buf[header_end..];
+                    let to_write = buffered_body.len().min(content_length);
+                    if to_write > 0 {
+                        dst_stream.write_all(&buffered_body[..to_write]).await.unwrap();
+                    }
+
+                    let mut remaining = content_length.saturating_sub(to_write);
+                    while remaining > 0 {
+                        let chunk = remaining.min(tmp.len());
+                        let n = client_stream.read(&mut tmp[..chunk]).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        dst_stream.write_all(&tmp[..n]).await.unwrap();
+                        remaining -= n;
+                    }
+                    let _ = dst_stream.flush().await;
+                    let _ = tokio::io::copy(&mut dst_stream, &mut client_stream).await;
+                    let _ = client_stream.shutdown().await;
+                });
+            }
+        });
+
+        let push_params = PushTaskParams {
+            registry: ServerRegistry::new(src_root.path().join("unused.db")),
+            transfers: TransferManager::new(),
+            config: test_config(1, "550e8400-e29b-41d4-a716-446655440073", "http://127.0.0.1:9"),
+            server_id: 101,
+            transfer_id: 951,
+            archive_path,
+            archive_size,
+            archive_sha256: archive_sha,
+            target_url: format!("http://{proxy_addr}/api/daemon/servers/101/transfer/receive"),
+            transfer_token: token.to_string(),
+            cancel_token: CancellationToken::new(),
+        };
+
+        stream_archive_to_target(&push_params).await.unwrap();
+
+        assert!(
+            early_disconnects.load(Ordering::Relaxed) >= 1,
+            "proxy should have triggered at least one mid-body disconnect"
+        );
+        assert!(
+            forwarded_posts.load(Ordering::Relaxed) >= 2,
+            "transfer should have completed across stepped-down chunks"
+        );
+        assert!(dst_registry.get_server(101).unwrap().is_some());
+        assert_eq!(
+            std::fs::read(dst_root.path().join("volumes/101/world.bin")).unwrap(),
+            data
+        );
+    }
+
+    #[tokio::test]
+    async fn too_large_at_min_chunk_size_aborts_immediately_without_retry_loop() {
+        use axum::extract::Request as AxumRequest;
+        use axum::response::IntoResponse;
+        use std::sync::atomic::AtomicUsize;
+
+        let src_root = tempdir().unwrap();
+        let payload = incompressible_bytes(600 * 1024, 0xdead_beef_cafe_babe);
+
+        let post_attempts = Arc::new(AtomicUsize::new(0));
+        let post_counter = Arc::clone(&post_attempts);
+
+        let target_app = Router::new().route(
+            "/api/daemon/servers/{server_id}/transfer/receive",
+            post(move |req: AxumRequest| {
+                let post_counter = Arc::clone(&post_counter);
+                async move {
+                    post_counter.fetch_add(1, Ordering::Relaxed);
+                    // Drain the body so the client reliably reads HTTP 413 instead of
+                    // hitting an early socket close mid-stream.
+                    let _ = axum::body::to_bytes(req.into_body(), 4 * 1024 * 1024).await;
+                    (StatusCode::PAYLOAD_TOO_LARGE, "413 Payload Too Large").into_response()
+                }
+            })
+            .get(|| async {
+                AxumJson(json!({
+                    "state": "receiving",
+                    "received": 0,
+                    "expected": 0,
+                    "in_flight": false,
+                    "extract_done": 0,
+                    "extract_total": 0,
+                    "error": null
+                }))
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, target_app).await.unwrap();
+        });
+
+        let (push_params, _) = build_mock_push_fixture(
+            src_root.path(),
+            102,
+            952,
+            format!("http://{addr}/api/daemon/servers/102/transfer/receive"),
+            "http://127.0.0.1:9",
+            &payload,
+        );
+        assert!(push_params.archive_size > MIN_TRANSFER_CHUNK_BYTES * 2);
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            stream_archive_to_target(&push_params),
+        )
+        .await
+        .expect("413 at MIN_TRANSFER_CHUNK_BYTES must abort immediately without retry backoff")
+        .expect_err("413 at MIN_TRANSFER_CHUNK_BYTES must fail");
+
+        assert!(
+            err.to_string()
+                .contains("rejects even the smallest transfer chunk with HTTP 413"),
+            "unexpected error: {err}"
+        );
+        // ~600 KiB -> ~300 KiB -> 256 KiB (MIN_TRANSFER_CHUNK_BYTES) -> fatal abort on 3rd POST.
+        assert_eq!(post_attempts.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn http_redirect_aborts_immediately_without_following_or_leaking_token() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::AtomicUsize;
+
+        let src_root = tempdir().unwrap();
+        let leaked_hits = Arc::new(AtomicUsize::new(0));
+        let leaked_hits_clone = Arc::clone(&leaked_hits);
+
+        let redirect_target_app = Router::new().route(
+            "/stolen",
+            post(move || {
+                let hits = Arc::clone(&leaked_hits_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    StatusCode::OK
+                }
+            })
+            .get({
+                let hits = Arc::clone(&leaked_hits);
+                move || {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        StatusCode::OK
+                    }
+                }
+            }),
+        );
+        let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(redirect_listener, redirect_target_app).await.unwrap();
+        });
+
+        let post_attempts = Arc::new(AtomicUsize::new(0));
+        let post_counter = Arc::clone(&post_attempts);
+        let redirect_location = format!("http://{redirect_addr}/stolen");
+
+        let target_app = Router::new().route(
+            "/api/daemon/servers/{server_id}/transfer/receive",
+            post(move || {
+                let post_counter = Arc::clone(&post_counter);
+                let location = redirect_location.clone();
+                async move {
+                    post_counter.fetch_add(1, Ordering::Relaxed);
+                    (StatusCode::FOUND, [(header::LOCATION, location)], "").into_response()
+                }
+            })
+            .get(|| async {
+                AxumJson(json!({
+                    "state": "receiving",
+                    "received": 0,
+                    "expected": 0,
+                    "in_flight": false,
+                    "extract_done": 0,
+                    "extract_total": 0,
+                    "error": null
+                }))
+            }),
+        );
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(target_listener, target_app).await.unwrap();
+        });
+
+        let (push_params, _) = build_mock_push_fixture(
+            src_root.path(),
+            103,
+            953,
+            format!("http://{target_addr}/api/daemon/servers/103/transfer/receive"),
+            "http://127.0.0.1:9",
+            b"redirect-test-payload",
+        );
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            stream_archive_to_target(&push_params),
+        )
+        .await
+        .expect("HTTP 302 redirect must abort immediately without retry backoff")
+        .expect_err("HTTP 302 redirect must fail");
+
+        assert!(
+            err.to_string().contains("unexpected HTTP redirect (302 Found)"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(post_attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            leaked_hits.load(Ordering::Relaxed),
+            0,
+            "redirect location must never be contacted or receive transfer_token"
+        );
+    }
+
+    #[tokio::test]
+    async fn resync_waits_while_in_flight_then_resumes_from_reported_offset() {
+        use axum::extract::Request as AxumRequest;
+        use axum::response::IntoResponse;
+        use std::sync::atomic::AtomicUsize;
+
+        let src_root = tempdir().unwrap();
+        let resume_offset: u64 = 1024;
+        let payload = incompressible_bytes(8192, 0x1234_5678_9abc_def1);
+
+        let post_calls = Arc::new(AtomicUsize::new(0));
+        let get_calls = Arc::new(AtomicUsize::new(0));
+        let resumed_upload: Arc<AsyncMutex<Option<(u64, Vec<u8>)>>> = Arc::new(AsyncMutex::new(None));
+
+        let post_counter = Arc::clone(&post_calls);
+        let get_counter = Arc::clone(&get_calls);
+        let resumed_clone = Arc::clone(&resumed_upload);
+
+        let target_app = Router::new().route(
+            "/api/daemon/servers/{server_id}/transfer/receive",
+            post(move |req: AxumRequest| {
+                let post_counter = Arc::clone(&post_counter);
+                let resumed = Arc::clone(&resumed_clone);
+                async move {
+                    let call = post_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                    let offset = req
+                        .headers()
+                        .get("x-skyport-transfer-offset")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(u64::MAX);
+                    let body = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+                        .await
+                        .unwrap()
+                        .to_vec();
+
+                    if call == 1 {
+                        return (StatusCode::BAD_GATEWAY, "502 Bad Gateway").into_response();
+                    }
+
+                    *resumed.lock().await = Some((offset, body));
+                    AxumJson(json!({ "ok": true, "state": "completed" })).into_response()
+                }
+            })
+            .get(move || {
+                let get_counter = Arc::clone(&get_counter);
+                async move {
+                    let poll = get_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                    if poll <= 2 {
+                        AxumJson(json!({
+                            "state": "receiving",
+                            "received": 0,
+                            "expected": 0,
+                            "in_flight": true,
+                            "extract_done": 0,
+                            "extract_total": 0,
+                            "error": null
+                        }))
+                    } else {
+                        AxumJson(json!({
+                            "state": "receiving",
+                            "received": resume_offset,
+                            "expected": 0,
+                            "in_flight": false,
+                            "extract_done": 0,
+                            "extract_total": 0,
+                            "error": null
+                        }))
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, target_app).await.unwrap();
+        });
+
+        let (push_params, archive_bytes) = build_mock_push_fixture(
+            src_root.path(),
+            104,
+            954,
+            format!("http://{addr}/api/daemon/servers/104/transfer/receive"),
+            "http://127.0.0.1:9",
+            &payload,
+        );
+        assert!(push_params.archive_size > resume_offset);
+
+        stream_archive_to_target(&push_params).await.unwrap();
+
+        assert_eq!(get_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(post_calls.load(Ordering::Relaxed), 2);
+        let (seen_offset, seen_body) = resumed_upload
+            .lock()
+            .await
+            .clone()
+            .expect("second chunk upload should have been recorded");
+        assert_eq!(seen_offset, resume_offset);
+        assert_eq!(seen_body, archive_bytes[resume_offset as usize..]);
+    }
+
+    #[tokio::test]
+    async fn resync_transitions_to_extraction_polling_without_reuploading_chunks() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::AtomicUsize;
+
+        let src_root = tempdir().unwrap();
+        let post_calls = Arc::new(AtomicUsize::new(0));
+        let get_calls = Arc::new(AtomicUsize::new(0));
+
+        let post_counter = Arc::clone(&post_calls);
+        let get_counter = Arc::clone(&get_calls);
+
+        let target_app = Router::new().route(
+            "/api/daemon/servers/{server_id}/transfer/receive",
+            post(move || {
+                let post_counter = Arc::clone(&post_counter);
+                async move {
+                    post_counter.fetch_add(1, Ordering::Relaxed);
+                    (StatusCode::BAD_GATEWAY, "502 Bad Gateway").into_response()
+                }
+            })
+            .get(move || {
+                let get_counter = Arc::clone(&get_counter);
+                async move {
+                    let poll = get_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                    if poll == 1 {
+                        // Resync sees target already extracting.
+                        AxumJson(json!({
+                            "state": "extracting",
+                            "received": 100,
+                            "expected": 100,
+                            "in_flight": false,
+                            "extract_done": 40,
+                            "extract_total": 100,
+                            "error": null
+                        }))
+                    } else if poll == 2 {
+                        // First wait_for_remote_extraction poll.
+                        AxumJson(json!({
+                            "state": "extracting",
+                            "received": 100,
+                            "expected": 100,
+                            "in_flight": false,
+                            "extract_done": 80,
+                            "extract_total": 100,
+                            "error": null
+                        }))
+                    } else {
+                        AxumJson(json!({
+                            "state": "completed",
+                            "received": 100,
+                            "expected": 100,
+                            "in_flight": false,
+                            "extract_done": 100,
+                            "extract_total": 100,
+                            "error": null
+                        }))
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, target_app).await.unwrap();
+        });
+
+        let (push_params, _) = build_mock_push_fixture(
+            src_root.path(),
+            105,
+            955,
+            format!("http://{addr}/api/daemon/servers/105/transfer/receive"),
+            "http://127.0.0.1:9",
+            b"resync-extracting-payload",
+        );
+
+        stream_archive_to_target(&push_params).await.unwrap();
+
+        assert_eq!(
+            post_calls.load(Ordering::Relaxed),
+            1,
+            "must not re-upload chunks once resync reports extracting"
+        );
+        assert_eq!(get_calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn resync_succeeds_immediately_when_target_reports_completed() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::AtomicUsize;
+
+        let src_root = tempdir().unwrap();
+        let post_calls = Arc::new(AtomicUsize::new(0));
+        let get_calls = Arc::new(AtomicUsize::new(0));
+
+        let post_counter = Arc::clone(&post_calls);
+        let get_counter = Arc::clone(&get_calls);
+
+        let target_app = Router::new().route(
+            "/api/daemon/servers/{server_id}/transfer/receive",
+            post(move || {
+                let post_counter = Arc::clone(&post_counter);
+                async move {
+                    post_counter.fetch_add(1, Ordering::Relaxed);
+                    (StatusCode::BAD_GATEWAY, "502 Bad Gateway").into_response()
+                }
+            })
+            .get(move || {
+                let get_counter = Arc::clone(&get_counter);
+                async move {
+                    get_counter.fetch_add(1, Ordering::Relaxed);
+                    AxumJson(json!({
+                        "state": "completed",
+                        "received": 100,
+                        "expected": 100,
+                        "in_flight": false,
+                        "extract_done": 100,
+                        "extract_total": 100,
+                        "error": null
+                    }))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, target_app).await.unwrap();
+        });
+
+        let (push_params, _) = build_mock_push_fixture(
+            src_root.path(),
+            106,
+            956,
+            format!("http://{addr}/api/daemon/servers/106/transfer/receive"),
+            "http://127.0.0.1:9",
+            b"resync-completed-payload",
+        );
+
+        stream_archive_to_target(&push_params).await.unwrap();
+
+        assert_eq!(post_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            get_calls.load(Ordering::Relaxed),
+            1,
+            "should succeed immediately without polling extraction"
+        );
+    }
+
+    #[tokio::test]
+    async fn resync_aborts_with_target_error_when_target_reports_failed() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::AtomicUsize;
+
+        let src_root = tempdir().unwrap();
+        let post_calls = Arc::new(AtomicUsize::new(0));
+        let get_calls = Arc::new(AtomicUsize::new(0));
+
+        let post_counter = Arc::clone(&post_calls);
+        let get_counter = Arc::clone(&get_calls);
+
+        let target_app = Router::new().route(
+            "/api/daemon/servers/{server_id}/transfer/receive",
+            post(move || {
+                let post_counter = Arc::clone(&post_counter);
+                async move {
+                    post_counter.fetch_add(1, Ordering::Relaxed);
+                    (StatusCode::BAD_GATEWAY, "502 Bad Gateway").into_response()
+                }
+            })
+            .get(move || {
+                let get_counter = Arc::clone(&get_counter);
+                async move {
+                    get_counter.fetch_add(1, Ordering::Relaxed);
+                    AxumJson(json!({
+                        "state": "failed",
+                        "received": 0,
+                        "expected": 100,
+                        "in_flight": false,
+                        "extract_done": 0,
+                        "extract_total": 0,
+                        "error": "Archive checksum verification failed on target."
+                    }))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, target_app).await.unwrap();
+        });
+
+        let (push_params, _) = build_mock_push_fixture(
+            src_root.path(),
+            107,
+            957,
+            format!("http://{addr}/api/daemon/servers/107/transfer/receive"),
+            "http://127.0.0.1:9",
+            b"resync-failed-payload",
+        );
+
+        let err = stream_archive_to_target(&push_params)
+            .await
+            .expect_err("resync failed state must abort push");
+
+        assert!(
+            err.to_string()
+                .contains("Archive checksum verification failed on target."),
+            "unexpected error: {err}"
+        );
+        assert_eq!(post_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(get_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn wait_for_remote_extraction_aborts_immediately_on_cancellation() {
+        let src_root = tempdir().unwrap();
+        let target_app = Router::new().route(
+            "/api/daemon/servers/{server_id}/transfer/receive",
+            get(|| async {
+                AxumJson(json!({
+                    "state": "extracting",
+                    "received": 100,
+                    "expected": 100,
+                    "in_flight": false,
+                    "extract_done": 10,
+                    "extract_total": 100,
+                    "error": null
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, target_app).await.unwrap();
+        });
+
+        let (push_params, _) = build_mock_push_fixture(
+            src_root.path(),
+            108,
+            958,
+            format!("http://{addr}/api/daemon/servers/108/transfer/receive"),
+            "http://127.0.0.1:9",
+            b"cancel-extraction-payload",
+        );
+
+        let cancel_clone = push_params.cancel_token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel_clone.cancel();
+        });
+
+        let client = build_transfer_client().unwrap();
+        let err = tokio::time::timeout(
+            Duration::from_millis(500),
+            wait_for_remote_extraction(&client, &push_params),
+        )
+        .await
+        .expect("wait_for_remote_extraction must abort immediately on cancel")
+        .expect_err("cancelled extraction wait must return error");
+
+        assert!(err.to_string().contains("cancelled"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn run_push_task_cleans_archive_restores_offline_and_notifies_panel_on_failure() {
+        use axum::response::IntoResponse;
+
+        let src_root = tempdir().unwrap();
+        let callbacks: Arc<AsyncMutex<Vec<Value>>> = Arc::new(AsyncMutex::new(Vec::new()));
+        let callbacks_clone = Arc::clone(&callbacks);
+
+        let panel_router = Router::new()
+            .route(
+                "/api/daemon/servers/{server_id}/runtime",
+                post(
+                    |AxumState(cb): AxumState<Arc<AsyncMutex<Vec<Value>>>>,
+                     AxumJson(body): AxumJson<Value>| async move {
+                        cb.lock().await.push(body);
+                        AxumJson(json!({ "ok": true }))
+                    },
+                ),
+            )
+            .with_state(callbacks_clone);
+        let panel_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let panel_addr = panel_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(panel_listener, panel_router).await.unwrap();
+        });
+
+        let target_app = Router::new().route(
+            "/api/daemon/servers/{server_id}/transfer/receive",
+            post(|| async {
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    AxumJson(json!({ "message": "Simulated target rejection." })),
+                )
+                    .into_response()
+            })
+            .get(|| async {
+                AxumJson(json!({
+                    "state": "receiving",
+                    "received": 0,
+                    "expected": 0,
+                    "in_flight": false,
+                    "extract_done": 0,
+                    "extract_total": 0,
+                    "error": null
+                }))
+            }),
+        );
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(target_listener, target_app).await.unwrap();
+        });
+
+        let server_id = 109;
+        let transfer_id = 959;
+        let (mut push_params, _) = build_mock_push_fixture(
+            src_root.path(),
+            server_id,
+            transfer_id,
+            format!("http://{target_addr}/api/daemon/servers/{server_id}/transfer/receive"),
+            &format!("http://{panel_addr}"),
+            b"run-push-task-failure-payload",
+        );
+
+        push_params.registry.initialize().unwrap();
+        push_params
+            .registry
+            .upsert_server(&test_server_record(server_id, 1, 1024, "transferring"))
+            .unwrap();
+
+        let _cancel = push_params
+            .transfers
+            .begin_outbound_archive(server_id, transfer_id)
+            .unwrap();
+        assert!(push_params.transfers.mark_outbound_ready(
+            transfer_id,
+            push_params.archive_path.clone(),
+            push_params.archive_size,
+            push_params.archive_sha256.clone(),
+        ));
+        let ready = push_params
+            .transfers
+            .begin_outbound_push(server_id, transfer_id)
+            .unwrap();
+        push_params.cancel_token = ready.cancel_token;
+
+        let archive_path = push_params.archive_path.clone();
+        let registry = push_params.registry.clone();
+        let transfers = push_params.transfers.clone();
+        assert!(archive_path.exists());
+        assert!(transfers.has_active_server_transfer(server_id));
+
+        run_push_task(push_params).await;
+
+        assert!(!archive_path.exists(), "source archive must be deleted on failure");
+        assert!(
+            !transfers.has_active_server_transfer(server_id),
+            "outbound transfer entry must be removed"
+        );
+        assert_eq!(
+            registry.get_server_status(server_id).unwrap().as_deref(),
+            Some("offline"),
+            "source server status must be restored from transferring to offline"
+        );
+
+        let recorded = callbacks.lock().await.clone();
+        let failed_cb = recorded
+            .iter()
+            .find(|cb| cb["transfer_status"] == "failed")
+            .unwrap_or_else(|| panic!("expected failed callback, got: {recorded:?}"));
+        assert_eq!(failed_cb["transfer_id"], transfer_id);
+        assert_eq!(failed_cb["transfer_progress"], 0);
+        assert!(
+            failed_cb["transfer_error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Simulated target rejection."),
+            "unexpected failed callback payload: {failed_cb:?}"
+        );
     }
 }

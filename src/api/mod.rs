@@ -9,6 +9,8 @@ use transfers::*;
 use websocket::*;
 
 pub use transfers::{cleanup_orphaned_transfers, has_active_transfer};
+#[cfg(test)]
+pub(crate) use transfers::register_test_active_transfer;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock};

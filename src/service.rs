@@ -408,6 +408,8 @@ async fn collect_system_telemetry() -> SystemTelemetry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod heartbeat_tests;
     use axum::extract::State;
     use axum::http::HeaderMap;
     use axum::routing::post;

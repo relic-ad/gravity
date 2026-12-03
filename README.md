@@ -1,3 +1,5 @@
+![Skyport Daemon Logo]([https://i.ibb.co/ksXNfYKD/The-next-step-for-Arc-Code-98.png](https://i.ibb.co/pvWSzcQz/sklyportd.png))
+
 # skyportd
 
 `skyportd` is the node daemon of [Skyport](https://github.com/skyportsh). It runs on every

@@ -27,9 +27,17 @@ struct Usage {
     bytes: u64,
 }
 
-static USAGE: LazyLock<Mutex<HashMap<u64, Usage>>> = LazyLock::new(Default::default);
+#[derive(Default)]
+struct ServerQuotaState {
+    usage: Option<Usage>,
+    /// Bytes reserved by in-flight operations (e.g. staged uploads) not yet
+    /// placed inside `volume_path`.
+    reserved: u64,
+}
 
-fn usage_cache() -> std::sync::MutexGuard<'static, HashMap<u64, Usage>> {
+static USAGE: LazyLock<Mutex<HashMap<u64, ServerQuotaState>>> = LazyLock::new(Default::default);
+
+fn usage_cache() -> std::sync::MutexGuard<'static, HashMap<u64, ServerQuotaState>> {
     USAGE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
@@ -53,34 +61,108 @@ impl DiskQuota {
         }
     }
 
-    /// The cached usage, if it is still fresh.
-    pub fn cached_used(&self) -> Option<u64> {
-        usage_cache()
-            .get(&self.server_id)
-            .filter(|usage| usage.measured_at.elapsed() < USAGE_TTL)
-            .map(|usage| usage.bytes)
+    fn refresh_usage(&self) -> io::Result<u64> {
+        let bytes = tree_size(&Dir::open(&self.volume_path)?)?;
+        let mut cache = usage_cache();
+        let state = cache.entry(self.server_id).or_default();
+        state.usage = Some(Usage {
+            measured_at: Instant::now(),
+            bytes,
+        });
+        Ok(bytes.saturating_add(state.reserved))
     }
 
-    /// Current usage, measuring the volume when the cache is stale. Blocking.
+    /// The cached usage (including in-flight reservations), if it is still fresh.
+    pub fn cached_used(&self) -> Option<u64> {
+        usage_cache().get(&self.server_id).and_then(|state| {
+            state
+                .usage
+                .filter(|usage| usage.measured_at.elapsed() < USAGE_TTL)
+                .map(|usage| usage.bytes.saturating_add(state.reserved))
+        })
+    }
+
+    /// Current usage (including in-flight reservations), measuring the volume
+    /// when the cache is stale. Blocking.
     pub fn used(&self) -> io::Result<u64> {
         if let Some(bytes) = self.cached_used() {
             return Ok(bytes);
         }
 
-        let bytes = tree_size(&Dir::open(&self.volume_path)?)?;
-        usage_cache().insert(
-            self.server_id,
-            Usage {
-                measured_at: Instant::now(),
-                bytes,
-            },
-        );
-        Ok(bytes)
+        self.refresh_usage()
     }
 
     /// Bytes that may still be written. Blocking.
     pub fn remaining(&self) -> io::Result<u64> {
         Ok(self.limit_bytes.saturating_sub(self.used()?))
+    }
+
+    fn try_reserve_if_fresh(&self, bytes: u64) -> io::Result<bool> {
+        let mut cache = usage_cache();
+        let Some(state) = cache.get_mut(&self.server_id) else {
+            return Ok(false);
+        };
+        let Some(usage) = state.usage.filter(|u| u.measured_at.elapsed() < USAGE_TTL) else {
+            return Ok(false);
+        };
+        let current = usage.bytes.saturating_add(state.reserved);
+        if bytes > self.limit_bytes.saturating_sub(current) {
+            return Err(quota_exceeded());
+        }
+        state.reserved = state.reserved.saturating_add(bytes);
+        Ok(true)
+    }
+
+    /// Atomically checks that `bytes` fit within the remaining quota and
+    /// reserves them so concurrent uploads cannot race past the limit.
+    pub fn try_reserve(&self, bytes: u64) -> io::Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        while !self.try_reserve_if_fresh(bytes)? {
+            self.refresh_usage()?;
+        }
+        Ok(())
+    }
+
+    /// [`DiskQuota::try_reserve`] for async callers: a stale cache is
+    /// refreshed on the blocking pool.
+    pub async fn try_reserve_async(&self, bytes: u64) -> io::Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        while !self.try_reserve_if_fresh(bytes)? {
+            let quota = self.clone();
+            tokio::task::spawn_blocking(move || quota.refresh_usage())
+                .await
+                .map_err(io::Error::other)??;
+        }
+        Ok(())
+    }
+
+    /// Releases previously reserved bytes (e.g. when a staged upload fails or
+    /// is cancelled).
+    pub fn release_reservation(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        if let Some(state) = usage_cache().get_mut(&self.server_id) {
+            state.reserved = state.reserved.saturating_sub(bytes);
+        }
+    }
+
+    /// Converts `reserved` bytes into permanent `charge`/`release` adjustments
+    /// once a staged file has been moved into the volume.
+    pub fn commit_reservation(&self, reserved: u64, charge: u64, release: u64) {
+        if let Some(state) = usage_cache().get_mut(&self.server_id) {
+            state.reserved = state.reserved.saturating_sub(reserved);
+            if let Some(usage) = state.usage.as_mut() {
+                usage.bytes = usage
+                    .bytes
+                    .saturating_add(charge)
+                    .saturating_sub(release);
+            }
+        }
     }
 
     /// Fails unless `bytes` more fit within the limit. Blocking only when
@@ -109,21 +191,32 @@ impl DiskQuota {
 
     /// Records bytes the daemon has added to the volume.
     pub fn charge(&self, bytes: u64) {
-        if let Some(usage) = usage_cache().get_mut(&self.server_id) {
-            usage.bytes = usage.bytes.saturating_add(bytes);
+        if let Some(state) = usage_cache().get_mut(&self.server_id) {
+            if let Some(usage) = state.usage.as_mut() {
+                usage.bytes = usage.bytes.saturating_add(bytes);
+            }
         }
     }
 
     /// Records bytes the daemon has removed from the volume.
     pub fn release(&self, bytes: u64) {
-        if let Some(usage) = usage_cache().get_mut(&self.server_id) {
-            usage.bytes = usage.bytes.saturating_sub(bytes);
+        if let Some(state) = usage_cache().get_mut(&self.server_id) {
+            if let Some(usage) = state.usage.as_mut() {
+                usage.bytes = usage.bytes.saturating_sub(bytes);
+            }
         }
     }
 
     /// Forgets the cached usage so the next check measures the volume again.
     pub fn invalidate(&self) {
-        usage_cache().remove(&self.server_id);
+        let mut cache = usage_cache();
+        if let Some(state) = cache.get_mut(&self.server_id) {
+            if state.reserved == 0 {
+                cache.remove(&self.server_id);
+            } else {
+                state.usage = None;
+            }
+        }
     }
 }
 

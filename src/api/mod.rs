@@ -1362,7 +1362,7 @@ async fn upload_server_file(
     // so memory stays flat, the tenant cannot race the partial file, and a
     // failed transfer never leaves a truncated file under its real name.
     let overwrite = query_flag(query.overwrite.as_deref());
-    let (upload, file) = tokio::task::spawn_blocking(move || {
+    let (mut upload, file) = tokio::task::spawn_blocking(move || {
         begin_upload(&server, &target_path, &file_name, overwrite)
     })
     .await
@@ -1389,9 +1389,15 @@ async fn upload_server_file(
     } else {
         (MAX_UPLOAD_BYTES, "Uploaded files may not be larger than 1 GB.")
     };
-    let size = stream_body_to_file(body, tokio::fs::File::from_std(file), limit, limit_message)
-        .await
-        .map_err(filesystem_error)?;
+    let size = stream_body_to_file_with_reserve(
+        body,
+        tokio::fs::File::from_std(file),
+        limit,
+        limit_message,
+        Some(&mut upload),
+    )
+    .await
+    .map_err(filesystem_error)?;
 
     tokio::task::spawn_blocking(move || upload.finish(size))
         .await
@@ -1407,11 +1413,22 @@ async fn upload_server_file(
 
 /// Streams the body into `file`, failing with `limit_message` once more than
 /// `max_bytes` arrive. Returns the number of bytes written.
+#[cfg_attr(not(test), allow(dead_code))]
 async fn stream_body_to_file(
+    body: axum::body::Body,
+    file: tokio::fs::File,
+    max_bytes: u64,
+    limit_message: &str,
+) -> Result<u64> {
+    stream_body_to_file_with_reserve(body, file, max_bytes, limit_message, None).await
+}
+
+async fn stream_body_to_file_with_reserve(
     body: axum::body::Body,
     mut file: tokio::fs::File,
     max_bytes: u64,
     limit_message: &str,
+    mut upload: Option<&mut filesystem::PendingUpload>,
 ) -> Result<u64> {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
@@ -1422,10 +1439,16 @@ async fn stream_body_to_file(
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.context("failed to read the upload body")?;
 
-        written += chunk.len() as u64;
+        written = written
+            .checked_add(chunk.len() as u64)
+            .ok_or_else(|| anyhow::anyhow!("{limit_message}"))?;
 
         if written > max_bytes {
             bail!("{limit_message}");
+        }
+
+        if let Some(upload) = upload.as_deref_mut() {
+            upload.reserve_written(written).await?;
         }
 
         file.write_all(&chunk)

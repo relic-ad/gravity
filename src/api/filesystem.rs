@@ -996,10 +996,22 @@ pub(super) struct PendingUpload {
     quota: Option<DiskQuota>,
     /// Size of the file being replaced (0 for a new file).
     replaced_size: u64,
+    /// Bytes already reserved against `quota` while streaming this upload.
+    reserved: u64,
     /// Most bytes the upload may contain without exceeding the disk limit.
     allowance: u64,
     /// Whether an existing regular file may be replaced.
     overwrite: bool,
+}
+
+impl Drop for PendingUpload {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            if let Some(quota) = &self.quota {
+                quota.release_reservation(self.reserved);
+            }
+        }
+    }
 }
 
 const STAGED_UPLOAD_NAME: &str = "upload";
@@ -1077,6 +1089,7 @@ pub(super) fn begin_upload_in(
             staging,
             quota: volume.quota.clone(),
             replaced_size,
+            reserved: 0,
             allowance,
             overwrite,
         },
@@ -1090,31 +1103,56 @@ impl PendingUpload {
         self.allowance
     }
 
+    /// Atomically reserves quota for `written` total streamed bytes before they
+    /// are written to the staging file, preventing concurrent uploads from
+    /// racing past the disk limit.
+    pub(super) async fn reserve_written(&mut self, written: u64) -> Result<()> {
+        let Some(quota) = &self.quota else {
+            return Ok(());
+        };
+        let needed = written.saturating_sub(self.replaced_size);
+        if needed > self.reserved {
+            let delta = needed - self.reserved;
+            quota
+                .try_reserve_async(delta)
+                .await
+                .map_err(|error| quota_aware(error, || "failed to measure disk usage".to_string()))?;
+            self.reserved = needed;
+        }
+        Ok(())
+    }
+
     /// Moves the staged upload (of `size` bytes) into place, atomically
     /// replacing an existing regular file but never a directory or a symlink.
-    pub(super) fn finish(self, size: u64) -> Result<()> {
+    pub(super) fn finish(mut self, size: u64) -> Result<()> {
         let existing = self.destination.try_stat(&self.name)?;
         ensure_upload_target_replaceable(existing)?;
         if existing.is_some() && !self.overwrite {
             return Err(UploadConflict.into());
         }
 
-        if let Some(quota) = &self.quota {
-            // Re-check: other writes may have used the room meanwhile.
-            let room = quota
-                .remaining()
-                .context("failed to measure disk usage")?
-                .saturating_add(self.replaced_size);
-            if size > room {
-                bail!(QUOTA_EXCEEDED_MESSAGE);
+        let actual_replaced_size = existing.map_or(0, |stat| stat.size);
+        let needed = size.saturating_sub(actual_replaced_size);
+        if needed > self.reserved {
+            if let Some(quota) = &self.quota {
+                quota
+                    .try_reserve(needed - self.reserved)
+                    .map_err(|error| {
+                        quota_aware(error, || "failed to measure disk usage".to_string())
+                    })?;
             }
+            self.reserved = needed;
         }
 
         self.place()?;
 
+        let reserved = std::mem::take(&mut self.reserved);
         if let Some(quota) = &self.quota {
-            quota.charge(size.saturating_sub(self.replaced_size));
-            quota.release(self.replaced_size.saturating_sub(size));
+            quota.commit_reservation(
+                reserved,
+                size.saturating_sub(actual_replaced_size),
+                actual_replaced_size.saturating_sub(size),
+            );
         }
 
         Ok(())

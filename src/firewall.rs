@@ -90,13 +90,18 @@ impl RuleAction {
 pub enum RuleProtocol {
     Tcp,
     Udp,
+    Icmp,
 }
 
 impl RuleProtocol {
-    pub fn as_str(self) -> &'static str {
+    pub fn iptables_protocol(self, family: IpFamily) -> &'static str {
         match self {
             Self::Tcp => "tcp",
             Self::Udp => "udp",
+            Self::Icmp => match family {
+                IpFamily::V4 => "icmp",
+                IpFamily::V6 => "ipv6-icmp",
+            },
         }
     }
 }
@@ -256,11 +261,15 @@ pub fn validate_firewall_rule(rule: &ManagedServerFirewallRule) -> Result<Valida
     let protocol = match rule.protocol.trim().to_ascii_lowercase().as_str() {
         "tcp" => RuleProtocol::Tcp,
         "udp" => RuleProtocol::Udp,
+        "icmp" => RuleProtocol::Icmp,
         other => bail!("unsupported firewall protocol: {other}"),
     };
 
     let source = validate_source(&rule.source)?;
     let ports = validate_port_spec(rule.port_start, rule.port_end)?;
+    if protocol == RuleProtocol::Icmp && ports != PortSpec::Any {
+        bail!("firewall ports are not supported for icmp protocol");
+    }
 
     Ok(ValidatedFirewallRule {
         id: rule.id,
@@ -287,7 +296,11 @@ pub fn build_rule_append_args(chain: &str, rule: &ValidatedFirewallRule) -> Vec<
     }
 
     args.push("-p".to_string());
-    args.push(rule.protocol.as_str().to_string());
+    args.push(
+        rule.protocol
+            .iptables_protocol(rule.source.family())
+            .to_string(),
+    );
 
     match rule.ports {
         PortSpec::Any => {}
@@ -934,6 +947,38 @@ mod tests {
             build_rule_append_args("SKYPORT-SRV-42", &any_port_v6),
             vec!["-A", "SKYPORT-SRV-42", "-s", "::1", "-p", "udp", "-j", "RETURN"]
         );
+
+        let icmp_v4 = validate_firewall_rule(&sample_rule(
+            "inbound", "deny", "icmp", "1.2.3.4", None, None,
+        ))
+        .expect("valid v4 icmp deny rule");
+        assert_eq!(
+            build_rule_append_args("SKYPORT-SRV-42", &icmp_v4),
+            vec!["-A", "SKYPORT-SRV-42", "-s", "1.2.3.4", "-p", "icmp", "-j", "DROP"]
+        );
+
+        let icmp_v6 = validate_firewall_rule(&sample_rule(
+            "outbound",
+            "allow",
+            "ICMP",
+            "2001:db8::/32",
+            None,
+            None,
+        ))
+        .expect("valid v6 icmp allow rule");
+        assert_eq!(
+            build_rule_append_args("SKYPORT-OUT-42", &icmp_v6),
+            vec![
+                "-A",
+                "SKYPORT-OUT-42",
+                "-d",
+                "2001:db8::/32",
+                "-p",
+                "ipv6-icmp",
+                "-j",
+                "RETURN",
+            ]
+        );
     }
 
     #[test]
@@ -968,10 +1013,21 @@ mod tests {
         assert!(validate_port_spec(None, Some(80)).is_err());
         assert!(validate_port_spec(Some(2000), Some(1000)).is_err());
 
-        // Invalid protocol, action, direction
+        // Invalid protocol, icmp with ports, action, direction
         assert!(
-            validate_firewall_rule(&sample_rule("inbound", "deny", "icmp", "1.2.3.4", None, None))
+            validate_firewall_rule(&sample_rule("inbound", "deny", "sctp", "1.2.3.4", None, None))
                 .is_err()
+        );
+        assert!(
+            validate_firewall_rule(&sample_rule(
+                "inbound",
+                "deny",
+                "icmp",
+                "1.2.3.4",
+                Some(80),
+                None
+            ))
+            .is_err()
         );
         assert!(
             validate_firewall_rule(&sample_rule(

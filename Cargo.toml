@@ -1,6 +1,6 @@
 [package]
 name = "skyportd"
-version = "1.0.0-alpha13"
+version = "1.0.0-alpha14"
 edition = "2024"
 rust-version = "1.85"
 

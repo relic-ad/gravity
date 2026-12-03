@@ -688,6 +688,7 @@ async fn start_runtime_container(
 
             if retry_output.status.success() {
                 let container_id = String::from_utf8_lossy(&retry_output.stdout).trim().to_string();
+                crate::api::reset_stats_collector(server.id);
                 connect_interconnect_networks(registry, server, &container_id).await;
                 crate::firewall::sync_server_firewall(server).await;
                 set_runtime_state(registry, config, server.id, "starting", Some(&container_id), None).await?;
@@ -707,6 +708,7 @@ async fn start_runtime_container(
     }
 
     let container_id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    crate::api::reset_stats_collector(server.id);
 
     connect_interconnect_networks(registry, server, &container_id).await;
     crate::firewall::sync_server_firewall(server).await;

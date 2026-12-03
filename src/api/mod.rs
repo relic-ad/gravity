@@ -1569,6 +1569,11 @@ const STATS_COLLECTOR_IDLE: Duration = Duration::from_secs(20);
 /// Minimum delay before restarting a collector that just died, so a stopped
 /// container does not spawn a failing `docker stats` on every request.
 const STATS_COLLECTOR_RESTART_DELAY: Duration = Duration::from_secs(2);
+/// A `docker stats` stream keeps following the container it was started for.
+/// Once that container is removed and recreated under the same name, the
+/// stream only prints placeholders, so a stream that has shown nothing but
+/// placeholders for this long is restarted to pick up the current container.
+const STATS_PLACEHOLDER_LIMIT: Duration = Duration::from_secs(10);
 /// Disk usage is recomputed in the background once it is older than this.
 /// Walking a large volume is expensive, so readers never wait for it after
 /// the first computation.
@@ -1586,6 +1591,9 @@ struct CollectorState {
     last_read: Instant,
     alive: bool,
     died_at: Option<Instant>,
+    /// Set when the container was recreated: the stream watches a container
+    /// that no longer exists and must end.
+    retired: bool,
 }
 
 impl StatsCollector {
@@ -1620,6 +1628,30 @@ pub(crate) fn forget_resource_snapshot(server_id: u64) {
         .remove(&server_id);
 }
 
+/// Ends the stats stream of a server whose container was just (re)created, so
+/// the next reader starts one that follows the new container at once.
+pub(crate) fn reset_stats_collector(server_id: u64) {
+    let mut cache = RESOURCE_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    if let Some(collector) = cache
+        .get_mut(&server_id)
+        .and_then(|entry| entry.collector.take())
+    {
+        collector.lock().retired = true;
+        collector.updated.notify_waiters();
+    }
+}
+
+/// Whether a `docker stats` sample describes a running container. A stopped
+/// or removed container keeps printing placeholders ("--") or all zeros.
+fn stats_sample_is_running(stats: &Value) -> bool {
+    !stats["MemUsage"]
+        .as_str()
+        .is_some_and(|usage| usage.starts_with("--") || usage.starts_with("0B /"))
+}
+
 /// Returns the running collector of a server, starting one if needed.
 fn collector_for(server_id: u64) -> Option<Arc<StatsCollector>> {
     let mut cache = RESOURCE_CACHE
@@ -1649,6 +1681,7 @@ fn collector_for(server_id: u64) -> Option<Arc<StatsCollector>> {
             last_read: Instant::now(),
             alive: true,
             died_at: None,
+            retired: false,
         }),
         updated: tokio::sync::Notify::new(),
     });
@@ -1678,6 +1711,7 @@ async fn run_stats_collector(server_id: u64, collector: Arc<StatsCollector>) {
         if let Some(stdout) = child.stdout.take() {
             let mut lines = BufReader::new(stdout).lines();
             let mut idle_check = time::interval(Duration::from_secs(1));
+            let mut placeholders_since: Option<Instant> = None;
 
             loop {
                 tokio::select! {
@@ -1691,19 +1725,27 @@ async fn run_stats_collector(server_id: u64, collector: Arc<StatsCollector>) {
                         };
 
                         if let Ok(stats) = serde_json::from_str::<Value>(&line[start..=end]) {
-                            // A stopped or removed container keeps printing
-                            // placeholders ("--") or all zeros.
-                            let running = !stats["MemUsage"]
-                                .as_str()
-                                .is_some_and(|usage| usage.starts_with("--") || usage.starts_with("0B /"));
+                            let running = stats_sample_is_running(&stats);
 
                             collector.lock().sample =
                                 Some((Instant::now(), running.then_some(stats)));
                             collector.updated.notify_waiters();
+
+                            if running {
+                                placeholders_since = None;
+                            } else if placeholders_since
+                                .get_or_insert_with(Instant::now)
+                                .elapsed()
+                                >= STATS_PLACEHOLDER_LIMIT
+                            {
+                                break;
+                            }
                         }
                     }
                     _ = idle_check.tick() => {
-                        if collector.lock().last_read.elapsed() > STATS_COLLECTOR_IDLE {
+                        let state = collector.lock();
+
+                        if state.retired || state.last_read.elapsed() > STATS_COLLECTOR_IDLE {
                             break;
                         }
                     }
@@ -1743,7 +1785,7 @@ async fn latest_container_stats(server_id: u64) -> Option<Value> {
                 }
             }
 
-            if !state.alive {
+            if !state.alive || state.retired {
                 return None;
             }
         }
@@ -3344,5 +3386,57 @@ mod tests {
             .unwrap();
         assert_eq!(event, "auth success");
         let _ = socket.close(None).await;
+    }
+
+    fn test_collector() -> Arc<StatsCollector> {
+        Arc::new(StatsCollector {
+            state: std::sync::Mutex::new(CollectorState {
+                sample: Some((Instant::now(), Some(json!({ "MemUsage": "870MiB / 2GiB" })))),
+                last_read: Instant::now(),
+                alive: true,
+                died_at: None,
+                retired: false,
+            }),
+            updated: tokio::sync::Notify::new(),
+        })
+    }
+
+    #[test]
+    fn resetting_the_stats_collector_retires_the_stream_of_the_old_container() {
+        let server_id = 990_001;
+        let collector = test_collector();
+        let disk = {
+            let mut cache = RESOURCE_CACHE.lock().unwrap();
+            let entry = cache.entry(server_id).or_default();
+            entry.collector = Some(Arc::clone(&collector));
+            Arc::clone(&entry.disk)
+        };
+
+        reset_stats_collector(server_id);
+
+        assert!(collector.lock().retired, "the old stream must end");
+        {
+            let cache = RESOURCE_CACHE.lock().unwrap();
+            let entry = cache.get(&server_id).expect("entry kept");
+            assert!(entry.collector.is_none(), "the next reader starts a new stream");
+            assert!(Arc::ptr_eq(&entry.disk, &disk), "the disk cache survives a recreate");
+        }
+
+        forget_resource_snapshot(server_id);
+    }
+
+    #[test]
+    fn resetting_the_stats_collector_of_an_unknown_server_does_nothing() {
+        reset_stats_collector(990_002);
+
+        assert!(!RESOURCE_CACHE.lock().unwrap().contains_key(&990_002));
+    }
+
+    #[test]
+    fn placeholder_stats_samples_are_not_running() {
+        assert!(stats_sample_is_running(&json!({ "MemUsage": "870.2MiB / 2GiB" })));
+        assert!(!stats_sample_is_running(&json!({ "MemUsage": "-- / --" })));
+        assert!(!stats_sample_is_running(&json!({ "MemUsage": "0B / 0B" })));
+        assert!(stats_sample_is_running(&json!({})));
     }
 }

@@ -1,4 +1,4 @@
-![Skyport Daemon Logo]([https://i.ibb.co/pvWSzcQz/sklyportd.png)
+![Skyport Daemon Logo](https://i.ibb.co/pvWSzcQz/sklyportd.png)
 
 # skyportd
 

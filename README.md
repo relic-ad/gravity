@@ -1,4 +1,4 @@
-![Skyport Daemon Logo]([https://i.ibb.co/ksXNfYKD/The-next-step-for-Arc-Code-98.png](https://i.ibb.co/pvWSzcQz/sklyportd.png))
+![Skyport Daemon Logo]([https://i.ibb.co/pvWSzcQz/sklyportd.png)
 
 # skyportd
 

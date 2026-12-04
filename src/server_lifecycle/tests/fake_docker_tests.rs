@@ -508,13 +508,72 @@ async fn panel_runtime_updates_are_best_effort() {
     let error = notify_panel_runtime_update(&f.config, server.id, "x", None)
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("panel rejected"), "{error}");
+    assert!(matches!(error, PanelNotifyError::Unreachable(_)), "{error:?}");
 
     // Without a daemon secret nothing is sent.
     let mut config = f.config.clone();
     config.panel.daemon_secret = None;
     notify_panel_runtime_update(&config, server.id, "x", None).await.unwrap();
     assert_eq!(f.panel.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn runtime_updates_the_panel_missed_are_sent_again() {
+    let f = fixture().await;
+    let server = support::server(200_092);
+    f.add(&server);
+    let path = "/api/daemon/servers/200092/runtime";
+    f.panel.respond(path, 503, serde_json::json!({}));
+
+    set_runtime_state(&f.registry, &f.config, server.id, "install_failed", None, Some("exit 1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.registry.list_unreported_for_node(server.node_id).unwrap(),
+        vec![(server.id, "install_failed".to_string(), Some("exit 1".to_string()))]
+    );
+
+    // Still down: the sweep tries once and keeps the change.
+    report_unreported_states(&f.registry, &f.config, server.node_id).await;
+    assert_eq!(f.panel.requests_to(path).len(), 2);
+    assert_eq!(f.registry.list_unreported_for_node(server.node_id).unwrap().len(), 1);
+
+    // Back up: the change is delivered once and then forgotten.
+    f.panel.respond(path, 200, serde_json::json!({ "ok": true }));
+    report_unreported_states(&f.registry, &f.config, server.node_id).await;
+    report_unreported_states(&f.registry, &f.config, server.node_id).await;
+    let requests = f.panel.requests_to(path);
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[2].body["status"], "install_failed");
+    assert_eq!(requests[2].body["last_error"], "exit 1");
+    assert!(f.registry.list_unreported_for_node(server.node_id).unwrap().is_empty());
+
+    // A change made without a callback (a power action) is picked up too, and
+    // the panel hears `installing` for the daemon's own `pending`.
+    f.registry.set_server_runtime(server.id, "pending", None, None).unwrap();
+    report_unreported_states(&f.registry, &f.config, server.node_id).await;
+    let requests = f.panel.requests_to(path);
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[3].body["status"], "installing");
+    assert!(requests[3].body["last_error"].is_null());
+    assert!(f.registry.list_unreported_for_node(server.node_id).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn runtime_updates_the_panel_refuses_are_not_retried() {
+    let f = fixture().await;
+    let server = support::server(200_093);
+    f.add(&server);
+    let path = "/api/daemon/servers/200093/runtime";
+    f.panel.respond(path, 404, serde_json::json!({}));
+
+    set_runtime_state(&f.registry, &f.config, server.id, "offline", None, None)
+        .await
+        .unwrap();
+    report_unreported_states(&f.registry, &f.config, server.node_id).await;
+
+    assert_eq!(f.panel.requests_to(path).len(), 1);
+    assert!(f.registry.list_unreported_for_node(server.node_id).unwrap().is_empty());
 }
 
 #[tokio::test]

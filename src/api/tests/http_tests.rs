@@ -646,11 +646,26 @@ async fn power_signals_drive_the_container() {
     assert!(console_contains(&api.registry, server.id, "Server killed successfully."));
     assert!(docker.calls().contains(&"kill skyport-server-100071".to_string()));
 
-    // Reinstall clears the volume.
+    // Reinstall clears the volume in the background, then hands the server to
+    // the lifecycle worker.
     std::fs::write(volume.join("world.dat"), "x").unwrap();
-    power(&api, server.id, "reinstall").await;
-    assert_eq!(api.registry.get_server_status(server.id).unwrap().as_deref(), Some("pending"));
+    assert_eq!(power(&api, server.id, "reinstall").await.0, HttpStatus::OK);
+    assert!(
+        support::eventually(Duration::from_secs(5), || api
+            .registry
+            .get_server_status(server.id)
+            .unwrap()
+            .as_deref()
+            == Some("pending"))
+        .await
+    );
     assert!(volume.is_dir() && !volume.join("world.dat").exists());
+    assert!(console_contains(&api.registry, server.id, "The server will now be installed again."));
+
+    // While it waits for the install, only another reinstall is accepted.
+    let refused = power(&api, server.id, "start").await;
+    assert_eq!(refused.0, HttpStatus::CONFLICT, "{:?}", refused.1);
+    assert!(refused.1.to_string().contains("installing"), "{:?}", refused.1);
 
     let bad = api
         .call(Method::POST, "/api/daemon/servers/100071/power", json!({"signal": "explode"}))

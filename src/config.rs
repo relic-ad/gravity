@@ -32,6 +32,9 @@ pub struct DockerSection {
     /// The install container mounts the tenant-controlled volume, so a
     /// privileged one can take over the host. Off by default.
     pub allow_privileged_installs: bool,
+    /// Minutes an install script may run before it is stopped and the
+    /// install marked failed. `0` lets installs run for as long as they take.
+    pub install_timeout_minutes: u64,
 }
 
 impl Default for DockerSection {
@@ -41,11 +44,18 @@ impl Default for DockerSection {
             container_log_max_size: "10m".to_string(),
             container_log_max_file: 3,
             allow_privileged_installs: false,
+            install_timeout_minutes: 120,
         }
     }
 }
 
 impl DockerSection {
+    /// How long an install may run, `None` for no limit.
+    pub fn install_timeout(&self) -> Option<std::time::Duration> {
+        (self.install_timeout_minutes > 0)
+            .then(|| std::time::Duration::from_secs(self.install_timeout_minutes.saturating_mul(60)))
+    }
+
     /// `docker run` flags that bound the size of a container's logs.
     pub fn container_log_args(&self) -> Vec<String> {
         let driver = self.container_log_driver.trim();
@@ -787,6 +797,7 @@ mod tests {
             container_log_max_size: " ".to_string(),
             container_log_max_file: 0,
             allow_privileged_installs: false,
+            install_timeout_minutes: 0,
         };
         assert_eq!(local.container_log_args(), vec!["--log-driver=local".to_string()]);
 

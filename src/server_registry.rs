@@ -468,17 +468,12 @@ impl ServerRegistry {
 
     pub fn upsert_server(&self, server: &ManagedServerRecord) -> Result<()> {
         let connection = self.open()?;
-        let existing_runtime = self.server_runtime(&connection, server.id)?;
 
-        let status = existing_runtime
-            .as_ref()
-            .map(|runtime| runtime.status.clone())
-            .unwrap_or_else(|| server.status.clone());
-        let container_id = existing_runtime
-            .as_ref()
-            .and_then(|runtime| runtime.container_id.clone());
-        let last_error = existing_runtime.and_then(|runtime| runtime.last_error);
-
+        // The runtime columns (status, container id, last error) belong to the
+        // daemon once a server exists: an update from the panel never resets
+        // them. The conflict clause leaves them untouched in the same
+        // statement, so a sync racing a status change cannot write back a
+        // stale status.
         connection.execute(
             r#"
             INSERT INTO servers (
@@ -507,7 +502,6 @@ impl ServerRegistry {
             ON CONFLICT(id) DO UPDATE SET
                 node_id = excluded.node_id,
                 name = excluded.name,
-                status = excluded.status,
                 volume_path = excluded.volume_path,
                 created_at = excluded.created_at,
                 updated_at = excluded.updated_at,
@@ -541,15 +535,13 @@ impl ServerRegistry {
                 allocations_json = excluded.allocations_json,
                 firewall_rules_json = excluded.firewall_rules_json,
                 interconnects_json = excluded.interconnects_json,
-                workflows_json = excluded.workflows_json,
-                container_id = excluded.container_id,
-                last_error = excluded.last_error
+                workflows_json = excluded.workflows_json
             "#,
             params![
                 server.id,
                 server.node_id,
                 server.name,
-                status,
+                server.status,
                 server.volume_path,
                 server.created_at,
                 server.updated_at,
@@ -584,11 +576,13 @@ impl ServerRegistry {
                 serde_json::to_string(&server.firewall_rules)?,
                 serde_json::to_string(&server.interconnects)?,
                 serde_json::to_string(&server.workflows)?,
-                container_id,
-                last_error,
+                None::<String>,
+                None::<String>,
             ],
         )?;
-        self.console.publish_status(server.id, &status);
+        if let Some(runtime) = self.server_runtime(&connection, server.id)? {
+            self.console.publish_status(server.id, &runtime.status);
+        }
 
         Ok(())
     }
@@ -757,6 +751,49 @@ impl ServerRegistry {
         Ok(servers)
     }
 
+    /// `(id, status, last_error)` of the node's servers whose status or last
+    /// error the panel has not acknowledged yet. A failed callback leaves the
+    /// server here, so the change is sent again instead of being lost.
+    pub fn list_unreported_for_node(
+        &self,
+        node_id: u64,
+    ) -> Result<Vec<(u64, String, Option<String>)>> {
+        let connection = self.open()?;
+        let mut statement = connection.prepare(
+            "SELECT id, status, last_error FROM servers
+             WHERE node_id = ?1 AND (reported_status IS NOT status OR reported_error IS NOT last_error)
+             ORDER BY id ASC",
+        )?;
+        let rows = statement.query_map(params![node_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        let mut servers = Vec::new();
+
+        for row in rows {
+            servers.push(row?);
+        }
+
+        Ok(servers)
+    }
+
+    /// Records that the panel acknowledged `status` and `last_error`, unless
+    /// the server has changed again since they were sent.
+    pub fn mark_reported(
+        &self,
+        server_id: u64,
+        status: &str,
+        last_error: Option<&str>,
+    ) -> Result<()> {
+        let connection = self.open()?;
+        connection.execute(
+            "UPDATE servers SET reported_status = ?2, reported_error = ?3
+             WHERE id = ?1 AND status = ?2 AND last_error IS ?3",
+            params![server_id, status, last_error],
+        )?;
+
+        Ok(())
+    }
+
     fn open(&self) -> Result<Connection> {
         let connection = Connection::open(&self.db_path)
             .with_context(|| format!("failed to open {}", self.db_path.display()))?;
@@ -850,6 +887,13 @@ impl ServerRegistry {
             )?;
         }
 
+        // What the panel last acknowledged; see `list_unreported_for_node`.
+        for column in ["reported_status", "reported_error"] {
+            if !existing_columns.iter().any(|existing| existing == column) {
+                connection.execute(&format!("ALTER TABLE servers ADD COLUMN {column} TEXT"), [])?;
+            }
+        }
+
         Ok(())
     }
 
@@ -872,15 +916,9 @@ impl ServerRegistry {
     ) -> Result<Option<ServerRuntime>> {
         connection
             .query_row(
-                "SELECT status, container_id, last_error FROM servers WHERE id = ?1",
+                "SELECT status FROM servers WHERE id = ?1",
                 params![server_id],
-                |row| {
-                    Ok(ServerRuntime {
-                        status: row.get(0)?,
-                        container_id: row.get(1)?,
-                        last_error: row.get(2)?,
-                    })
-                },
+                |row| Ok(ServerRuntime { status: row.get(0)? }),
             )
             .optional()
             .context("failed to load server runtime state")
@@ -890,8 +928,6 @@ impl ServerRegistry {
 #[derive(Debug)]
 struct ServerRuntime {
     status: String,
-    container_id: Option<String>,
-    last_error: Option<String>,
 }
 
 const SERVER_SELECT_SQL: &str = r#"

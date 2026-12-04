@@ -12,8 +12,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use url::{Host, Url};
 
-use crate::api::{container_is_running, runtime_container_name, send_command_to_server};
-use crate::docker::{DockerOutput, docker_command};
+use crate::api::send_command_to_server;
 use crate::config::DaemonConfig;
 use crate::server_registry::{ManagedServerRecord, ManagedServerWorkflow, ManagedServerWorkflowStep, ServerRegistry};
 
@@ -579,34 +578,9 @@ async fn execute_action(
         }
         "power_start" | "power_stop" | "power_restart" | "power_kill" => {
             let signal = action.kind.strip_prefix("power_").unwrap_or("stop");
-            let container_name = runtime_container_name(server.id);
-
-            match signal {
-                "start" => {
-                    // Starting is handled by the lifecycle reconciler via status change
-                    registry.set_server_runtime(server.id, "starting", None, None)?;
-                }
-                "stop" => {
-                    if container_is_running(server.id).await? {
-                        let stop_cmd = &server.cargo.config_stop;
-                        if !stop_cmd.is_empty() {
-                            let _ = send_command_to_server(registry, server, stop_cmd).await;
-                        }
-                    }
-                }
-                "restart" => {
-                    registry.set_server_runtime(server.id, "restarting", None, None)?;
-                }
-                "kill" => {
-                    let _ = docker_command()
-                        .arg("kill")
-                        .arg(&container_name)
-                        .docker_output()
-                        .await;
-                    registry.set_server_runtime(server.id, "offline", None, None)?;
-                }
-                _ => {}
-            }
+            // The record may be stale by the time the action runs.
+            let current = registry.get_server(server.id)?.unwrap_or_else(|| server.clone());
+            crate::api::request_server_power(registry, &current, signal).await?;
         }
         "create_backup" => {
             let _ = registry.append_console_message(

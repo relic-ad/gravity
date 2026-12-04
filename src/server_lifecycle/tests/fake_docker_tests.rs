@@ -687,6 +687,43 @@ async fn the_lifecycle_service_reconciles_servers_on_each_tick() {
 }
 
 #[tokio::test]
+async fn the_boot_sweep_removes_containers_of_unknown_servers_and_stale_installs() {
+    let _global = support::global_docker_lock().await;
+    let (_directory, registry) = support::registry();
+    let global = fake_docker("global");
+
+    // An empty registry never sweeps: it may simply not be synced yet.
+    global.on("ps", "printf 'skyport-server-200141\\t200141\\n'");
+    assert_eq!(sweep_orphan_containers(&registry, support::NODE_ID).await.unwrap(), 0);
+    assert!(global.calls().is_empty());
+
+    registry.upsert_server(&support::server(200_140)).unwrap();
+    global.on(
+        "ps",
+        r#"case "$*" in
+  *label=*) printf 'skyport-server-200140\t200140\nskyport-server-200141\t200141\nunrelated\t200142\n';;
+  *) printf 'skyport-install-200143\t\n';;
+esac"#,
+    );
+    let orphan = fake_docker(200_141);
+    orphan.on("rm", "exit 0");
+    let kept = fake_docker(200_140);
+    kept.on("rm", "exit 0");
+    let install = fake_docker(200_143);
+    install.on("rm", "echo 'busy' >&2; exit 1");
+
+    assert_eq!(sweep_orphan_containers(&registry, support::NODE_ID).await.unwrap(), 1);
+    assert_eq!(orphan.calls(), vec!["rm -f skyport-server-200141"]);
+    assert_eq!(install.calls(), vec!["rm -f skyport-install-200143"]);
+    assert!(kept.calls().is_empty());
+    assert_eq!(global.calls_starting("ps -a --filter").len(), 2);
+
+    global.on("ps", "echo 'daemon down' >&2; exit 1");
+    assert!(sweep_orphan_containers(&registry, support::NODE_ID).await.is_err());
+    global.off("ps");
+}
+
+#[tokio::test]
 async fn running_container_listing_uses_one_docker_ps() {
     let _global = support::global_docker_lock().await;
     let global = fake_docker("global");

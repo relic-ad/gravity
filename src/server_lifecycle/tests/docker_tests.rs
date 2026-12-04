@@ -145,6 +145,7 @@ async fn daemon_restart_does_not_restart_running_servers() {
             tick_interval: Duration::from_secs(5),
             shutdown_timeout: Duration::from_secs(30),
             allow_private_webhooks: false,
+            allow_private_downloads: false,
         },
         panel: PanelSection {
             url: "http://127.0.0.1:1".to_string(),
@@ -156,6 +157,9 @@ async fn daemon_restart_does_not_restart_running_servers() {
         logging: LoggingSection {
             level: "info".to_string(),
             format: LogFormat::Pretty,
+            file: String::new(),
+            file_max_mib: 20,
+            file_keep: 5,
         },
         runtime: RuntimeSection { worker_threads: 0 },
         node: None,
@@ -244,6 +248,7 @@ async fn pending_servers_boot_and_crashed_containers_are_restarted() {
             tick_interval: Duration::from_secs(5),
             shutdown_timeout: Duration::from_secs(30),
             allow_private_webhooks: false,
+            allow_private_downloads: false,
         },
         panel: PanelSection {
             url: "http://127.0.0.1:1".to_string(),
@@ -255,6 +260,9 @@ async fn pending_servers_boot_and_crashed_containers_are_restarted() {
         logging: LoggingSection {
             level: "info".to_string(),
             format: LogFormat::Pretty,
+            file: String::new(),
+            file_max_mib: 20,
+            file_keep: 5,
         },
         runtime: RuntimeSection { worker_threads: 0 },
         node: None,

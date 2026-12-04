@@ -18,22 +18,157 @@ const RESET: &str = "\x1b[0m";
 const DEFAULT: &str = "";
 
 pub fn init(config: &LoggingSection, level_override: Option<&str>) -> Result<()> {
-    let env_filter = build_env_filter(config, level_override)?;
+    use tracing_subscriber::Layer;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
 
-    let builder = tracing_subscriber::fmt()
-        .with_env_filter(env_filter)
+    type BoxedLayer = Box<dyn Layer<tracing_subscriber::Registry> + Send + Sync>;
+    let mut layers: Vec<BoxedLayer> = Vec::new();
+
+    let stdout = tracing_subscriber::fmt::layer()
         .with_target(true)
         .with_timer(UtcTime::rfc_3339());
+    let filter = build_env_filter(config, level_override)?;
+    layers.push(match config.format {
+        LogFormat::Pretty => stdout
+            .event_format(SkyportPrettyFormatter)
+            .with_filter(filter)
+            .boxed(),
+        LogFormat::Json => stdout.json().with_filter(filter).boxed(),
+    });
 
-    match config.format {
-        LogFormat::Pretty => builder
-            .event_format(SkyportPrettyFormatter::default())
-            .try_init()
-            .map_err(anyhow::Error::msg)?,
-        LogFormat::Json => builder.json().try_init().map_err(anyhow::Error::msg)?,
+    if let Some(writer) = RotatingFile::open(config)? {
+        let file = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_target(true)
+            .with_timer(UtcTime::rfc_3339())
+            .with_writer(writer);
+        let filter = build_env_filter(config, level_override)?;
+        layers.push(match config.format {
+            LogFormat::Pretty => file.with_filter(filter).boxed(),
+            LogFormat::Json => file.json().with_filter(filter).boxed(),
+        });
     }
 
+    tracing_subscriber::registry()
+        .with(layers)
+        .try_init()
+        .map_err(anyhow::Error::msg)?;
+
     Ok(())
+}
+
+/// A log file rotated by size: once a write would take it past `max_bytes`
+/// it becomes `<file>.1` (older ones shift up, the oldest past `keep` is
+/// dropped) and a fresh file is started.
+#[derive(Clone)]
+pub struct RotatingFile {
+    inner: std::sync::Arc<std::sync::Mutex<RotatingState>>,
+}
+
+struct RotatingState {
+    path: std::path::PathBuf,
+    file: std::fs::File,
+    size: u64,
+    max_bytes: u64,
+    keep: u32,
+}
+
+impl RotatingFile {
+    /// The writer for `config.file`, or `None` when file logging is off.
+    pub fn open(config: &LoggingSection) -> Result<Option<Self>> {
+        let path = config.file.trim();
+        if path.is_empty() {
+            return Ok(None);
+        }
+        Self::create(
+            std::path::PathBuf::from(path),
+            config.file_max_mib.max(1).saturating_mul(1024 * 1024),
+            config.file_keep,
+        )
+        .map(Some)
+    }
+
+    fn create(path: std::path::PathBuf, max_bytes: u64, keep: u32) -> Result<Self> {
+        use anyhow::Context;
+
+        if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+        let file = open_log(&path).with_context(|| format!("failed to open {}", path.display()))?;
+        let size = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+
+        Ok(Self {
+            inner: std::sync::Arc::new(std::sync::Mutex::new(RotatingState {
+                path,
+                file,
+                size,
+                max_bytes,
+                keep,
+            })),
+        })
+    }
+}
+
+fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o640);
+    options.open(path)
+}
+
+impl RotatingState {
+    fn rotated(&self, index: u32) -> std::path::PathBuf {
+        let mut name = self.path.clone().into_os_string();
+        name.push(format!(".{index}"));
+        name.into()
+    }
+
+    fn rotate(&mut self) -> std::io::Result<()> {
+        if self.keep == 0 {
+            self.file.set_len(0)?;
+        } else {
+            let _ = std::fs::remove_file(self.rotated(self.keep));
+            for index in (1..self.keep).rev() {
+                let _ = std::fs::rename(self.rotated(index), self.rotated(index + 1));
+            }
+            std::fs::rename(&self.path, self.rotated(1))?;
+            self.file = open_log(&self.path)?;
+        }
+        self.size = 0;
+        Ok(())
+    }
+}
+
+impl std::io::Write for RotatingFile {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        let mut state = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.size > 0 && state.size + buffer.len() as u64 > state.max_bytes {
+            // A failed rotation keeps appending rather than losing the line.
+            let _ = state.rotate();
+        }
+        state.file.write_all(buffer)?;
+        state.size += buffer.len() as u64;
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .file
+            .flush()
+    }
+}
+
+impl<'writer> tracing_subscriber::fmt::MakeWriter<'writer> for RotatingFile {
+    type Writer = RotatingFile;
+
+    fn make_writer(&'writer self) -> Self::Writer {
+        self.clone()
+    }
 }
 
 #[derive(Default)]
@@ -191,6 +326,9 @@ mod tests {
         let config = LoggingSection {
             level: "info".to_string(),
             format: LogFormat::Pretty,
+            file: String::new(),
+            file_max_mib: 20,
+            file_keep: 5,
         };
 
         let filter = build_env_filter(&config, Some("debug")).unwrap();
@@ -317,6 +455,9 @@ mod tests {
         let config = |level: &str| LoggingSection {
             level: level.to_string(),
             format: LogFormat::Json,
+            file: String::new(),
+            file_max_mib: 20,
+            file_keep: 5,
         };
 
         assert!(build_env_filter(&config("info"), Some("[[[")).is_err());
@@ -328,5 +469,46 @@ mod tests {
             );
             assert!(build_env_filter(&config("[[["), None).is_err());
         }
+    }
+
+    #[test]
+    fn log_files_rotate_by_size_and_keep_a_bounded_history() {
+        use std::io::Write;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("logs/skyportd.log");
+        let mut writer = RotatingFile::create(path.clone(), 10, 2).unwrap();
+        for line in ["aaaaaaa\n", "bbbbbbb\n", "ccccccc\n", "ddddddd\n"] {
+            writer.write_all(line.as_bytes()).unwrap();
+        }
+        let read = |suffix: &str| {
+            std::fs::read_to_string(format!("{}{suffix}", path.display())).unwrap_or_default()
+        };
+        assert_eq!(read(""), "ddddddd\n");
+        assert_eq!(read(".1"), "ccccccc\n");
+        assert_eq!(read(".2"), "bbbbbbb\n");
+        assert!(!std::path::Path::new(&format!("{}.3", path.display())).exists());
+
+        // Reopening appends and counts what is already there.
+        let mut reopened = RotatingFile::create(path.clone(), 10, 2).unwrap();
+        reopened.write_all(b"e\n").unwrap();
+        assert_eq!(read(""), "ddddddd\ne\n");
+        reopened.write_all(b"ffff\n").unwrap();
+        assert_eq!(read(""), "ffff\n");
+        assert_eq!(read(".1"), "ddddddd\ne\n");
+
+        // keep = 0 truncates in place.
+        let mut single = RotatingFile::create(directory.path().join("one.log"), 4, 0).unwrap();
+        single.write_all(b"abc\n").unwrap();
+        single.write_all(b"xyz\n").unwrap();
+        assert_eq!(std::fs::read_to_string(directory.path().join("one.log")).unwrap(), "xyz\n");
+
+        let off = LoggingSection {
+            level: "info".to_string(),
+            format: LogFormat::Json,
+            file: " ".to_string(),
+            file_max_mib: 1,
+            file_keep: 1,
+        };
+        assert!(RotatingFile::open(&off).unwrap().is_none());
     }
 }

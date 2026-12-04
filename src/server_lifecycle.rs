@@ -201,6 +201,13 @@ impl ServerLifecycleService {
 
         info!("server lifecycle service started");
 
+        let node_id = self.config_rx.borrow().panel.node_id;
+        if let Some(node_id) = node_id {
+            if let Err(error) = sweep_orphan_containers(&self.server_registry, node_id).await {
+                warn!(error = %error, "failed to sweep orphaned containers");
+            }
+        }
+
         loop {
             select! {
                 _ = self.cancellation.cancelled() => {
@@ -688,6 +695,9 @@ async fn provision_and_install(
     }
 
     command.arg(install_image).arg("-c").arg(&install_script);
+    // `docker run` pulls a missing install image with this login.
+    let _registry_auth =
+        crate::docker::apply_registry_auth(&mut command, &config.docker.registries, install_image)?;
 
     let install_permit = select! {
         _ = cancellation.cancelled() => return Ok(()),
@@ -861,6 +871,8 @@ async fn start_runtime_container(
     )?;
     let mut pull_command = docker_command();
     pull_command.arg("pull").arg(&image);
+    let _registry_auth =
+        crate::docker::apply_registry_auth(&mut pull_command, &config.docker.registries, &image)?;
     let pull_status = run_streaming_command(
         pull_command,
         registry,
@@ -2066,6 +2078,73 @@ async fn release_server_ports_if_occupied(server: &ManagedServerRecord) {
     }
 }
 
+/// Removes containers this daemon created but no longer tracks: runtime
+/// containers labelled with a server id the registry does not know (the
+/// server was deleted while the daemon was down), and install containers,
+/// which cannot be running legitimately before the lifecycle loop starts.
+/// Skipped when the registry has no servers at all, so a wiped or not yet
+/// synced registry never takes running servers down. Returns the number of
+/// containers removed.
+async fn sweep_orphan_containers(registry: &ServerRegistry, node_id: u64) -> Result<usize> {
+    let known: HashSet<u64> = registry
+        .list_server_statuses_for_node(node_id)?
+        .into_iter()
+        .map(|(server_id, _)| server_id)
+        .collect();
+    if known.is_empty() {
+        return Ok(0);
+    }
+
+    let mut orphans = Vec::new();
+    for filter in [
+        format!("label={SKYPORT_SERVER_ID_LABEL}"),
+        "name=^skyport-install-".to_string(),
+    ] {
+        let output = docker_command()
+            .args(["ps", "-a", "--filter", &filter, "--format"])
+            .arg(format!("{{{{.Names}}}}\t{{{{.Label \"{SKYPORT_SERVER_ID_LABEL}\"}}}}"))
+            .docker_output()
+            .await
+            .context("failed to list containers")?;
+        if !output.status.success() {
+            bail!("docker ps failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+        }
+        orphans.extend(orphan_containers(&String::from_utf8_lossy(&output.stdout), &known));
+    }
+    orphans.sort();
+    orphans.dedup();
+
+    let mut removed = 0;
+    for name in orphans {
+        let output = docker_command()
+            .args(["rm", "-f", &name])
+            .docker_output()
+            .await;
+        if output.is_ok_and(|output| output.status.success()) {
+            info!(container = %name, "removed an orphaned container");
+            removed += 1;
+        } else {
+            warn!(container = %name, "failed to remove an orphaned container");
+        }
+    }
+
+    Ok(removed)
+}
+
+/// Picks orphans from `docker ps` lines of `<name>\t<server id label>`.
+fn orphan_containers(listing: &str, known: &HashSet<u64>) -> Vec<String> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let (name, label) = line.trim().split_once('\t').unwrap_or((line.trim(), ""));
+            let install = name.starts_with("skyport-install-");
+            let runtime = name.starts_with("skyport-server-")
+                && label.trim().parse::<u64>().is_ok_and(|id| !known.contains(&id));
+            (install || runtime).then(|| name.to_string())
+        })
+        .collect()
+}
+
 fn release_port_ps_args(port: u64) -> Vec<String> {
     vec![
         "ps".to_string(),
@@ -2985,6 +3064,7 @@ mod tests {
                 tick_interval: Duration::from_secs(30),
                 shutdown_timeout: Duration::from_secs(30),
                 allow_private_webhooks: false,
+                allow_private_downloads: false,
             },
             panel: crate::config::PanelSection {
                 url: "http://localhost".to_string(),
@@ -2996,6 +3076,9 @@ mod tests {
             logging: crate::config::LoggingSection {
                 level: "info".to_string(),
                 format: crate::config::LogFormat::Pretty,
+                file: String::new(),
+                file_max_mib: 20,
+                file_keep: 5,
             },
             runtime: crate::config::RuntimeSection { worker_threads: 1 },
             node: None,
@@ -3139,6 +3222,7 @@ mod tests {
                 tick_interval: Duration::from_secs(30),
                 shutdown_timeout: Duration::from_secs(30),
                 allow_private_webhooks: false,
+                allow_private_downloads: false,
             },
             panel: crate::config::PanelSection {
                 url: "http://localhost".to_string(),
@@ -3150,6 +3234,9 @@ mod tests {
             logging: crate::config::LoggingSection {
                 level: "info".to_string(),
                 format: crate::config::LogFormat::Pretty,
+                file: String::new(),
+                file_max_mib: 20,
+                file_keep: 5,
             },
             runtime: crate::config::RuntimeSection { worker_threads: 1 },
             node: None,

@@ -5,6 +5,8 @@ edition = "2024"
 rust-version = "1.85"
 
 [dependencies]
+base64 = "0.22"
+tempfile = "3.19.1"
 anyhow = "1.0.98"
 async-trait = "0.1"
 axum = { version = "0.8.4", features = ["json", "ws"] }

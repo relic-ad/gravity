@@ -247,8 +247,8 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
 /// A webhook URL whose host has been resolved and vetted. Requests must go to
 /// `addrs` and nowhere else.
 #[derive(Debug)]
-struct WebhookTarget {
-    url: Url,
+pub(crate) struct WebhookTarget {
+    pub(crate) url: Url,
     /// Set when the host is a domain: the vetted addresses it is pinned to.
     pinned: Option<(String, Vec<SocketAddr>)>,
 }
@@ -257,23 +257,36 @@ struct WebhookTarget {
 /// the host resolves to must be public; resolution failures are refused
 /// (fail closed).
 async fn vet_webhook_url(url: &str, allow_private: bool) -> Result<WebhookTarget> {
-    let url = Url::parse(url).context("invalid webhook URL")?;
+    vet_outbound_url(url, allow_private, "webhook", "daemon.allow_private_webhooks").await
+}
+
+/// Vets any URL the daemon is asked to contact on a tenant's behalf: http or
+/// https only, and (unless `allow_private`) every resolved address public.
+/// `what` names the URL in errors and `setting` is the config key that lifts
+/// the private-address restriction.
+pub(crate) async fn vet_outbound_url(
+    url: &str,
+    allow_private: bool,
+    what: &str,
+    setting: &str,
+) -> Result<WebhookTarget> {
+    let url = Url::parse(url).with_context(|| format!("invalid {what} URL"))?;
 
     if !matches!(url.scheme(), "http" | "https") {
-        bail!("webhook URL must use http or https");
+        bail!("{what} URL must use http or https");
     }
 
     let port = url
         .port_or_known_default()
-        .context("webhook URL is missing a port")?;
+        .with_context(|| format!("{what} URL is missing a port"))?;
     let private_error = || {
         anyhow!(
-            "webhook URL targets a private or internal address. \
-             Set daemon.allow_private_webhooks=true in config to allow this."
+            "{what} URL targets a private or internal address. \
+             Set {setting}=true in config to allow this."
         )
     };
 
-    let (domain, addrs) = match url.host().context("webhook URL missing host")? {
+    let (domain, addrs) = match url.host().with_context(|| format!("{what} URL missing host"))? {
         Host::Ipv4(ip) => (None, vec![SocketAddr::new(IpAddr::V4(ip), port)]),
         Host::Ipv6(ip) => (None, vec![SocketAddr::new(IpAddr::V6(ip), port)]),
         Host::Domain(domain) => {
@@ -288,12 +301,12 @@ async fn vet_webhook_url(url: &str, allow_private: bool) -> Result<WebhookTarget
                 }),
             )
             .await
-            .context("webhook host resolution timed out")?
-            .context("webhook host resolution was interrupted")?
-            .with_context(|| format!("failed to resolve webhook host {domain}"))?;
+            .with_context(|| format!("{what} host resolution timed out"))?
+            .with_context(|| format!("{what} host resolution was interrupted"))?
+            .with_context(|| format!("failed to resolve {what} host {domain}"))?;
 
             if resolved.is_empty() {
-                bail!("webhook host {domain} did not resolve to any address");
+                bail!("{what} host {domain} did not resolve to any address");
             }
 
             (Some(domain), resolved)
@@ -314,8 +327,16 @@ async fn vet_webhook_url(url: &str, allow_private: bool) -> Result<WebhookTarget
 /// anywhere), no proxy, and the host pinned to the vetted addresses so a DNS
 /// rebind between the check and the connection cannot change the target.
 fn webhook_client(target: &WebhookTarget) -> Result<Client> {
-    let mut builder = Client::builder()
-        .timeout(WEBHOOK_TIMEOUT)
+    outbound_client(Client::builder().timeout(WEBHOOK_TIMEOUT), target)
+}
+
+/// Finishes `builder` for a request to a vetted `target`: no redirects, no
+/// proxy, and the host pinned to the vetted addresses.
+pub(crate) fn outbound_client(
+    builder: reqwest::ClientBuilder,
+    target: &WebhookTarget,
+) -> Result<Client> {
+    let mut builder = builder
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy();
 
@@ -323,7 +344,7 @@ fn webhook_client(target: &WebhookTarget) -> Result<Client> {
         builder = builder.resolve_to_addrs(domain, addrs);
     }
 
-    builder.build().context("failed to build webhook client")
+    builder.build().context("failed to build an outbound HTTP client")
 }
 
 async fn evaluate_workflow(

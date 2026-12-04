@@ -4,6 +4,8 @@ uuid = "00000000-0000-0000-0000-000000000000"
 tick_interval = "5s"
 shutdown_timeout = "30s"
 allow_private_webhooks = false
+# Allow "pull file from URL" to fetch from private/internal addresses.
+allow_private_downloads = false
 
 [panel]
 url = "http://127.0.0.1:8000"
@@ -12,6 +14,11 @@ configuration_token = ""
 [logging]
 level = "info"
 format = "pretty"
+# Also log to a file, rotated at file_max_mib with file_keep old files kept.
+# Empty logs to stdout only (journald picks it up under systemd).
+file = ""
+file_max_mib = 20
+file_keep = 5
 
 [runtime]
 worker_threads = 0
@@ -31,3 +38,7 @@ container_tmpfs_mib = 100
 container_pids_limit = 4096
 # TZ inside server containers; empty uses the node's timezone.
 container_timezone = ""
+# Private registry logins, used when pulling server and install images:
+# [docker.registries."ghcr.io"]
+# username = "bot"
+# password = "token"

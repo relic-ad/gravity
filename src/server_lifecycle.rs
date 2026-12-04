@@ -909,6 +909,10 @@ async fn start_runtime_container(
     // removed from the panel but its container wasn't cleaned up.
     release_server_ports_if_occupied(server).await;
 
+    for refusal in resolve_mounts(server, &config.docker).1 {
+        registry.append_console_message(server.id, "system", &refusal)?;
+    }
+
     registry.append_console_message(
         server.id,
         "system",
@@ -1280,12 +1284,13 @@ async fn apply_config_file_actions(
                     &config_replacements(rule, server),
                 )?;
             }
-            "json" | "yaml" | "yml" | "ini" => {
+            "json" | "yaml" | "yml" | "ini" | "xml" => {
                 let replacements = config_replacements(rule, server);
                 let existing = read_volume_file(volume_path, relative_path)?.unwrap_or_default();
                 let updated = match parser {
                     "json" => crate::config_parsers::apply_json(&existing, &replacements),
                     "ini" => Ok(crate::config_parsers::apply_ini(&existing, &replacements)),
+                    "xml" => crate::config_parsers::apply_xml(&existing, &replacements),
                     _ => crate::config_parsers::apply_yaml(&existing, &replacements),
                 };
 
@@ -1661,6 +1666,19 @@ fn runtime_container_run_args(
         args.push(format!("{:.2}", server.limits.cpu_limit as f64 / 100.0));
     }
 
+    if is_valid_cpuset(&server.limits.cpu_pinning) {
+        args.push(format!("--cpuset-cpus={}", server.limits.cpu_pinning.trim()));
+    }
+
+    if server.limits.io_weight > 0 {
+        args.push(format!("--blkio-weight={}", server.limits.io_weight.clamp(10, 1000)));
+    }
+
+    for mount in resolve_mounts(server, docker).0 {
+        args.push("--mount".to_string());
+        args.push(mount.docker_arg());
+    }
+
     for (key, value) in runtime_environment(server) {
         args.push("-e".to_string());
         args.push(format!("{key}={value}"));
@@ -1669,6 +1687,90 @@ fn runtime_container_run_args(
     args.push(image.to_string());
 
     args
+}
+
+/// Whether `value` is a non-empty `--cpuset-cpus` list such as `0-3,6`.
+fn is_valid_cpuset(value: &str) -> bool {
+    let value = value.trim();
+    !value.is_empty()
+        && value.len() <= 256
+        && value.split(',').all(|part| {
+            let mut bounds = part.splitn(2, '-');
+            let low = bounds.next().and_then(|cpu| cpu.parse::<u16>().ok());
+            match (low, bounds.next()) {
+                (Some(_), None) => true,
+                (Some(low), Some(high)) => high.parse::<u16>().is_ok_and(|high| high >= low),
+                _ => false,
+            }
+        })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ResolvedMount {
+    source: PathBuf,
+    target: String,
+    read_only: bool,
+}
+
+impl ResolvedMount {
+    fn docker_arg(&self) -> String {
+        let mut arg = format!("type=bind,source={},target={}", self.source.display(), self.target);
+        if self.read_only {
+            arg.push_str(",readonly");
+        }
+        arg
+    }
+}
+
+/// The mounts of `server` the node allows, and why each other one was
+/// refused. A source must resolve (symlinks followed) to a directory or file
+/// inside one of `docker.allowed_mounts`.
+fn resolve_mounts(server: &ManagedServerRecord, docker: &DockerSection) -> (Vec<ResolvedMount>, Vec<String>) {
+    let allowed: Vec<PathBuf> = docker
+        .allowed_mounts
+        .iter()
+        .filter(|root| Path::new(root.as_str()).is_absolute())
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .collect();
+    let mut mounts = Vec::new();
+    let mut refusals = Vec::new();
+
+    for mount in &server.mounts {
+        match resolve_mount(mount, &allowed) {
+            Ok(resolved) => mounts.push(resolved),
+            Err(reason) => refusals.push(format!("Mount {} was skipped: {reason}", mount.target)),
+        }
+    }
+
+    (mounts, refusals)
+}
+
+fn resolve_mount(
+    mount: &crate::server_registry::ManagedServerMount,
+    allowed: &[PathBuf],
+) -> std::result::Result<ResolvedMount, &'static str> {
+    // `--mount` separates its options with commas.
+    let unsafe_path = |path: &str| path.contains([',', '"', '\n', '\0']);
+    let target = mount.target.trim_end_matches('/');
+
+    if unsafe_path(&mount.source) || unsafe_path(&mount.target) {
+        return Err("paths may not contain commas, quotes or control characters.");
+    }
+    if !mount.target.starts_with('/')
+        || Path::new(target).components().any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err("the target must be an absolute path without '..'.");
+    }
+    if target.is_empty() || target == "/home/container" {
+        return Err("the target may not replace / or the server's own files.");
+    }
+
+    let source = std::fs::canonicalize(&mount.source).map_err(|_| "the source does not exist on this node.")?;
+    if !allowed.iter().any(|root| source.starts_with(root)) {
+        return Err("the source is not inside a directory this node allows (docker.allowed_mounts).");
+    }
+
+    Ok(ResolvedMount { source, target: target.to_string(), read_only: mount.read_only })
 }
 
 fn published_port(
@@ -2758,6 +2860,87 @@ mod tests {
     }
 
     #[test]
+    fn cpu_pinning_and_io_weight_become_docker_flags() {
+        let mut server = sample_server();
+        let docker = crate::config::DockerSection::default();
+        let args = runtime_container_run_args(&server, Path::new("/tmp/server"), "image", &docker);
+        assert!(!args.iter().any(|arg| arg.starts_with("--cpuset-cpus") || arg.starts_with("--blkio-weight")));
+
+        server.limits.cpu_pinning = " 0-3,6 ".to_string();
+        server.limits.io_weight = 5000;
+        let args = runtime_container_run_args(&server, Path::new("/tmp/server"), "image", &docker);
+        let image = args.iter().position(|arg| arg == "image").expect("image");
+        let cpuset = args.iter().position(|arg| arg == "--cpuset-cpus=0-3,6").expect("cpuset flag");
+        assert!(cpuset < image);
+        assert!(args.iter().any(|arg| arg == "--blkio-weight=1000"));
+
+        server.limits.cpu_pinning = "3-1".to_string();
+        let args = runtime_container_run_args(&server, Path::new("/tmp/server"), "image", &docker);
+        assert!(!args.iter().any(|arg| arg.starts_with("--cpuset-cpus")));
+    }
+
+    #[test]
+    fn cpusets_are_validated() {
+        for valid in ["0", "0-3", "0,2,4-7", " 1 "] {
+            assert!(super::is_valid_cpuset(valid), "{valid}");
+        }
+        for invalid in ["", "a", "1-", "-1", "3-1", "0,,1", "0;rm", "1-2-3", "99999"] {
+            assert!(!super::is_valid_cpuset(invalid), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn mounts_must_resolve_inside_an_allowed_directory() {
+        use crate::server_registry::ManagedServerMount;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let allowed = root.path().join("shared");
+        let outside = root.path().join("private");
+        std::fs::create_dir_all(allowed.join("maps")).expect("allowed dir");
+        std::fs::create_dir_all(&outside).expect("outside dir");
+        std::os::unix::fs::symlink(&outside, allowed.join("escape")).expect("symlink");
+
+        let mount = |source: &std::path::Path, target: &str, read_only| ManagedServerMount {
+            source: source.display().to_string(),
+            target: target.to_string(),
+            read_only,
+        };
+        let mut server = sample_server();
+        server.mounts = vec![
+            mount(&allowed.join("maps"), "/mnt/maps/", true),
+            mount(&outside, "/mnt/private", false),
+            mount(&allowed.join("escape"), "/mnt/escape", false),
+            mount(&allowed.join("missing"), "/mnt/missing", false),
+            mount(&allowed, "relative", false),
+            mount(&allowed, "/mnt/../etc", false),
+            mount(&allowed, "/home/container", false),
+            mount(&allowed, "/", false),
+            mount(&allowed, "/mnt/a,readonly=false", false),
+        ];
+        let docker = crate::config::DockerSection {
+            allowed_mounts: vec![allowed.display().to_string(), "relative/dir".to_string()],
+            ..Default::default()
+        };
+
+        let (mounts, refusals) = super::resolve_mounts(&server, &docker);
+        let canonical_maps = std::fs::canonicalize(allowed.join("maps")).expect("canonical");
+        assert_eq!(mounts, vec![super::ResolvedMount { source: canonical_maps.clone(), target: "/mnt/maps".to_string(), read_only: true }]);
+        assert_eq!(refusals.len(), 8, "{refusals:?}");
+        assert!(refusals[0].contains("not inside a directory"));
+        assert!(refusals[1].contains("not inside a directory"));
+        assert!(refusals[2].contains("does not exist"));
+
+        let args = runtime_container_run_args(&server, Path::new("/tmp/server"), "image", &docker);
+        let expected = format!("type=bind,source={},target=/mnt/maps,readonly", canonical_maps.display());
+        assert!(args.windows(2).any(|pair| pair[0] == "--mount" && pair[1] == expected), "{args:?}");
+        assert_eq!(args.iter().filter(|arg| *arg == "--mount").count(), 1);
+
+        let (mounts, refusals) = super::resolve_mounts(&server, &crate::config::DockerSection::default());
+        assert!(mounts.is_empty());
+        assert_eq!(refusals.len(), 9);
+    }
+
+    #[test]
     fn runtime_container_args_keep_stdin_open_for_console_commands() {
         let server = sample_server();
         let args = runtime_container_run_args(
@@ -3012,6 +3195,7 @@ mod tests {
             container_id: None,
             last_error: None,
             suspended: false,
+            mounts: Vec::new(),
             user: crate::server_registry::ManagedServerUser {
                 id: 1,
                 name: "Test".to_string(),
@@ -3021,6 +3205,8 @@ mod tests {
                 memory_mib: 1024,
                 cpu_limit: 100,
                 disk_mib: 10240,
+                cpu_pinning: String::new(),
+                io_weight: 0,
             },
             cargo: ManagedServerCargo {
                 id: 1,
@@ -3065,6 +3251,8 @@ mod tests {
                 shutdown_timeout: Duration::from_secs(30),
                 allow_private_webhooks: false,
                 allow_private_downloads: false,
+                allowed_origins: Vec::new(),
+                trusted_proxies: Vec::new(),
             },
             panel: crate::config::PanelSection {
                 url: "http://localhost".to_string(),
@@ -3223,6 +3411,8 @@ mod tests {
                 shutdown_timeout: Duration::from_secs(30),
                 allow_private_webhooks: false,
                 allow_private_downloads: false,
+                allowed_origins: Vec::new(),
+                trusted_proxies: Vec::new(),
             },
             panel: crate::config::PanelSection {
                 url: "http://localhost".to_string(),

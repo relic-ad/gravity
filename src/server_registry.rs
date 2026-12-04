@@ -239,6 +239,9 @@ pub struct ManagedServerRecord {
     /// to start it.
     #[serde(default)]
     pub suspended: bool,
+    /// Host paths bind-mounted into the runtime container.
+    #[serde(default)]
+    pub mounts: Vec<ManagedServerMount>,
     pub user: ManagedServerUser,
     pub limits: ManagedServerLimits,
     pub cargo: ManagedServerCargo,
@@ -256,6 +259,21 @@ pub struct ManagedServerLimits {
     pub memory_mib: u64,
     pub cpu_limit: u64,
     pub disk_mib: u64,
+    /// The CPUs the container may run on, in `--cpuset-cpus` form (`0-3,6`).
+    /// Empty means every CPU.
+    #[serde(default)]
+    pub cpu_pinning: String,
+    /// The block IO weight (10-1000). Zero leaves Docker's default.
+    #[serde(default)]
+    pub io_weight: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManagedServerMount {
+    pub source: String,
+    pub target: String,
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -434,7 +452,10 @@ impl ServerRegistry {
                 workflows_json TEXT NOT NULL DEFAULT '[]',
                 container_id TEXT,
                 last_error TEXT,
-                suspended INTEGER NOT NULL DEFAULT 0
+                suspended INTEGER NOT NULL DEFAULT 0,
+                cpu_pinning TEXT NOT NULL DEFAULT '',
+                io_weight INTEGER NOT NULL DEFAULT 0,
+                mounts_json TEXT NOT NULL DEFAULT '[]'
             );
             CREATE INDEX IF NOT EXISTS idx_servers_node_id ON servers (node_id);
             CREATE INDEX IF NOT EXISTS idx_servers_status ON servers (status);
@@ -492,7 +513,7 @@ impl ServerRegistry {
                 features_json, docker_images_json, file_denylist_json, file_hidden_list_json,
                 requires_privileged,
                 variables_json, definition_json, allocation_json, allocations_json, firewall_rules_json, interconnects_json, workflows_json, container_id, last_error,
-                suspended
+                suspended, cpu_pinning, io_weight, mounts_json
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8,
@@ -504,7 +525,7 @@ impl ServerRegistry {
                 ?27, ?28, ?29, ?30,
                 ?31,
                 ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40,
-                ?41
+                ?41, ?42, ?43, ?44
             )
             ON CONFLICT(id) DO UPDATE SET
                 node_id = excluded.node_id,
@@ -543,7 +564,10 @@ impl ServerRegistry {
                 firewall_rules_json = excluded.firewall_rules_json,
                 interconnects_json = excluded.interconnects_json,
                 workflows_json = excluded.workflows_json,
-                suspended = excluded.suspended
+                suspended = excluded.suspended,
+                cpu_pinning = excluded.cpu_pinning,
+                io_weight = excluded.io_weight,
+                mounts_json = excluded.mounts_json
             "#,
             params![
                 server.id,
@@ -587,6 +611,9 @@ impl ServerRegistry {
                 None::<String>,
                 None::<String>,
                 server.suspended,
+                server.limits.cpu_pinning,
+                server.limits.io_weight,
+                serde_json::to_string(&server.mounts)?,
             ],
         )?;
         if let Some(runtime) = self.server_runtime(&connection, server.id)? {
@@ -832,6 +859,16 @@ impl ServerRegistry {
             )?;
         }
 
+        for (column, definition) in [
+            ("cpu_pinning", "TEXT NOT NULL DEFAULT ''"),
+            ("io_weight", "INTEGER NOT NULL DEFAULT 0"),
+            ("mounts_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ] {
+            if !existing_columns.iter().any(|existing| existing == column) {
+                connection.execute(&format!("ALTER TABLE servers ADD COLUMN {column} {definition}"), [])?;
+            }
+        }
+
         if !existing_columns.iter().any(|column| column == "last_error") {
             connection.execute("ALTER TABLE servers ADD COLUMN last_error TEXT", [])?;
         }
@@ -957,7 +994,7 @@ SELECT
     install_script, install_container, install_entrypoint,
     features_json, docker_images_json, file_denylist_json, file_hidden_list_json,
     variables_json, requires_privileged, definition_json, allocation_json, allocations_json, firewall_rules_json, interconnects_json, workflows_json, container_id, last_error,
-    suspended
+    suspended, cpu_pinning, io_weight, mounts_json
 FROM servers
 "#;
 
@@ -979,6 +1016,7 @@ fn map_server_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ManagedServerReco
         container_id: row.get(38)?,
         last_error: row.get(39)?,
         suspended: row.get::<_, i32>(40)? != 0,
+        mounts: parse_json(row.get::<_, String>(43)?)?,
         user: ManagedServerUser {
             id: row.get(8)?,
             name: row.get(9)?,
@@ -988,6 +1026,8 @@ fn map_server_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ManagedServerReco
             memory_mib: row.get(11)?,
             cpu_limit: row.get(12)?,
             disk_mib: row.get(13)?,
+            cpu_pinning: row.get(41)?,
+            io_weight: row.get(42)?,
         },
         cargo: ManagedServerCargo {
             id: row.get(14)?,
@@ -1044,6 +1084,7 @@ mod tests {
             container_id: None,
             last_error: None,
             suspended: false,
+            mounts: Vec::new(),
             user: ManagedServerUser {
                 id: 1,
                 name: "Jane".to_string(),
@@ -1053,6 +1094,8 @@ mod tests {
                 memory_mib: 512,
                 cpu_limit: 100,
                 disk_mib: 1024,
+                cpu_pinning: String::new(),
+                io_weight: 0,
             },
             cargo: ManagedServerCargo {
                 id: 1,
@@ -1328,6 +1371,7 @@ mod tests {
             container_id: None,
             last_error: None,
             suspended: false,
+            mounts: Vec::new(),
             user: ManagedServerUser {
                 id: 5,
                 name: "Jane Doe".to_string(),
@@ -1337,6 +1381,8 @@ mod tests {
                 memory_mib: 4096,
                 cpu_limit: 200,
                 disk_mib: 20480,
+                cpu_pinning: String::new(),
+                io_weight: 0,
             },
             cargo: ManagedServerCargo {
                 id: 9,

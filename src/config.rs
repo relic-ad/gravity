@@ -48,6 +48,9 @@ pub struct DockerSection {
     /// Logins for private registries, keyed by registry host (`ghcr.io`,
     /// `docker.io`, `registry.example.com:5000`). Used for image pulls only.
     pub registries: std::collections::BTreeMap<String, crate::docker::RegistryCredentials>,
+    /// Host directories the panel may bind-mount into servers. A mount whose
+    /// source is not inside one of them is refused. Empty allows none.
+    pub allowed_mounts: Vec<String>,
 }
 
 impl Default for DockerSection {
@@ -63,6 +66,7 @@ impl Default for DockerSection {
             container_pids_limit: 4096,
             container_timezone: String::new(),
             registries: std::collections::BTreeMap::new(),
+            allowed_mounts: Vec::new(),
         }
     }
 }
@@ -168,6 +172,14 @@ pub struct DaemonSection {
     /// Lets "pull file from URL" fetch from private or internal addresses.
     #[serde(default)]
     pub allow_private_downloads: bool,
+    /// Browser origins allowed to open console websockets, besides the
+    /// panel's own. `*` allows any origin.
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
+    /// Reverse proxies (IPs or CIDRs) whose `X-Forwarded-For` is believed
+    /// when the daemon records a client's address.
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -48,7 +48,7 @@ use crate::docker::{DockerOutput, docker_command};
 use crate::server_registry::ConsoleMessageRecord;
 use crate::server_registry::{
     ManagedServerAllocation, ManagedServerCargo, ManagedServerFirewallRule,
-    ManagedServerInterconnect, ManagedServerLimits, ManagedServerWorkflow, ManagedServerWorkflowStep,
+    ManagedServerInterconnect, ManagedServerLimits, ManagedServerMount, ManagedServerWorkflow, ManagedServerWorkflowStep,
     ManagedServerRecord, ManagedServerUser, ManagedServerVariable, ServerRegistry,
 };
 
@@ -302,6 +302,9 @@ pub(super) struct WsTokenPayload {
     #[serde(default)]
     permissions: Vec<String>,
     server_id: u64,
+    /// The panel user the token was issued to, for the activity log.
+    #[serde(default)]
+    user_id: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -339,6 +342,8 @@ pub(super) struct ServerPayload {
     workflows: Vec<ServerWorkflowPayload>,
     #[serde(default)]
     suspended: bool,
+    #[serde(default)]
+    mounts: Vec<ManagedServerMount>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -407,6 +412,10 @@ struct ServerLimitsPayload {
     memory_mib: u64,
     cpu_limit: u64,
     disk_mib: u64,
+    #[serde(default)]
+    cpu_pinning: String,
+    #[serde(default)]
+    io_weight: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -682,7 +691,7 @@ fn start_server(spec: ListenerSpec, state: ApiState) -> Result<RunningServer> {
 
                 axum_server::bind_rustls(server_spec.address, config)
                     .handle(server_handle)
-                    .serve(app.into_make_service())
+                    .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
                     .await
                     .context("tls api server stopped")
             }
@@ -691,7 +700,7 @@ fn start_server(spec: ListenerSpec, state: ApiState) -> Result<RunningServer> {
 
                 axum_server::bind(server_spec.address)
                     .handle(server_handle)
-                    .serve(app.into_make_service())
+                    .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
                     .await
                     .context("api server stopped")
             }
@@ -931,6 +940,7 @@ pub(super) fn build_managed_server_from_payload(payload: ServerPayload) -> Manag
         container_id: None,
         last_error: None,
         suspended: payload.suspended,
+        mounts: payload.mounts,
         user: ManagedServerUser {
             id: payload.user.id,
             name: payload.user.name,
@@ -940,6 +950,8 @@ pub(super) fn build_managed_server_from_payload(payload: ServerPayload) -> Manag
             memory_mib: payload.limits.memory_mib,
             cpu_limit: payload.limits.cpu_limit,
             disk_mib: payload.limits.disk_mib,
+            cpu_pinning: payload.limits.cpu_pinning,
+            io_weight: payload.limits.io_weight,
         },
         cargo: ManagedServerCargo {
             id: payload.cargo.id,
@@ -2873,6 +2885,8 @@ mod tests {
                 shutdown_timeout: Duration::from_secs(30),
                 allow_private_webhooks: false,
                 allow_private_downloads: false,
+                allowed_origins: Vec::new(),
+                trusted_proxies: Vec::new(),
             },
             panel: crate::config::PanelSection {
                 url: "http://localhost".to_string(),
@@ -2902,6 +2916,7 @@ mod tests {
             permissions: vec!["*".to_string()],
             protocol_version: PROTOCOL_VERSION,
             server_id,
+            user_id: None,
         };
         let payload_hex = hex_encode(serde_json::to_string(&payload).unwrap().as_bytes());
         let signature = hmac::sign(
@@ -3089,6 +3104,7 @@ mod tests {
             permissions: permissions.iter().map(|key| key.to_string()).collect(),
             protocol_version: PROTOCOL_VERSION,
             server_id,
+            user_id: None,
         };
         let payload_hex = hex_encode(serde_json::to_string(&payload).unwrap().as_bytes());
         let signature = hmac::sign(
@@ -3351,6 +3367,7 @@ mod tests {
                 permissions: vec!["console".to_string()],
                 protocol_version: PROTOCOL_VERSION,
                 server_id: 42,
+                user_id: None,
             })
             .expect("token payload json")
             .as_bytes(),
@@ -3570,6 +3587,7 @@ mod tests {
             container_id: None,
             last_error: None,
             suspended: false,
+            mounts: Vec::new(),
             user: ManagedServerUser {
                 id: 1,
                 name: "Test".to_string(),
@@ -3579,6 +3597,8 @@ mod tests {
                 memory_mib: 1024,
                 cpu_limit: 100,
                 disk_mib: 10240,
+                cpu_pinning: String::new(),
+                io_weight: 0,
             },
             cargo: ManagedServerCargo {
                 id: 1,
@@ -3824,6 +3844,46 @@ mod tests {
             .unwrap();
         assert_eq!(event, "auth success");
         let _ = socket.close(None).await;
+    }
+
+    #[tokio::test]
+    async fn websocket_upgrades_from_foreign_browser_origins_are_refused() {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let directory = tempdir().unwrap();
+        let registry = ServerRegistry::new(directory.path().join("registry.db"));
+        registry.initialize().unwrap();
+        let server = sample_managed_server();
+        registry.upsert_server(&server).unwrap();
+
+        let mut config = ws_test_config(server.node_id);
+        config.daemon.allowed_origins = vec!["https://console.example.com".to_string()];
+        let panel_origin = url::Url::parse(&config.panel.url).unwrap().origin().ascii_serialization();
+        let address = spawn_api_test_server(&registry, &config).await;
+        let url = format!(
+            "ws://{address}/api/daemon/servers/{}/ws?uuid={}&panel_version=1.0.0-alpha2&protocol_version={PROTOCOL_VERSION}",
+            server.id, config.daemon.uuid
+        );
+
+        for (origin, allowed) in [
+            ("https://evil.example.com", false),
+            (panel_origin.as_str(), true),
+            ("https://console.example.com", true),
+        ] {
+            let mut request = url.clone().into_client_request().unwrap();
+            request.headers_mut().insert("origin", origin.parse().unwrap());
+            match tokio_tungstenite::connect_async(request).await {
+                Ok((mut socket, _)) => {
+                    assert!(allowed, "{origin} was let in");
+                    let _ = socket.close(None).await;
+                }
+                Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                    assert!(!allowed, "{origin} was refused");
+                    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+                }
+                Err(error) => panic!("unexpected error for {origin}: {error}"),
+            }
+        }
     }
 
     fn test_collector() -> Arc<StatsCollector> {

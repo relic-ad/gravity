@@ -648,6 +648,8 @@ mod tests {
                 shutdown_timeout: Duration::from_secs(30),
                 allow_private_webhooks: false,
                 allow_private_downloads: false,
+                allowed_origins: Vec::new(),
+                trusted_proxies: Vec::new(),
             },
             panel: PanelSection {
                 url: url.to_string(),

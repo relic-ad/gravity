@@ -18,7 +18,7 @@ use super::{
     load_managed_server, send_command_to_server,
 };
 use axum::extract::{Path, Query, State};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::extract::ws::WebSocketUpgrade;
 use axum::Json;
 
@@ -32,7 +32,20 @@ pub(super) async fn server_ws(
     Path(server_id): Path<u64>,
     Query(query): Query<WsAuthorizationQuery>,
     State(state): State<ApiState>,
+    request: axum::http::request::Parts,
 ) -> Response {
+    let config = state.config_rx.borrow().clone();
+    let origin = request.headers.get(axum::http::header::ORIGIN).map(|value| value.to_str().unwrap_or("\u{0}"));
+    if !crate::activity::origin_allowed(origin, &config.panel.url, &config.daemon.allowed_origins) {
+        debug!(server_id, origin = ?origin, "websocket refused: origin not allowed");
+        return (axum::http::StatusCode::FORBIDDEN, "This origin may not open a console websocket.").into_response();
+    }
+    let peer = request
+        .extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0.ip());
+    let client_ip = crate::activity::client_ip(peer, &request.headers, &config.daemon.trusted_proxies);
+
     // Nothing about the server or this daemon is checked before the client
     // authenticates: see `authorize_ws`.
     ws.on_upgrade(move |socket| {
@@ -43,6 +56,7 @@ pub(super) async fn server_ws(
             server_id,
             query.uuid,
             query.protocol_version,
+            client_ip,
         )
     })
 }
@@ -105,8 +119,10 @@ pub(super) async fn handle_server_ws(
     server_id: u64,
     request_uuid: String,
     request_protocol_version: u32,
+    client_ip: Option<std::net::IpAddr>,
 ) {
     let mut authenticated = false;
+    let mut actor = crate::activity::Actor { user_id: None, ip: client_ip };
     // Like Wings: a client may send a few messages a second, and only a few
     // authentication attempts, so a broken or hostile client can't make the
     // daemon spin on HMAC checks and Docker calls.
@@ -299,6 +315,7 @@ pub(super) async fn handle_server_ws(
                                     authenticated = true;
                                     token_permissions = payload.permissions;
                                     token_exp = Some(payload.exp);
+                                    actor.user_id = payload.user_id;
                                     expiring_sent = false;
                                     auth_deadline = None;
                                     if !has_permission(&token_permissions, PERMISSION_CONTROL_CONSOLE) {
@@ -359,6 +376,7 @@ pub(super) async fn handle_server_ws(
                             &token_permissions,
                             &mut stats_subscribed,
                             &mut last_id,
+                            actor,
                         ).await {
                             Ok(()) => {}
                             Err(error) => {
@@ -495,6 +513,7 @@ pub(super) async fn send_install_state_event(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_ws_client_event(
     registry: &ServerRegistry,
     server_id: u64,
@@ -503,6 +522,7 @@ pub(super) async fn handle_ws_client_event(
     permissions: &[String],
     stats_subscribed: &mut bool,
     last_id: &mut u64,
+    actor: crate::activity::Actor,
 ) -> Result<()> {
     let server = registry
         .get_server(server_id)?
@@ -537,6 +557,12 @@ pub(super) async fn handle_ws_client_event(
             }
 
             apply_power_signal(registry, &server, signal).await?;
+            crate::activity::record(
+                server_id,
+                actor,
+                &format!("server:power.{}", event.args.first().map(String::as_str).unwrap_or_default().trim().to_ascii_lowercase()),
+                Value::Object(Default::default()),
+            );
         }
         "send command" => {
             if !has_permission(permissions, PERMISSION_CONTROL_CONSOLE) {
@@ -551,6 +577,7 @@ pub(super) async fn handle_ws_client_event(
                 .context("The send command event requires a command string.")?;
 
             send_command_to_server(registry, &server, command).await?;
+            crate::activity::record(server_id, actor, "server:console.command", serde_json::json!({ "command": command }));
         }
         _ => {
             bail!("Unsupported websocket event: {}", event.event);
@@ -868,6 +895,8 @@ mod tests {
                 shutdown_timeout: Duration::from_secs(30),
                 allow_private_webhooks: false,
                 allow_private_downloads: false,
+                allowed_origins: Vec::new(),
+                trusted_proxies: Vec::new(),
             },
             panel: crate::config::PanelSection {
                 url: "http://localhost".to_string(),
@@ -916,6 +945,7 @@ mod tests {
             container_id: None,
             last_error: None,
             suspended: false,
+            mounts: Vec::new(),
             user: ManagedServerUser {
                 id: 1,
                 name: "Test".to_string(),
@@ -925,6 +955,8 @@ mod tests {
                 memory_mib: 1024,
                 cpu_limit: 100,
                 disk_mib: 10240,
+                cpu_pinning: String::new(),
+                io_weight: 0,
             },
             cargo: ManagedServerCargo {
                 id: 1,
@@ -958,6 +990,7 @@ mod tests {
             permissions: perms(permissions),
             protocol_version: crate::configuration::PROTOCOL_VERSION,
             server_id,
+            user_id: None,
         };
         let payload_hex = hex_encode(serde_json::to_string(&payload).unwrap().as_bytes());
         let signature = hmac::sign(

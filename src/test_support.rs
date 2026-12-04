@@ -206,6 +206,8 @@ pub fn config(panel_url: &str) -> DaemonConfig {
             shutdown_timeout: Duration::from_secs(5),
             allow_private_webhooks: false,
             allow_private_downloads: false,
+            allowed_origins: Vec::new(),
+            trusted_proxies: Vec::new(),
         },
         panel: PanelSection {
             url: panel_url.to_string(),
@@ -259,6 +261,7 @@ pub fn server(id: u64) -> ManagedServerRecord {
         container_id: None,
         last_error: None,
         suspended: false,
+        mounts: Vec::new(),
         user: ManagedServerUser {
             id: 1,
             name: "Owner".to_string(),
@@ -268,6 +271,8 @@ pub fn server(id: u64) -> ManagedServerRecord {
             memory_mib: 1024,
             cpu_limit: 100,
             disk_mib: 1024,
+            cpu_pinning: String::new(),
+            io_weight: 0,
         },
         cargo: ManagedServerCargo {
             id: 1,

@@ -647,6 +647,7 @@ mod tests {
                 tick_interval: Duration::from_secs(5),
                 shutdown_timeout: Duration::from_secs(30),
                 allow_private_webhooks: false,
+                allow_private_downloads: false,
             },
             panel: PanelSection {
                 url: url.to_string(),
@@ -658,6 +659,9 @@ mod tests {
             logging: LoggingSection {
                 level: "info".to_string(),
                 format: LogFormat::Pretty,
+                file: String::new(),
+                file_max_mib: 20,
+                file_keep: 5,
             },
             runtime: RuntimeSection { worker_threads: 0 },
             node: None,

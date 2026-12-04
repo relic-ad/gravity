@@ -208,6 +208,22 @@ struct ServerExtractArchiveRequest {
 }
 
 #[derive(Debug, Deserialize)]
+struct ServerPullFileRequest {
+    uuid: String,
+    #[allow(dead_code)]
+    panel_version: String,
+    protocol_version: u32,
+    url: String,
+    #[serde(default)]
+    path: Option<String>,
+    /// Saved under this name; defaults to the URL's last path segment.
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+#[derive(Debug, Deserialize)]
 struct ServerUploadFileQuery {
     uuid: String,
     #[allow(dead_code)]
@@ -612,6 +628,7 @@ fn build_router(state: ApiState) -> Router {
             // enforces `MAX_UPLOAD_BYTES` + disk quota in `stream_body_to_file`.
             post(upload_server_file).layer(DefaultBodyLimit::disable()),
         )
+        .route("/api/daemon/servers/{server_id}/files/pull", post(pull_server_file))
         .route("/api/daemon/servers/{server_id}/power", post(power_server))
         .route("/api/daemon/servers/{server_id}/backups", post(handle_backup))
         .route("/api/daemon/servers/{server_id}/transfer", post(handle_transfer))
@@ -1449,6 +1466,180 @@ async fn upload_server_file(
         message: "File uploaded successfully.".to_string(),
         ok: true,
     }))
+}
+
+/// Redirects followed by a pull; each hop is vetted like the first URL.
+const PULL_MAX_REDIRECTS: usize = 5;
+const PULL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound on a whole pull, so a trickling server cannot pin a task forever.
+const PULL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// Downloads a URL into the server's volume (Wings' "pull"). The URL and every
+/// redirect are vetted against private addresses with DNS pinned, the body is
+/// staged outside the volume like an upload, and the size is held to the
+/// lower of the disk allowance and `MAX_UPLOAD_BYTES`.
+async fn pull_server_file(
+    Path(server_id): Path<u64>,
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(payload): Json<ServerPullFileRequest>,
+) -> std::result::Result<Json<ServerFilesystemMutationResponse>, (StatusCode, Json<ApiErrorResponse>)>
+{
+    let config = state.config_rx.borrow().clone();
+
+    authorize_request(&config, &headers)?;
+    ensure_compatible_request(&config, &payload.uuid, payload.protocol_version)?;
+    let server = load_managed_server(&state.server_registry, &config, server_id)?;
+
+    let refuse = |message: String| error_response(StatusCode::UNPROCESSABLE_ENTITY, message);
+    let started = Instant::now();
+    let mut url = payload.url.trim().to_string();
+    let mut hops = 0;
+    let (response, final_url) = loop {
+        let target = crate::workflow::vet_outbound_url(
+            &url,
+            config.daemon.allow_private_downloads,
+            "download",
+            "daemon.allow_private_downloads",
+        )
+        .await
+        .map_err(|error| refuse(format!("{error:#}")))?;
+        let client = crate::workflow::outbound_client(
+            reqwest::Client::builder()
+                .connect_timeout(PULL_CONNECT_TIMEOUT)
+                .timeout(PULL_TIMEOUT.saturating_sub(started.elapsed())),
+            &target,
+        )
+        .map_err(internal_error)?;
+        let response = client
+            .get(target.url.clone())
+            .header(header::USER_AGENT, "skyportd")
+            .send()
+            .await
+            .map_err(|error| refuse(format!("The download failed: {}", without_url(&error))))?;
+
+        if response.status().is_redirection() {
+            hops += 1;
+            let location = response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .filter(|_| hops <= PULL_MAX_REDIRECTS)
+                .ok_or_else(|| refuse("The download redirected too many times.".to_string()))?;
+            url = target
+                .url
+                .join(location)
+                .map_err(|_| refuse("The download redirected to an invalid URL.".to_string()))?
+                .to_string();
+            continue;
+        }
+
+        if !response.status().is_success() {
+            return Err(refuse(format!(
+                "The remote server answered {}.",
+                response.status()
+            )));
+        }
+
+        break (response, target.url);
+    };
+
+    let file_name = match payload.name.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => name.to_string(),
+        None => pull_file_name(&final_url)
+            .ok_or_else(|| refuse("Give the downloaded file a name.".to_string()))?,
+    };
+
+    let target_path = payload.path.unwrap_or_default();
+    let overwrite = payload.overwrite;
+    let (mut upload, file) = tokio::task::spawn_blocking(move || {
+        begin_upload(&server, &target_path, &file_name, overwrite)
+    })
+    .await
+    .context("failed to join file pull task")
+    .map_err(internal_error)?
+    .map_err(upload_error)?;
+
+    let allowance = upload.allowance();
+    if response.content_length().is_some_and(|length| length > allowance) {
+        return Err(error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            QUOTA_EXCEEDED_MESSAGE.to_string(),
+        ));
+    }
+    let (limit, limit_message) = if allowance < MAX_UPLOAD_BYTES {
+        (allowance, QUOTA_EXCEEDED_MESSAGE)
+    } else {
+        (MAX_UPLOAD_BYTES, "Downloaded files may not be larger than 1 GB.")
+    };
+    if response.content_length().is_some_and(|length| length > limit) {
+        return Err(error_response(StatusCode::PAYLOAD_TOO_LARGE, limit_message.to_string()));
+    }
+
+    let body = axum::body::Body::from_stream(response.bytes_stream());
+    let size = stream_body_to_file_with_reserve(
+        body,
+        tokio::fs::File::from_std(file),
+        limit,
+        limit_message,
+        Some(&mut upload),
+    )
+    .await
+    .map_err(filesystem_error)?;
+
+    tokio::task::spawn_blocking(move || upload.finish(size))
+        .await
+        .context("failed to join file pull task")
+        .map_err(internal_error)?
+        .map_err(upload_error)?;
+
+    Ok(Json(ServerFilesystemMutationResponse {
+        message: "File downloaded successfully.".to_string(),
+        ok: true,
+    }))
+}
+
+/// A reqwest error's message without the URL, which may carry credentials.
+fn without_url(error: &reqwest::Error) -> String {
+    let mut message = error.to_string();
+    if let Some(url) = error.url() {
+        message = message.replace(&format!(" ({url})"), "").replace(url.as_str(), "the URL");
+    }
+    if error.is_timeout() {
+        return "the remote server took too long to respond.".to_string();
+    }
+    if error.is_connect() {
+        return "could not connect to the remote server.".to_string();
+    }
+    message
+}
+
+/// The file name a pulled URL implies: its last path segment, percent-decoded.
+fn pull_file_name(url: &url::Url) -> Option<String> {
+    let segment = url.path_segments()?.next_back()?;
+    let mut bytes = Vec::with_capacity(segment.len());
+    let raw = segment.as_bytes();
+    let mut index = 0;
+    while index < raw.len() {
+        let decoded = (raw[index] == b'%' && index + 2 < raw.len())
+            .then(|| std::str::from_utf8(&raw[index + 1..index + 3]).ok())
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match decoded {
+            Some(byte) => {
+                bytes.push(byte);
+                index += 3;
+            }
+            None => {
+                bytes.push(raw[index]);
+                index += 1;
+            }
+        }
+    }
+    let name = String::from_utf8(bytes).ok()?;
+    let name = name.trim();
+    (!name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0']))
+        .then(|| name.to_string())
 }
 
 /// Streams the body into `file`, failing with `limit_message` once more than
@@ -2681,6 +2872,7 @@ mod tests {
                 tick_interval: Duration::from_secs(30),
                 shutdown_timeout: Duration::from_secs(30),
                 allow_private_webhooks: false,
+                allow_private_downloads: false,
             },
             panel: crate::config::PanelSection {
                 url: "http://localhost".to_string(),
@@ -2692,6 +2884,9 @@ mod tests {
             logging: crate::config::LoggingSection {
                 level: "info".to_string(),
                 format: crate::config::LogFormat::Pretty,
+                file: String::new(),
+                file_max_mib: 20,
+                file_keep: 5,
             },
             runtime: crate::config::RuntimeSection { worker_threads: 1 },
             node: None,

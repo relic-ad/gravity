@@ -205,6 +205,7 @@ pub fn config(panel_url: &str) -> DaemonConfig {
             tick_interval: Duration::from_secs(5),
             shutdown_timeout: Duration::from_secs(5),
             allow_private_webhooks: false,
+            allow_private_downloads: false,
         },
         panel: PanelSection {
             url: panel_url.to_string(),
@@ -216,6 +217,9 @@ pub fn config(panel_url: &str) -> DaemonConfig {
         logging: LoggingSection {
             level: "info".to_string(),
             format: LogFormat::Pretty,
+            file: String::new(),
+            file_max_mib: 20,
+            file_keep: 5,
         },
         runtime: RuntimeSection { worker_threads: 1 },
         node: None,

@@ -393,6 +393,108 @@ async fn uploads_stream_into_place_and_respect_overwrite_and_the_quota() {
     assert_eq!(bad_target.0, HttpStatus::UNPROCESSABLE_ENTITY);
 }
 
+/// A tiny file host: `/` and `/files/pack%20v1.zip` serve bytes, `/moved` redirects to it,
+/// `/loop` redirects to itself, `/big` streams 2 MiB without a length and
+/// `/missing` is a 404.
+async fn file_host() -> String {
+    use axum::response::Redirect;
+    let app = Router::new()
+        .route("/", get(|| async { "index" }))
+        .route("/files/pack%20v1.zip", get(|| async { "zip bytes" }))
+        .route("/moved", get(|| async { Redirect::temporary("/files/pack%20v1.zip") }))
+        .route("/loop", get(|| async { Redirect::temporary("/loop") }))
+        .route(
+            "/big",
+            get(|| async {
+                let chunks = (0..32).map(|_| Ok::<_, std::io::Error>(vec![0_u8; 64 * 1024]));
+                axum::body::Body::from_stream(futures_util::stream::iter(chunks))
+            }),
+        )
+        .route("/missing", get(|| async { StatusCode::NOT_FOUND }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{address}")
+}
+
+#[tokio::test]
+async fn pulls_refuse_private_addresses_unless_the_node_allows_them() {
+    let host = file_host().await;
+    let api = Api::start().await;
+    let (_, volume) = api.add_server(100_051);
+    let path = "/api/daemon/servers/100051/files/pull";
+
+    for url in [format!("{host}/moved"), "http://169.254.169.254/latest".to_string()] {
+        assert_message(
+            &api.call(Method::POST, path, json!({"url": url})).await,
+            HttpStatus::UNPROCESSABLE_ENTITY,
+            "daemon.allow_private_downloads",
+        );
+    }
+    for url in ["file:///etc/passwd", "ftp://1.1.1.1/x", "not a url"] {
+        let result = api.call(Method::POST, path, json!({"url": url})).await;
+        assert_eq!(result.0, HttpStatus::UNPROCESSABLE_ENTITY, "{url}: {:?}", result.1);
+    }
+    assert_eq!(std::fs::read_dir(&volume).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn pulls_follow_redirects_name_files_and_respect_overwrite_and_the_quota() {
+    let host = file_host().await;
+    let api = Api::start_with(|config| config.daemon.allow_private_downloads = true).await;
+    let mut server = support::server(100_052);
+    server.limits.disk_mib = 1;
+    let (_, volume) = api.add(server);
+    crate::quota::DiskQuota::new(100_052, 1, &volume).invalidate();
+    let path = "/api/daemon/servers/100052/files/pull";
+
+    let pulled = api.call(Method::POST, path, json!({"url": format!("{host}/moved")})).await;
+    assert_eq!(pulled.0, HttpStatus::OK, "{:?}", pulled.1);
+    assert_eq!(std::fs::read_to_string(volume.join("pack v1.zip")).unwrap(), "zip bytes");
+
+    assert_message(
+        &api.call(Method::POST, path, json!({"url": format!("{host}/moved")})).await,
+        HttpStatus::CONFLICT,
+        UPLOAD_CONFLICT_MESSAGE,
+    );
+    let renamed = api
+        .call(Method::POST, path, json!({"url": format!("{host}/moved"), "name": "server.zip"}))
+        .await;
+    assert_eq!(renamed.0, HttpStatus::OK, "{:?}", renamed.1);
+    assert!(volume.join("server.zip").exists());
+
+    assert_message(
+        &api.call(Method::POST, path, json!({"url": format!("{host}/loop")})).await,
+        HttpStatus::UNPROCESSABLE_ENTITY,
+        "too many times",
+    );
+    assert_message(
+        &api.call(Method::POST, path, json!({"url": format!("{host}/missing")})).await,
+        HttpStatus::UNPROCESSABLE_ENTITY,
+        "404",
+    );
+    assert_message(
+        &api.call(Method::POST, path, json!({"url": format!("{host}/")})).await,
+        HttpStatus::UNPROCESSABLE_ENTITY,
+        "Give the downloaded file a name",
+    );
+    let too_big = api
+        .call(Method::POST, path, json!({"url": format!("{host}/big"), "name": "big.bin"}))
+        .await;
+    assert_eq!(too_big.0, HttpStatus::UNPROCESSABLE_ENTITY, "{:?}", too_big.1);
+    assert!(!volume.join("big.bin").exists());
+}
+
+#[test]
+fn pulled_file_names_come_from_the_last_path_segment() {
+    let name = |url: &str| pull_file_name(&url::Url::parse(url).unwrap());
+    assert_eq!(name("https://x.test/a/b/pack%20v1.zip?x=1").as_deref(), Some("pack v1.zip"));
+    assert_eq!(name("https://x.test/a/plugin.jar").as_deref(), Some("plugin.jar"));
+    assert_eq!(name("https://x.test/"), None);
+    assert_eq!(name("https://x.test/a/..%2F..%2Fetc"), None);
+    assert_eq!(name("https://x.test/a/%2e%2e"), None);
+}
+
 #[test]
 fn upload_flags_accept_common_truthy_spellings() {
     for value in ["true", " TRUE ", "1", "yes", "On"] {

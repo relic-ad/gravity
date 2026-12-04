@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path as StdPath, PathBuf};
 
@@ -803,6 +803,23 @@ pub(super) fn extract_archive_in(
         .map_err(|_| anyhow::anyhow!("The requested path is not a file."))?;
     let destination_path = normalize_relative_path(destination)?;
     let destination = open_destination_directory(root, destination)?;
+    let mut file = file;
+
+    match sniff_archive(&mut file)? {
+        ArchiveFormat::Zip => {}
+        ArchiveFormat::TarGz => {
+            return extract_tar_in(
+                volume,
+                tar::Archive::new(flate2::read::GzDecoder::new(file)),
+                &destination_path,
+                &destination,
+            );
+        }
+        ArchiveFormat::Tar => {
+            return extract_tar_in(volume, tar::Archive::new(file), &destination_path, &destination);
+        }
+    }
+
     let mut archive =
         zip::ZipArchive::new(file).context("The archive could not be read as a zip file.")?;
     let mut members = plan_archive_members(&mut archive)?;
@@ -845,6 +862,120 @@ pub(super) fn extract_archive_in(
 
     for entry in &top_level {
         move_entry(staging.dir(), OsStr::new(entry), &destination, OsStr::new(entry))
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::AlreadyExists => {
+                    anyhow::anyhow!("{entry} already exists in the destination.")
+                }
+                _ => anyhow::Error::new(error).context(format!("failed to move {entry}")),
+            })?;
+    }
+
+    volume.charge(allowance.written);
+
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ArchiveFormat {
+    Zip,
+    TarGz,
+    Tar,
+}
+
+/// Tells the archive format from its first bytes rather than its name, and
+/// rewinds. Anything unrecognised is handed to the zip reader, whose error
+/// says what was expected.
+fn sniff_archive<R: Read + Seek>(reader: &mut R) -> Result<ArchiveFormat> {
+    let mut header = [0_u8; 512];
+    let mut filled = 0;
+
+    while filled < header.len() {
+        match reader.read(&mut header[filled..]).context("The archive could not be read.")? {
+            0 => break,
+            read => filled += read,
+        }
+    }
+    reader
+        .seek(SeekFrom::Start(0))
+        .context("The archive could not be read.")?;
+
+    Ok(archive_format(&header[..filled]))
+}
+
+fn archive_format(header: &[u8]) -> ArchiveFormat {
+    if header.starts_with(&[0x1f, 0x8b]) {
+        ArchiveFormat::TarGz
+    } else if header.len() >= 262 && &header[257..262] == b"ustar" {
+        ArchiveFormat::Tar
+    } else {
+        ArchiveFormat::Zip
+    }
+}
+
+/// Extracts a tar archive (optionally gzipped) the way zips are: into a
+/// staging directory, refusing links and `..`, skipping denied paths and
+/// counting every byte against the disk quota, then moving the top-level
+/// entries into `destination` without replacing anything.
+fn extract_tar_in<R: Read>(
+    volume: &Volume,
+    mut archive: tar::Archive<R>,
+    destination_path: &str,
+    destination: &Dir,
+) -> Result<()> {
+    let mut allowance = volume.allowance()?;
+    let staging = StagingDir::new(&volume.path)
+        .context("failed to create a staging directory")?;
+    let mut top_level = BTreeSet::new();
+
+    for entry in archive
+        .entries()
+        .context("The archive could not be read as a tar file.")?
+    {
+        let mut entry = entry.context("The archive could not be read.")?;
+        let kind = entry.header().entry_type();
+
+        if kind.is_symlink() || kind.is_hard_link() {
+            bail!("Archives containing symlinks are not supported.");
+        }
+
+        let is_dir = kind.is_dir();
+        // Devices, FIFOs and the like are left out.
+        if !is_dir && !kind.is_file() && kind != tar::EntryType::Continuous {
+            continue;
+        }
+
+        let name = String::from_utf8(entry.path_bytes().into_owned())
+            .map_err(|_| anyhow::anyhow!("The archive contains a file name that isn't valid UTF-8."))?;
+        let components = archive_entry_components(&name)?;
+
+        if components.is_empty()
+            || volume
+                .denylist
+                .is_denied(&join_relative(destination_path, &components.join("/")), is_dir)
+        {
+            continue;
+        }
+
+        let mode = entry.header().mode().ok();
+        let member = ArchiveMember {
+            index: 0,
+            size: entry.header().size().unwrap_or(0),
+            is_dir,
+            components,
+            mode,
+        };
+        top_level.insert(member.components[0].clone());
+        write_archive_member(&mut entry, &member, staging.dir(), &mut allowance)?;
+    }
+
+    for entry in &top_level {
+        if destination.try_stat(OsStr::new(entry))?.is_some() {
+            bail!("{entry} already exists in the destination.");
+        }
+    }
+
+    for entry in &top_level {
+        move_entry(staging.dir(), OsStr::new(entry), destination, OsStr::new(entry))
             .map_err(|error| match error.kind() {
                 std::io::ErrorKind::AlreadyExists => {
                     anyhow::anyhow!("{entry} already exists in the destination.")
@@ -921,6 +1052,25 @@ fn extract_archive_member<R: Read + std::io::Seek>(
     staging: &Dir,
     allowance: &mut Allowance,
 ) -> Result<()> {
+    if member.is_dir {
+        return write_archive_member(&mut std::io::empty(), member, staging, allowance);
+    }
+
+    let mut entry = archive
+        .by_index(member.index)
+        .context("The archive could not be read.")?;
+
+    write_archive_member(&mut entry, member, staging, allowance)
+}
+
+/// Writes one archive member (a directory, or a file read from `contents`)
+/// into the staging directory, counting bytes against `allowance`.
+fn write_archive_member<C: Read>(
+    contents: &mut C,
+    member: &ArchiveMember,
+    staging: &Dir,
+    allowance: &mut Allowance,
+) -> Result<()> {
     let display = member.components.join("/");
 
     if member.is_dir {
@@ -954,11 +1104,8 @@ fn extract_archive_member<R: Read + std::io::Seek>(
             },
         )
         .with_context(|| format!("failed to create {display}"))?;
-    let mut entry = archive
-        .by_index(member.index)
-        .context("The archive could not be read.")?;
 
-    volume_fs::copy_counted(&mut entry, &mut target, &mut |bytes| allowance.consume(bytes))
+    volume_fs::copy_counted(contents, &mut target, &mut |bytes| allowance.consume(bytes))
         .map_err(|error| quota_aware(error, || format!("failed to extract {display}")))?;
 
     if let Some(mode) = member.mode {
@@ -1587,6 +1734,99 @@ mod tests {
         assert!(!volume.join("host.txt").exists());
     }
 
+    fn write_tar_gz(path: &StdPath, build: impl FnOnce(&mut tar::Builder<flate2::write::GzEncoder<fs::File>>)) {
+        let encoder = flate2::write::GzEncoder::new(fs::File::create(path).unwrap(), flate2::Compression::fast());
+        let mut builder = tar::Builder::new(encoder);
+        build(&mut builder);
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+
+    fn tar_file<W: Write>(builder: &mut tar::Builder<W>, name: &str, contents: &[u8]) {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(contents.len() as u64);
+        header.set_mode(0o640);
+        header.set_entry_type(tar::EntryType::Regular);
+        builder.append_data(&mut header, name, contents).unwrap();
+    }
+
+    #[test]
+    fn archive_formats_are_told_apart_by_their_bytes() {
+        assert_eq!(archive_format(&[0x1f, 0x8b, 8, 0]), ArchiveFormat::TarGz);
+        assert_eq!(archive_format(b"PK\x03\x04rest"), ArchiveFormat::Zip);
+        let mut tar_header = vec![0_u8; 512];
+        tar_header[257..262].copy_from_slice(b"ustar");
+        assert_eq!(archive_format(&tar_header), ArchiveFormat::Tar);
+        assert_eq!(archive_format(b""), ArchiveFormat::Zip);
+    }
+
+    #[test]
+    fn tar_and_tar_gz_archives_extract_like_zips() {
+        let temp = tempfile::tempdir().unwrap();
+        let volume = temp.path().join("volume");
+        fs::create_dir_all(volume.join("dest")).unwrap();
+        write_tar_gz(&volume.join("pack.tar.gz"), |builder| {
+            let mut directory = tar::Header::new_gnu();
+            directory.set_entry_type(tar::EntryType::Directory);
+            directory.set_mode(0o755);
+            directory.set_size(0);
+            builder.append_data(&mut directory, "mods/", std::io::empty()).unwrap();
+            tar_file(builder, "mods/a/b.jar", b"jar");
+            tar_file(builder, "readme.txt", b"hi");
+        });
+        let mut plain = tar::Builder::new(fs::File::create(volume.join("plain.tar")).unwrap());
+        tar_file(&mut plain, "world/level.dat", b"level");
+        plain.into_inner().unwrap();
+
+        extract_archive_in(&Volume::open(&volume).unwrap(), "pack.tar.gz", "dest").unwrap();
+        extract_archive_in(&Volume::open(&volume).unwrap(), "plain.tar", "").unwrap();
+
+        assert_eq!(fs::read_to_string(volume.join("dest/mods/a/b.jar")).unwrap(), "jar");
+        assert_eq!(fs::read_to_string(volume.join("dest/readme.txt")).unwrap(), "hi");
+        assert_eq!(
+            fs::metadata(volume.join("dest/readme.txt")).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(fs::read_to_string(volume.join("world/level.dat")).unwrap(), "level");
+
+        let error = extract_archive_in(&Volume::open(&volume).unwrap(), "pack.tar.gz", "dest")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("already exists"), "{error}");
+        let staging = temp.path().join(volume_fs::STAGING_DIR_NAME);
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn tar_archives_refuse_traversal_and_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let volume = temp.path().join("volume");
+        fs::create_dir_all(&volume).unwrap();
+
+        // tar::Builder refuses "..", so the name is written into the header by hand.
+        write_tar_gz(&volume.join("slip.tgz"), |builder| {
+            let mut header = tar::Header::new_old();
+            let name = b"../escaped.txt";
+            header.as_old_mut().name[..name.len()].copy_from_slice(name);
+            header.set_size(1);
+            header.set_mode(0o644);
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_cksum();
+            builder.append(&header, &b"x"[..]).unwrap();
+        });
+        write_tar_gz(&volume.join("link.tgz"), |builder| {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            builder.append_link(&mut header, "etc", temp.path()).unwrap();
+        });
+
+        for archive in ["slip.tgz", "link.tgz"] {
+            extract_archive_in(&Volume::open(&volume).unwrap(), archive, "").expect_err(archive);
+        }
+        assert!(!temp.path().join("escaped.txt").exists());
+        assert!(!volume.join("etc").exists());
+    }
+
     /// Volume with `link -> outside`, `file_link -> outside/secret.txt`,
     /// a dangling link and a relative traversal link.
     fn hostile_volume() -> (tempfile::TempDir, PathBuf, PathBuf) {
@@ -1824,6 +2064,14 @@ mod tests {
         fs::copy(&bomb, volume_path.join("bomb.zip")).unwrap();
         quota.invalidate();
         over_quota(extract_archive_in(&volume, "bomb.zip", ""));
+        assert!(!volume_path.join("zeros.bin").exists());
+
+        // The same for a gzipped tar, whose sizes are only known while reading.
+        let tar_bomb = temp.path().join("bomb.tar.gz");
+        write_tar_gz(&tar_bomb, |builder| tar_file(builder, "zeros.bin", &vec![0u8; 2 * 1024 * 1024]));
+        fs::copy(&tar_bomb, volume_path.join("bomb.tar.gz")).unwrap();
+        quota.invalidate();
+        over_quota(extract_archive_in(&volume, "bomb.tar.gz", ""));
         assert!(!volume_path.join("zeros.bin").exists());
 
         over_quota(write_text_file_in(&volume, "dir/text.txt", &"x".repeat(600 * 1024)));

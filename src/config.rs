@@ -45,6 +45,9 @@ pub struct DockerSection {
     pub container_pids_limit: u32,
     /// `TZ` of runtime containers. Empty uses the node's own timezone.
     pub container_timezone: String,
+    /// Logins for private registries, keyed by registry host (`ghcr.io`,
+    /// `docker.io`, `registry.example.com:5000`). Used for image pulls only.
+    pub registries: std::collections::BTreeMap<String, crate::docker::RegistryCredentials>,
 }
 
 impl Default for DockerSection {
@@ -59,6 +62,7 @@ impl Default for DockerSection {
             container_tmpfs_mib: 100,
             container_pids_limit: 4096,
             container_timezone: String::new(),
+            registries: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -161,6 +165,9 @@ pub struct DaemonSection {
     pub shutdown_timeout: Duration,
     #[serde(default)]
     pub allow_private_webhooks: bool,
+    /// Lets "pull file from URL" fetch from private or internal addresses.
+    #[serde(default)]
+    pub allow_private_downloads: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -176,6 +183,24 @@ pub struct PanelSection {
 pub struct LoggingSection {
     pub level: String,
     pub format: LogFormat,
+    /// Also write logs to this file (plain text or JSON, no colours). Empty
+    /// keeps logging to stdout only.
+    #[serde(default)]
+    pub file: String,
+    /// Size at which the log file is rotated, in MiB.
+    #[serde(default = "default_log_file_max_mib")]
+    pub file_max_mib: u64,
+    /// Rotated files kept next to the log file (`skyportd.log.1`, ...).
+    #[serde(default = "default_log_file_keep")]
+    pub file_keep: u32,
+}
+
+fn default_log_file_max_mib() -> u64 {
+    20
+}
+
+fn default_log_file_keep() -> u32 {
+    5
 }
 
 #[derive(Debug, Clone, Deserialize)]

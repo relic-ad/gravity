@@ -373,7 +373,12 @@ async fn upload_backup_to_s3(
     let response = crate::http::client()
         .post(format!("{panel_url}/api/daemon/servers/{server_id}/backups/{backup_uuid}/upload"))
         .bearer_auth(secret)
-        .json(&serde_json::json!({ "size": size }))
+        .json(&serde_json::json!({
+            "uuid": config.daemon.uuid,
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocol_version": crate::configuration::PROTOCOL_VERSION,
+            "size": size,
+        }))
         .send()
         .await
         .context("the panel could not be reached")?;
@@ -967,6 +972,7 @@ mod tests {
                 post({
                     let base = base.clone();
                     move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                        assert!(body["uuid"].is_string() && body["protocol_version"].is_u64());
                         let size = body["size"].as_u64().unwrap();
                         let count = size.div_ceil(4).max(1);
                         axum::Json(serde_json::json!({

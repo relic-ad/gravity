@@ -433,6 +433,32 @@ async fn reconcile_server(
                     adopt_running_server(&registry, &server, &cancellation);
                 }
             } else {
+                if server.status == "running" {
+                    // Nobody asked it to stop: the server process exited.
+                    match record_crash(server.id, Instant::now()) {
+                        CrashResponse::Restart => {
+                            registry.append_console_message(
+                                server.id,
+                                "system",
+                                "The server stopped unexpectedly. Restarting it...",
+                            )?;
+                        }
+                        CrashResponse::GiveUp => {
+                            registry.append_console_message(server.id, "system", CRASH_LOOP_MESSAGE)?;
+                            crate::firewall::cleanup_server_firewall(server.id).await;
+                            set_runtime_state(
+                                &registry,
+                                &config,
+                                server.id,
+                                "offline",
+                                None,
+                                Some(CRASH_LOOP_MESSAGE),
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                    }
+                }
                 boot_server(&registry, &mut server, &config, &cancellation).await?;
             }
         }
@@ -454,6 +480,39 @@ async fn reconcile_server(
     }
 
     Ok(())
+}
+
+/// A server that crashes again within this long of its last crash is left
+/// offline instead of being restarted, like Wings' crash detection.
+const CRASH_LOOP_WINDOW: Duration = Duration::from_secs(60);
+const CRASH_LOOP_MESSAGE: &str =
+    "The server crashed twice within 60 seconds, so it was not restarted. Check the console output, then start it again.";
+
+/// When each server last crashed.
+static LAST_CRASHES: LazyLock<std::sync::Mutex<std::collections::HashMap<u64, Instant>>> =
+    LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[derive(Debug, PartialEq, Eq)]
+enum CrashResponse {
+    Restart,
+    GiveUp,
+}
+
+/// Records a crash of the server at `now` and says whether to restart it.
+fn record_crash(server_id: u64, now: Instant) -> CrashResponse {
+    let mut crashes = LAST_CRASHES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match crashes.get(&server_id) {
+        Some(previous) if now.saturating_duration_since(*previous) < CRASH_LOOP_WINDOW => {
+            crashes.remove(&server_id);
+            CrashResponse::GiveUp
+        }
+        _ => {
+            crashes.insert(server_id, now);
+            CrashResponse::Restart
+        }
+    }
 }
 
 /// Attaches to a container that is already running (for example after the
@@ -2274,6 +2333,27 @@ mod tests {
         // An unknown status must never be mistaken for an install.
         assert!(!super::should_reconcile_status("suspended"));
         assert!(!super::should_reconcile_status(""));
+    }
+
+    #[test]
+    fn a_second_crash_within_a_minute_stops_the_restarts() {
+        let id = u64::MAX - 9;
+        let start = std::time::Instant::now();
+        assert_eq!(super::record_crash(id, start), super::CrashResponse::Restart);
+        assert_eq!(
+            super::record_crash(id, start + std::time::Duration::from_secs(30)),
+            super::CrashResponse::GiveUp
+        );
+        // Giving up starts over: the next crash restarts again.
+        assert_eq!(
+            super::record_crash(id, start + std::time::Duration::from_secs(40)),
+            super::CrashResponse::Restart
+        );
+        // Crashes far apart keep restarting.
+        assert_eq!(
+            super::record_crash(id, start + std::time::Duration::from_secs(200)),
+            super::CrashResponse::Restart
+        );
     }
 
     #[tokio::test]

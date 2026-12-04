@@ -6,6 +6,7 @@ use reqwest::{Method, StatusCode as HttpStatus};
 
 use super::*;
 use crate::test_support::{
+    server_payload,
     self as support, CALLBACK_TOKEN, DAEMON_UUID, FakeDocker, NODE_ID, Panel, console_contains,
     fake_docker, fresh_volume,
 };
@@ -427,54 +428,6 @@ async fn the_install_log_is_streamed_as_an_attachment() {
     std::os::unix::fs::symlink("/etc/hosts", volume.join("install.log")).unwrap();
     let linked = respond(api.request(Method::GET, &path).send().await.unwrap()).await;
     assert_eq!(linked.0, HttpStatus::NOT_FOUND);
-}
-
-fn server_payload(id: u64, node_id: u64) -> Value {
-    json!({
-        "id": id,
-        "node_id": node_id,
-        "name": "Synced",
-        "status": "offline",
-        "volume_path": "/etc",
-        "created_at": "2026-01-01",
-        "updated_at": "2026-01-02",
-        "docker_image": "example/runtime:latest",
-        "allocation": {"id": 1, "bind_ip": "0.0.0.0", "port": 25565, "ip_alias": "mc.example.com"},
-        "allocations": [{"id": 2, "bind_ip": "0.0.0.0", "port": 25575, "ip_alias": null}],
-        "user": {"id": 3, "name": "Owner", "email": "owner@example.com"},
-        "limits": {"memory_mib": 2048, "cpu_limit": 200, "disk_mib": 4096},
-        "cargo": {
-            "id": 4,
-            "name": "Paper",
-            "slug": "paper",
-            "source_type": "native",
-            "startup_command": "java -jar server.jar",
-            "config_files": "{}",
-            "config_startup": "{}",
-            "config_logs": "{}",
-            "config_stop": "stop",
-            "install_script": "echo hi",
-            "install_container": "alpine",
-            "install_entrypoint": "sh",
-            "requires_privileged": true,
-            "features": ["eula"],
-            "docker_images": {"Java 21": "example/runtime:latest"},
-            "file_denylist": ["*.jar"],
-            "file_hidden_list": [],
-            "variables": [],
-            "definition": {"meta": 1}
-        },
-        "firewall_rules": [{
-            "id": 5, "direction": "inbound", "action": "allow", "protocol": "tcp",
-            "source": "0.0.0.0/0", "port_start": 25565, "port_end": null
-        }],
-        "interconnects": [{"id": 6, "name": "net"}],
-        "workflows": [{
-            "id": 7,
-            "name": "Restart",
-            "nodes": [{"id": "a", "type": "trigger", "kind": "schedule", "config": {"interval": "5"}}]
-        }]
-    })
 }
 
 #[tokio::test]

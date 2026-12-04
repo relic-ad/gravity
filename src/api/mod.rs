@@ -823,6 +823,35 @@ async fn sync_server(
     Ok(Json(ApiSuccessResponse { ok: true }))
 }
 
+/// Stores a server the panel expects on this node but the daemon does not
+/// know, from the panel's `GET /api/daemon/servers/{id}/sync` answer.
+/// `false` when the payload is for another node. A server that was pushed in
+/// the meantime is left as it is.
+pub(crate) fn adopt_server_from_panel(
+    registry: &ServerRegistry,
+    node_id: u64,
+    payload: Value,
+) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        server: ServerPayload,
+    }
+
+    let envelope: Envelope =
+        serde_json::from_value(payload).context("the panel sent an invalid server")?;
+    if envelope.server.node_id != node_id {
+        return Ok(false);
+    }
+    managed_server_volume_path(envelope.server.id)?;
+    if registry.get_server(envelope.server.id)?.is_some() {
+        return Ok(true);
+    }
+
+    registry.upsert_server(&build_managed_server_from_payload(envelope.server))?;
+
+    Ok(true)
+}
+
 pub(super) fn build_managed_server_from_payload(payload: ServerPayload) -> ManagedServerRecord {
     let expected_volume_path = format!("volumes/{}", payload.id);
 
@@ -2455,6 +2484,11 @@ async fn remove_runtime_and_install_containers(server_id: u64) -> Result<()> {
     remove_container(&install_container_name(server_id)).await?;
 
     Ok(())
+}
+
+/// Removes a server's runtime and install containers (best effort).
+pub(crate) async fn remove_server_containers(server_id: u64) -> Result<()> {
+    remove_runtime_and_install_containers(server_id).await
 }
 
 /// Like [`remove_runtime_and_install_containers`], but fails unless Docker

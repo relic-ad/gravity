@@ -205,21 +205,35 @@ async fn the_server_list_is_reconciled_with_the_panel() {
     let panel = Panel::spawn().await;
     panel.respond(HEARTBEAT, 200, json!({"server_ids": [600_002, 600_003, 600_004]}));
     panel.respond("/api/daemon/servers/600004/sync", 500, json!({"message": "nope"}));
+    panel.respond(
+        "/api/daemon/servers/600003/sync",
+        200,
+        json!({"server": support::server_payload(600_003, NODE_ID)}),
+    );
     let (_dir, registry) = support::registry();
     registry.upsert_server(&support::server(600_001)).unwrap();
     registry.upsert_server(&support::server(600_002)).unwrap();
     let mut elsewhere = support::server(600_005);
     elsewhere.node_id = NODE_ID + 1;
     registry.upsert_server(&elsewhere).unwrap();
+    let docker = fake_docker(600_001);
+    docker.on("rm", "exit 0");
 
     let running = start(fast_config(&panel), &registry);
     let syncs = panel.wait_for("/api/daemon/servers/600003/sync", 1).await;
     panel.wait_for("/api/daemon/servers/600004/sync", 1).await;
+    panel.wait_for(HEARTBEAT, 3).await;
     running.stop().await;
 
-    // The orphan is removed, the server the panel still has is kept, and a
-    // server of another node is not this node's business.
+    // The orphan is removed with its container, the server the panel still
+    // has is kept, the missing one is fetched and stored, and a server of
+    // another node is not this node's business.
     assert!(registry.get_server(600_001).unwrap().is_none());
+    assert!(docker.calls().contains(&"rm -f skyport-server-600001".to_string()), "{:?}", docker.calls());
+    let fetched = registry.get_server(600_003).unwrap().unwrap();
+    assert_eq!(fetched.name, "Synced");
+    assert_eq!(fetched.status, "offline");
+    assert!(registry.get_server(600_004).unwrap().is_none());
     assert!(registry.get_server(600_002).unwrap().is_some());
     assert!(registry.get_server(600_005).unwrap().is_some());
     assert!(panel.requests_to("/api/daemon/servers/600002/sync").is_empty());
@@ -328,10 +342,32 @@ async fn reconciling_without_a_secret_only_removes_orphans() {
     let (updates_tx, _updates) = watch::channel(config.clone());
     let service = HeartbeatService::new(config, updates_tx, registry.clone(), CancellationToken::new());
 
+    // One heartbeat without the server is not enough to remove it.
     service
         .reconcile_server_list(&[600_041], &crate::http::client())
         .await;
+    assert!(registry.get_server(600_040).unwrap().is_some());
 
+    service
+        .reconcile_server_list(&[600_041], &crate::http::client())
+        .await;
     assert!(registry.get_server(600_040).unwrap().is_none());
     assert!(panel.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_server_back_on_the_panel_list_is_not_removed() {
+    let (_dir, registry) = support::registry();
+    registry.upsert_server(&support::server(600_050)).unwrap();
+    let mut config = support::config("http://127.0.0.1:9");
+    config.panel.daemon_secret = None;
+    let (updates_tx, _updates) = watch::channel(config.clone());
+    let service = HeartbeatService::new(config, updates_tx, registry.clone(), CancellationToken::new());
+    let client = crate::http::client();
+
+    service.reconcile_server_list(&[], &client).await;
+    service.reconcile_server_list(&[600_050], &client).await;
+    service.reconcile_server_list(&[], &client).await;
+
+    assert!(registry.get_server(600_050).unwrap().is_some());
 }

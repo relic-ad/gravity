@@ -68,6 +68,10 @@ pub struct HeartbeatService {
     cancellation: CancellationToken,
     cached_system: Option<SystemTelemetry>,
     last_system_refresh: Option<Instant>,
+    /// Servers missing from the panel's list at the previous heartbeat. A
+    /// server is only removed once two heartbeats in a row leave it out, so a
+    /// single odd answer from the panel cannot remove a live server.
+    missing_from_panel: std::sync::Mutex<std::collections::HashSet<u64>>,
 }
 
 impl HeartbeatService {
@@ -84,6 +88,7 @@ impl HeartbeatService {
             cancellation,
             cached_system: None,
             last_system_refresh: None,
+            missing_from_panel: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -191,19 +196,38 @@ impl HeartbeatService {
             Err(_) => return,
         };
 
-        // Remove servers that exist locally but not on the panel.
-        for server in &local_servers {
-            if !panel_server_ids.contains(&server.id) {
-                info!(
-                    server_id = server.id,
-                    name = %server.name,
-                    "removing orphaned server not found on panel"
-                );
-                let _ = self.server_registry.delete_server(server.id);
-                crate::firewall::cleanup_server_firewall(server.id).await;
-                crate::firewall::forget_server_firewall_lock(server.id);
-                crate::api::forget_resource_snapshot(server.id);
+        // Remove servers that exist locally but not on the panel: stop their
+        // containers too, or they would keep running (and holding their
+        // ports) with nothing managing them. Their files are kept.
+        let missing: std::collections::HashSet<u64> = local_servers
+            .iter()
+            .map(|server| server.id)
+            .filter(|id| !panel_server_ids.contains(id) && !crate::api::has_active_transfer(*id))
+            .collect();
+        let orphans: Vec<u64> = {
+            let mut previous = self
+                .missing_from_panel
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let orphans = missing.intersection(&previous).copied().collect();
+            *previous = missing;
+            orphans
+        };
+
+        for server_id in orphans {
+            info!(server_id, "removing orphaned server not found on panel");
+            crate::server_lifecycle::cancel_server_work(
+                server_id,
+                crate::server_lifecycle::IN_FLIGHT_CANCEL_TIMEOUT,
+            )
+            .await;
+            if let Err(error) = crate::api::remove_server_containers(server_id).await {
+                warn!(server_id, error = %error, "failed to remove the containers of an orphaned server");
             }
+            let _ = self.server_registry.delete_server(server_id);
+            crate::firewall::cleanup_server_firewall(server_id).await;
+            crate::firewall::forget_server_firewall_lock(server_id);
+            crate::api::forget_resource_snapshot(server_id);
         }
 
         // Request sync for servers that exist on the panel but not locally.
@@ -241,7 +265,19 @@ impl HeartbeatService {
 
             match result {
                 Ok(response) if response.status().is_success() => {
-                    info!(server_id, "fetched server from panel, will be synced by next push");
+                    let stored = match response.json::<serde_json::Value>().await {
+                        Ok(payload) => {
+                            crate::api::adopt_server_from_panel(&self.server_registry, node_id, payload)
+                        }
+                        Err(error) => Err(error.into()),
+                    };
+                    match stored {
+                        Ok(true) => info!(server_id, "fetched missing server from panel"),
+                        Ok(false) => warn!(server_id, "panel sent a server of another node"),
+                        Err(error) => {
+                            warn!(server_id, error = %error, "failed to store server fetched from panel");
+                        }
+                    }
                 }
                 Ok(response) => {
                     warn!(server_id, status = %response.status(), "failed to fetch server from panel");

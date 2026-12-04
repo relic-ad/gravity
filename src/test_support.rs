@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::config::{
     DaemonConfig, DaemonSection, DockerSection, LogFormat, LoggingSection, PanelSection,
@@ -442,4 +442,53 @@ pub fn local_config_lock() -> std::sync::MutexGuard<'static, ()> {
     let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let _ = std::fs::remove_file(root().join("config/local.toml"));
     guard
+}
+
+/// A server as the panel sends it in a sync.
+pub fn server_payload(id: u64, node_id: u64) -> Value {
+    json!({
+        "id": id,
+        "node_id": node_id,
+        "name": "Synced",
+        "status": "offline",
+        "volume_path": "/etc",
+        "created_at": "2026-01-01",
+        "updated_at": "2026-01-02",
+        "docker_image": "example/runtime:latest",
+        "allocation": {"id": 1, "bind_ip": "0.0.0.0", "port": 25565, "ip_alias": "mc.example.com"},
+        "allocations": [{"id": 2, "bind_ip": "0.0.0.0", "port": 25575, "ip_alias": null}],
+        "user": {"id": 3, "name": "Owner", "email": "owner@example.com"},
+        "limits": {"memory_mib": 2048, "cpu_limit": 200, "disk_mib": 4096},
+        "cargo": {
+            "id": 4,
+            "name": "Paper",
+            "slug": "paper",
+            "source_type": "native",
+            "startup_command": "java -jar server.jar",
+            "config_files": "{}",
+            "config_startup": "{}",
+            "config_logs": "{}",
+            "config_stop": "stop",
+            "install_script": "echo hi",
+            "install_container": "alpine",
+            "install_entrypoint": "sh",
+            "requires_privileged": true,
+            "features": ["eula"],
+            "docker_images": {"Java 21": "example/runtime:latest"},
+            "file_denylist": ["*.jar"],
+            "file_hidden_list": [],
+            "variables": [],
+            "definition": {"meta": 1}
+        },
+        "firewall_rules": [{
+            "id": 5, "direction": "inbound", "action": "allow", "protocol": "tcp",
+            "source": "0.0.0.0/0", "port_start": 25565, "port_end": null
+        }],
+        "interconnects": [{"id": 6, "name": "net"}],
+        "workflows": [{
+            "id": 7,
+            "name": "Restart",
+            "nodes": [{"id": "a", "type": "trigger", "kind": "schedule", "config": {"interval": "5"}}]
+        }]
+    })
 }

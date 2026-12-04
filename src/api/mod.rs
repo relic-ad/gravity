@@ -288,7 +288,7 @@ pub(super) struct WsTokenPayload {
     server_id: u64,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum PowerSignal {
     Start,
@@ -823,6 +823,35 @@ async fn sync_server(
     Ok(Json(ApiSuccessResponse { ok: true }))
 }
 
+/// Stores a server the panel expects on this node but the daemon does not
+/// know, from the panel's `GET /api/daemon/servers/{id}/sync` answer.
+/// `false` when the payload is for another node. A server that was pushed in
+/// the meantime is left as it is.
+pub(crate) fn adopt_server_from_panel(
+    registry: &ServerRegistry,
+    node_id: u64,
+    payload: Value,
+) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        server: ServerPayload,
+    }
+
+    let envelope: Envelope =
+        serde_json::from_value(payload).context("the panel sent an invalid server")?;
+    if envelope.server.node_id != node_id {
+        return Ok(false);
+    }
+    managed_server_volume_path(envelope.server.id)?;
+    if registry.get_server(envelope.server.id)?.is_some() {
+        return Ok(true);
+    }
+
+    registry.upsert_server(&build_managed_server_from_payload(envelope.server))?;
+
+    Ok(true)
+}
+
 pub(super) fn build_managed_server_from_payload(payload: ServerPayload) -> ManagedServerRecord {
     let expected_volume_path = format!("volumes/{}", payload.id);
 
@@ -933,6 +962,14 @@ async fn delete_server(
             "A transfer is still in progress for this server.".to_string(),
         ));
     }
+
+    // An install or boot still running would otherwise go on writing to the
+    // volume and could start the container again after it is removed.
+    crate::server_lifecycle::cancel_server_work(
+        server_id,
+        crate::server_lifecycle::IN_FLIGHT_CANCEL_TIMEOUT,
+    )
+    .await;
 
     let deleted = state
         .server_registry
@@ -1483,7 +1520,10 @@ async fn power_server(
 
     apply_power_signal(&state.server_registry, &server, payload.signal)
         .await
-        .map_err(internal_error)?;
+        .map_err(|error| match error.downcast_ref::<PowerRefusal>() {
+            Some(refusal) => error_response(StatusCode::CONFLICT, refusal.0.to_string()),
+            None => internal_error(error),
+        })?;
 
     server = load_managed_server(&state.server_registry, &config, server_id)?;
     info!(server_id = server.id, status = %server.status, "power action processed");
@@ -1884,6 +1924,23 @@ pub(super) async fn current_resource_snapshot(server: &ManagedServerRecord) -> R
     })
 }
 
+/// Applies a workflow's power action with the same rules as a power request
+/// from the panel: refused during a transfer, an install or a reinstall.
+pub async fn request_server_power(
+    registry: &ServerRegistry,
+    server: &ManagedServerRecord,
+    signal: &str,
+) -> Result<()> {
+    let signal = match signal {
+        "start" => PowerSignal::Start,
+        "stop" => PowerSignal::Stop,
+        "restart" => PowerSignal::Restart,
+        "kill" => PowerSignal::Kill,
+        other => bail!("Unknown power action: {other}"),
+    };
+    apply_power_signal(registry, server, signal).await
+}
+
 /// Gracefully stops a server, as a panel stop request would.
 pub async fn request_server_stop(registry: &ServerRegistry, server: &ManagedServerRecord) -> Result<()> {
     apply_power_signal(registry, server, PowerSignal::Stop).await
@@ -1896,6 +1953,25 @@ pub(super) async fn apply_power_signal(
 ) -> Result<()> {
     if server.status == "transferring" || has_active_transfer(server.id) {
         bail!("Power actions are disabled while a server transfer is in progress.");
+    }
+    if crate::server_lifecycle::server_work(server.id)
+        == Some(crate::server_lifecycle::ServerWork::Reinstall)
+    {
+        return Err(PowerRefusal(REINSTALLING_REFUSAL).into());
+    }
+    if signal != PowerSignal::Reinstall && matches!(server.status.as_str(), "pending" | "installing") {
+        return Err(PowerRefusal(INSTALLING_REFUSAL).into());
+    }
+    if matches!(signal, PowerSignal::Stop | PowerSignal::Kill | PowerSignal::Restart)
+        && server.status == "starting"
+    {
+        // A boot may be pulling the image or creating the container: stop it
+        // first, or it would bring the server up after this action.
+        crate::server_lifecycle::cancel_server_work(
+            server.id,
+            crate::server_lifecycle::IN_FLIGHT_CANCEL_TIMEOUT,
+        )
+        .await;
     }
 
     match signal {
@@ -1992,16 +2068,86 @@ pub(super) async fn apply_power_signal(
             kill_server(registry, server).await?;
         }
         PowerSignal::Reinstall => {
-            remove_runtime_and_install_containers(server.id).await?;
-            clear_server_volume(server).await?;
-            registry.set_server_runtime(server.id, "pending", None, None)?;
+            start_reinstall(registry, server).await?;
+        }
+    }
+
+    Ok(())
+}
+
+/// A power action the server's state does not allow right now; the panel
+/// gets it as a `409` with the reason.
+#[derive(Debug)]
+pub(super) struct PowerRefusal(&'static str);
+
+impl std::fmt::Display for PowerRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for PowerRefusal {}
+
+const INSTALLING_REFUSAL: &str =
+    "The server is installing. Wait for the installation to finish, or reinstall it.";
+const REINSTALLING_REFUSAL: &str = "The server is being reinstalled. Try again in a moment.";
+
+/// Stops whatever the daemon is doing with the server (an install, a boot),
+/// then, in the background, stops the server gracefully, clears its files and
+/// hands it to the lifecycle worker to install again. The server is held for
+/// the reinstall meanwhile, so neither the worker nor power actions touch it.
+async fn start_reinstall(registry: &ServerRegistry, server: &ManagedServerRecord) -> Result<()> {
+    use crate::server_lifecycle::{IN_FLIGHT_CANCEL_TIMEOUT, ServerWork, cancel_server_work, claim_server};
+
+    if !cancel_server_work(server.id, IN_FLIGHT_CANCEL_TIMEOUT).await {
+        return Err(PowerRefusal("The server is busy and could not be reinstalled. Try again in a moment.").into());
+    }
+    let Some(guard) = claim_server(server.id, ServerWork::Reinstall, CancellationToken::new()) else {
+        return Err(PowerRefusal(REINSTALLING_REFUSAL).into());
+    };
+    registry.append_console_message(
+        server.id,
+        "system",
+        "Reinstall requested. Stopping the server and clearing its files...",
+    )?;
+
+    let registry = registry.clone();
+    let server = server.clone();
+    tokio::spawn(async move {
+        let result = reinstall(&registry, &server).await;
+        if let Err(error) = &result {
+            warn!(server_id = server.id, error = %error, "reinstall failed");
+            let message = format!("Reinstall failed: {error:#}");
+            let _ = registry.set_server_runtime(server.id, "install_failed", None, Some(&message));
+            let _ = registry.append_console_message(server.id, "system", &message);
+        }
+        drop(guard);
+    });
+
+    Ok(())
+}
+
+async fn reinstall(registry: &ServerRegistry, server: &ManagedServerRecord) -> Result<()> {
+    if container_is_running(server.id).await.unwrap_or(false) {
+        // Give the server its stop command first so it can save; a server
+        // that will not stop is removed below anyway.
+        if let Err(error) = graceful_stop(registry, server, "offline").await {
             registry.append_console_message(
                 server.id,
                 "system",
-                "Reinstall requested. Existing files were cleared and the lifecycle worker will reinstall the server.",
+                &format!("Graceful stop failed, forcing the server down: {error}"),
             )?;
         }
     }
+    remove_runtime_and_install_containers(server.id).await?;
+    crate::firewall::cleanup_server_firewall(server.id).await;
+    clear_server_volume(server).await?;
+    registry.set_server_runtime(server.id, "pending", None, None)?;
+    registry.append_console_message(
+        server.id,
+        "system",
+        "Existing files were cleared. The server will now be installed again.",
+    )?;
 
     Ok(())
 }
@@ -2187,16 +2333,24 @@ async fn kill_server(registry: &ServerRegistry, server: &ManagedServerRecord) ->
     Ok(())
 }
 
+/// Empties the server's volume: the old files are moved aside at once (so a
+/// large volume does not hold up the reinstall) and deleted in the
+/// background, without following links.
 async fn clear_server_volume(server: &ManagedServerRecord) -> Result<()> {
     let volume_path = resolve_volume_path(server)?;
 
-    if tokio::fs::try_exists(&volume_path)
+    let trash_path = volume_path.clone();
+    let trashed = tokio::task::spawn_blocking(move || crate::volume_fs::trash_volume(&trash_path))
         .await
-        .context("failed to inspect server volume path")?
-    {
-        tokio::fs::remove_dir_all(&volume_path)
-            .await
-            .with_context(|| format!("failed to remove {}", volume_path.display()))?;
+        .context("failed to join volume trash task")?
+        .with_context(|| format!("failed to clear {}", volume_path.display()))?;
+    if let Some(trashed) = trashed {
+        let server_id = server.id;
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = trashed.purge() {
+                warn!(server_id, error = %error, "failed to delete old server files; they will be removed on restart");
+            }
+        });
     }
 
     tokio::fs::create_dir_all(&volume_path)
@@ -2330,6 +2484,11 @@ async fn remove_runtime_and_install_containers(server_id: u64) -> Result<()> {
     remove_container(&install_container_name(server_id)).await?;
 
     Ok(())
+}
+
+/// Removes a server's runtime and install containers (best effort).
+pub(crate) async fn remove_server_containers(server_id: u64) -> Result<()> {
+    remove_runtime_and_install_containers(server_id).await
 }
 
 /// Like [`remove_runtime_and_install_containers`], but fails unless Docker

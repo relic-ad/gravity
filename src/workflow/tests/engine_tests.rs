@@ -425,36 +425,61 @@ async fn power_actions_change_the_runtime_state() {
     let (_dir, registry) = support::registry();
     let server = server_with_status(300_013, "offline");
     registry.upsert_server(&server).unwrap();
-    let docker = running_container(server.id);
+    let docker = fake_docker(server.id);
+    docker.on("inspect", "echo false");
     let config = support::config("http://127.0.0.1:9");
     let status = || registry.get_server_status(server.id).unwrap().unwrap();
 
+    // Start and restart hand an offline server to the lifecycle worker.
     execute_action(&action("power_start", &[]), &config, &registry, &server)
         .await
         .unwrap();
     assert_eq!(status(), "starting");
-
+    registry.set_server_runtime(server.id, "offline", None, None).unwrap();
     execute_action(&action("power_restart", &[]), &config, &registry, &server)
         .await
         .unwrap();
-    assert_eq!(status(), "restarting");
+    assert_eq!(status(), "starting");
 
-    execute_action(&action("power_stop", &[]), &config, &registry, &server)
+    // Kill settles a server whose container is gone.
+    execute_action(&action("power_kill", &[]), &config, &registry, &server)
         .await
         .unwrap();
-    assert_eq!(docker.read("stdin"), "stop\n");
+    assert_eq!(status(), "offline");
 
+    // A running container is killed.
+    docker.on("inspect", "echo true").on("kill", "exit 0").on("rm", "exit 0");
+    registry.set_server_runtime(server.id, "running", None, None).unwrap();
     execute_action(&action("power_kill", &[]), &config, &registry, &server)
         .await
         .unwrap();
     assert_eq!(status(), "offline");
     assert_eq!(docker.calls_starting("kill"), vec!["kill skyport-server-300013"]);
+}
 
-    // Stopping a container that is not running sends nothing.
-    execute_action(&action("power_stop", &[]), &config, &registry, &server)
+#[tokio::test]
+async fn power_actions_follow_the_same_rules_as_the_panel() {
+    let (_dir, registry) = support::registry();
+    let server = server_with_status(300_019, "offline");
+    registry.upsert_server(&server).unwrap();
+    fake_docker(server.id).on("inspect", "echo false");
+    let config = support::config("http://127.0.0.1:9");
+
+    // A workflow can't start a server that is still installing...
+    registry.set_server_runtime(server.id, "installing", None, None).unwrap();
+    let error = execute_action(&action("power_start", &[]), &config, &registry, &server)
         .await
-        .unwrap();
-    assert_eq!(docker.read("stdin"), "stop\n");
+        .unwrap_err();
+    assert!(error.to_string().contains("installing"), "{error}");
+    assert_eq!(registry.get_server_status(server.id).unwrap().as_deref(), Some("installing"));
+
+    // ...nor overwrite a transfer.
+    registry.set_server_runtime(server.id, "transferring", None, None).unwrap();
+    let error = execute_action(&action("power_restart", &[]), &config, &registry, &server)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("transfer"), "{error}");
+    assert_eq!(registry.get_server_status(server.id).unwrap().as_deref(), Some("transferring"));
 }
 
 #[tokio::test]

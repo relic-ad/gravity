@@ -6,6 +6,7 @@ use reqwest::{Method, StatusCode as HttpStatus};
 
 use super::*;
 use crate::test_support::{
+    server_payload,
     self as support, CALLBACK_TOKEN, DAEMON_UUID, FakeDocker, NODE_ID, Panel, console_contains,
     fake_docker, fresh_volume,
 };
@@ -429,54 +430,6 @@ async fn the_install_log_is_streamed_as_an_attachment() {
     assert_eq!(linked.0, HttpStatus::NOT_FOUND);
 }
 
-fn server_payload(id: u64, node_id: u64) -> Value {
-    json!({
-        "id": id,
-        "node_id": node_id,
-        "name": "Synced",
-        "status": "offline",
-        "volume_path": "/etc",
-        "created_at": "2026-01-01",
-        "updated_at": "2026-01-02",
-        "docker_image": "example/runtime:latest",
-        "allocation": {"id": 1, "bind_ip": "0.0.0.0", "port": 25565, "ip_alias": "mc.example.com"},
-        "allocations": [{"id": 2, "bind_ip": "0.0.0.0", "port": 25575, "ip_alias": null}],
-        "user": {"id": 3, "name": "Owner", "email": "owner@example.com"},
-        "limits": {"memory_mib": 2048, "cpu_limit": 200, "disk_mib": 4096},
-        "cargo": {
-            "id": 4,
-            "name": "Paper",
-            "slug": "paper",
-            "source_type": "native",
-            "startup_command": "java -jar server.jar",
-            "config_files": "{}",
-            "config_startup": "{}",
-            "config_logs": "{}",
-            "config_stop": "stop",
-            "install_script": "echo hi",
-            "install_container": "alpine",
-            "install_entrypoint": "sh",
-            "requires_privileged": true,
-            "features": ["eula"],
-            "docker_images": {"Java 21": "example/runtime:latest"},
-            "file_denylist": ["*.jar"],
-            "file_hidden_list": [],
-            "variables": [],
-            "definition": {"meta": 1}
-        },
-        "firewall_rules": [{
-            "id": 5, "direction": "inbound", "action": "allow", "protocol": "tcp",
-            "source": "0.0.0.0/0", "port_start": 25565, "port_end": null
-        }],
-        "interconnects": [{"id": 6, "name": "net"}],
-        "workflows": [{
-            "id": 7,
-            "name": "Restart",
-            "nodes": [{"id": "a", "type": "trigger", "kind": "schedule", "config": {"interval": "5"}}]
-        }]
-    })
-}
-
 #[tokio::test]
 async fn synced_servers_are_stored_and_offline_changes_recreate_the_container() {
     let api = Api::start().await;
@@ -646,11 +599,26 @@ async fn power_signals_drive_the_container() {
     assert!(console_contains(&api.registry, server.id, "Server killed successfully."));
     assert!(docker.calls().contains(&"kill skyport-server-100071".to_string()));
 
-    // Reinstall clears the volume.
+    // Reinstall clears the volume in the background, then hands the server to
+    // the lifecycle worker.
     std::fs::write(volume.join("world.dat"), "x").unwrap();
-    power(&api, server.id, "reinstall").await;
-    assert_eq!(api.registry.get_server_status(server.id).unwrap().as_deref(), Some("pending"));
+    assert_eq!(power(&api, server.id, "reinstall").await.0, HttpStatus::OK);
+    assert!(
+        support::eventually(Duration::from_secs(5), || api
+            .registry
+            .get_server_status(server.id)
+            .unwrap()
+            .as_deref()
+            == Some("pending"))
+        .await
+    );
     assert!(volume.is_dir() && !volume.join("world.dat").exists());
+    assert!(console_contains(&api.registry, server.id, "The server will now be installed again."));
+
+    // While it waits for the install, only another reinstall is accepted.
+    let refused = power(&api, server.id, "start").await;
+    assert_eq!(refused.0, HttpStatus::CONFLICT, "{:?}", refused.1);
+    assert!(refused.1.to_string().contains("installing"), "{:?}", refused.1);
 
     let bad = api
         .call(Method::POST, "/api/daemon/servers/100071/power", json!({"signal": "explode"}))

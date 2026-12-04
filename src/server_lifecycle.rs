@@ -10,7 +10,7 @@ use serde_json::Value;
 use serde_json::json;
 use tokio::process::Command;
 use tokio::select;
-use tokio::sync::{Mutex, Semaphore, watch};
+use tokio::sync::{Semaphore, watch};
 use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -72,6 +72,96 @@ fn is_followed(server_id: u64) -> bool {
         .contains(&server_id)
 }
 
+/// Work the daemon is doing on a server that a power action, a reinstall or a
+/// delete has to wait for: a lifecycle reconciliation (install, boot) or a
+/// reinstall clearing the files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ServerWork {
+    Reconcile,
+    Reinstall,
+}
+
+struct InFlightEntry {
+    work: ServerWork,
+    cancellation: CancellationToken,
+}
+
+static IN_FLIGHT: LazyLock<std::sync::Mutex<std::collections::HashMap<u64, InFlightEntry>>> =
+    LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Holds a server's in-flight slot; dropping it frees the slot.
+pub(crate) struct InFlightGuard(u64);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.0);
+    }
+}
+
+/// Claims the server for `work`, cancellable through `cancellation`. `None`
+/// while other work holds it.
+pub(crate) fn claim_server(
+    server_id: u64,
+    work: ServerWork,
+    cancellation: CancellationToken,
+) -> Option<InFlightGuard> {
+    let mut in_flight = IN_FLIGHT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if in_flight.contains_key(&server_id) {
+        return None;
+    }
+    in_flight.insert(server_id, InFlightEntry { work, cancellation });
+
+    Some(InFlightGuard(server_id))
+}
+
+/// The work in flight on the server, if any.
+pub(crate) fn server_work(server_id: u64) -> Option<ServerWork> {
+    IN_FLIGHT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&server_id)
+        .map(|entry| entry.work)
+}
+
+/// How long a power action, reinstall or delete waits for cancelled work to
+/// wind down (a `docker run` being killed, a boot giving up).
+pub(crate) const IN_FLIGHT_CANCEL_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Cancels the work in flight on the server and waits until it has let go,
+/// up to `timeout`. Whether the server is free.
+pub(crate) async fn cancel_server_work(server_id: u64, timeout: Duration) -> bool {
+    let cancelled = {
+        let in_flight = IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match in_flight.get(&server_id) {
+            Some(entry) => {
+                entry.cancellation.cancel();
+                true
+            }
+            None => false,
+        }
+    };
+    if !cancelled {
+        return true;
+    }
+
+    let deadline = Instant::now() + timeout;
+    while server_work(server_id).is_some() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        time::sleep(Duration::from_millis(100)).await;
+    }
+
+    true
+}
+
 /// Where a log follower starts reading the container output.
 #[derive(Clone, Copy, Debug)]
 enum LogStart {
@@ -103,11 +193,12 @@ impl ServerLifecycleService {
     pub async fn run(self) -> Result<()> {
         let mut interval = time::interval(Duration::from_secs(3));
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        // Servers with a reconciliation currently in flight.
-        let active = Arc::new(Mutex::new(HashSet::<u64>::new()));
         let mut disk_interval = time::interval(DISK_USAGE_CHECK_INTERVAL);
         disk_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let disk_check_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut report_interval = time::interval(REPORT_RETRY_INTERVAL);
+        report_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let report_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         info!("server lifecycle service started");
 
@@ -116,6 +207,23 @@ impl ServerLifecycleService {
                 _ = self.cancellation.cancelled() => {
                     info!("server lifecycle service stopping");
                     break;
+                }
+                _ = report_interval.tick() => {
+                    let config = self.config_rx.borrow().clone();
+                    let Some(node_id) = config.panel.node_id else {
+                        continue;
+                    };
+
+                    if report_running.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                        continue;
+                    }
+
+                    let registry = self.server_registry.clone();
+                    let running = Arc::clone(&report_running);
+                    tokio::spawn(async move {
+                        report_unreported_states(&registry, &config, node_id).await;
+                        running.store(false, std::sync::atomic::Ordering::Release);
+                    });
                 }
                 _ = disk_interval.tick() => {
                     let Some(node_id) = self.config_rx.borrow().panel.node_id else {
@@ -172,18 +280,19 @@ impl ServerLifecycleService {
                             continue;
                         }
 
-                        if !active.lock().await.insert(server_id) {
+                        let cancellation = self.cancellation.child_token();
+                        let Some(guard) =
+                            claim_server(server_id, ServerWork::Reconcile, cancellation.clone())
+                        else {
                             continue;
-                        }
+                        };
 
                         let registry = self.server_registry.clone();
-                        let active = Arc::clone(&active);
-                        let cancellation = self.cancellation.child_token();
                         let config = config.clone();
 
                         tokio::spawn(async move {
                             reconcile_one(registry, server_id, config, cancellation).await;
-                            active.lock().await.remove(&server_id);
+                            drop(guard);
                         });
                     }
                 }
@@ -252,13 +361,14 @@ fn is_transient_docker_error(error: &anyhow::Error) -> bool {
     })
 }
 
+/// Whether the lifecycle worker acts on a server in `status`. A status it
+/// does not know is left alone: treating it as an install would run the
+/// install script over the server's files.
 fn should_reconcile_status(status: &str) -> bool {
-    match status {
-        "pending" | "starting" | "running" | "stopping" | "restarting" => true,
-        "offline" | "install_failed" | "transferring" => false,
-        "installing" => true,
-        _ => true,
-    }
+    matches!(
+        status,
+        "pending" | "installing" | "starting" | "running" | "stopping" | "restarting"
+    )
 }
 
 async fn should_reconcile(server: &ManagedServerRecord, config: &DaemonConfig) -> bool {
@@ -323,6 +433,32 @@ async fn reconcile_server(
                     adopt_running_server(&registry, &server, &cancellation);
                 }
             } else {
+                if server.status == "running" {
+                    // Nobody asked it to stop: the server process exited.
+                    match record_crash(server.id, Instant::now()) {
+                        CrashResponse::Restart => {
+                            registry.append_console_message(
+                                server.id,
+                                "system",
+                                "The server stopped unexpectedly. Restarting it...",
+                            )?;
+                        }
+                        CrashResponse::GiveUp => {
+                            registry.append_console_message(server.id, "system", CRASH_LOOP_MESSAGE)?;
+                            crate::firewall::cleanup_server_firewall(server.id).await;
+                            set_runtime_state(
+                                &registry,
+                                &config,
+                                server.id,
+                                "offline",
+                                None,
+                                Some(CRASH_LOOP_MESSAGE),
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                    }
+                }
                 boot_server(&registry, &mut server, &config, &cancellation).await?;
             }
         }
@@ -338,12 +474,45 @@ async fn reconcile_server(
                 boot_server(&registry, &mut server, &config, &cancellation).await?;
             }
         }
-        _ => {
-            provision_and_install(&registry, &mut server, &config, &cancellation).await?;
+        other => {
+            warn!(server_id = server.id, status = other, "leaving a server with an unknown status alone");
         }
     }
 
     Ok(())
+}
+
+/// A server that crashes again within this long of its last crash is left
+/// offline instead of being restarted, like Wings' crash detection.
+const CRASH_LOOP_WINDOW: Duration = Duration::from_secs(60);
+const CRASH_LOOP_MESSAGE: &str =
+    "The server crashed twice within 60 seconds, so it was not restarted. Check the console output, then start it again.";
+
+/// When each server last crashed.
+static LAST_CRASHES: LazyLock<std::sync::Mutex<std::collections::HashMap<u64, Instant>>> =
+    LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[derive(Debug, PartialEq, Eq)]
+enum CrashResponse {
+    Restart,
+    GiveUp,
+}
+
+/// Records a crash of the server at `now` and says whether to restart it.
+fn record_crash(server_id: u64, now: Instant) -> CrashResponse {
+    let mut crashes = LAST_CRASHES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match crashes.get(&server_id) {
+        Some(previous) if now.saturating_duration_since(*previous) < CRASH_LOOP_WINDOW => {
+            crashes.remove(&server_id);
+            CrashResponse::GiveUp
+        }
+        _ => {
+            crashes.insert(server_id, now);
+            CrashResponse::Restart
+        }
+    }
 }
 
 /// Attaches to a container that is already running (for example after the
@@ -495,17 +664,64 @@ async fn provision_and_install(
         _ = cancellation.cancelled() => return Ok(()),
         permit = BOOT_SLOTS.acquire() => permit.context("boot slots closed")?,
     };
+    // The install stops on a daemon shutdown, a reinstall or a delete (all
+    // through `cancellation`) or when it runs past the node's time limit.
+    let install_cancellation = cancellation.child_token();
+    let timeout = config.docker.install_timeout();
+    let timer = timeout.map(|limit| {
+        let token = install_cancellation.clone();
+        tokio::spawn(async move {
+            time::sleep(limit).await;
+            token.cancel();
+        })
+    });
     let status = run_streaming_command(
         command,
         registry,
         server.id,
         "install",
-        cancellation,
+        &install_cancellation,
         Some(&volume_path),
     )
-    .await?;
+    .await;
+    if let Some(timer) = timer {
+        timer.abort();
+    }
     // `boot_server` below takes its own slot.
     drop(install_permit);
+
+    if install_cancellation.is_cancelled() {
+        // Killing `docker run` leaves the container running: remove it so it
+        // stops writing to the volume.
+        remove_container(&install_container_name(server.id)).await?;
+
+        if cancellation.is_cancelled() {
+            // Shutdown, reinstall or delete: the status stays `installing`,
+            // so the install runs again from the start when the daemon is
+            // back, and a reinstall or delete takes over from here.
+            let _ = registry.append_console_message(server.id, "system", "Installation interrupted.");
+            let _ = append_install_log(&volume_path, "system", "Installation interrupted.");
+            return Ok(());
+        }
+
+        let minutes = config.docker.install_timeout_minutes;
+        let message = format!(
+            "Installation timed out after {minutes} minutes and was stopped."
+        );
+        registry.append_console_message(server.id, "system", &message)?;
+        let _ = append_install_log(&volume_path, "system", &message);
+        set_runtime_state(
+            registry,
+            config,
+            server.id,
+            "install_failed",
+            None,
+            Some(&message),
+        )
+        .await?;
+        bail!(message);
+    }
+    let status = status?;
 
     if !status.success() {
         let code = status.code().unwrap_or_default();
@@ -1450,12 +1666,84 @@ async fn set_runtime_state(
     last_error: Option<&str>,
 ) -> Result<()> {
     registry.set_server_runtime(server_id, status, container_id, last_error)?;
-
-    if let Err(error) = notify_panel_runtime_update(config, server_id, status, last_error).await {
-        warn!(server_id, status, error = %error, "failed to notify panel about runtime update");
-    }
+    report_runtime_state(registry, config, server_id, status, last_error).await;
 
     Ok(())
+}
+
+/// Sends one server's state to the panel and records it as acknowledged when
+/// the panel took it. A change the panel did not get stays unreported and is
+/// sent again by [`report_unreported_states`].
+async fn report_runtime_state(
+    registry: &ServerRegistry,
+    config: &DaemonConfig,
+    server_id: u64,
+    status: &str,
+    last_error: Option<&str>,
+) -> bool {
+    match notify_panel_runtime_update(config, server_id, status, last_error).await {
+        Ok(()) => {}
+        Err(PanelNotifyError::Rejected(code)) => {
+            // The panel refused this state for good (the server is gone, or
+            // it is mid-transfer there); sending it again would not help.
+            warn!(server_id, status, code, "panel refused runtime update");
+        }
+        Err(PanelNotifyError::Unreachable(error)) => {
+            warn!(server_id, status, error = %error, "failed to notify panel about runtime update, will retry");
+            return false;
+        }
+    }
+
+    if let Err(error) = registry.mark_reported(server_id, status, last_error) {
+        warn!(server_id, error = %error, "failed to record the reported runtime state");
+    }
+
+    true
+}
+
+/// How often states the panel has not acknowledged are sent again.
+const REPORT_RETRY_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Sends every state of the node's servers that the panel has not
+/// acknowledged: callbacks that failed, and changes made outside the
+/// lifecycle worker (power actions, workflows) that never sent one. Stops at
+/// the first unreachable panel so an outage costs one request per sweep.
+pub(crate) async fn report_unreported_states(
+    registry: &ServerRegistry,
+    config: &DaemonConfig,
+    node_id: u64,
+) {
+    let pending = match registry.list_unreported_for_node(node_id) {
+        Ok(pending) => pending,
+        Err(error) => {
+            warn!(error = %error, "failed to list unreported server states");
+            return;
+        }
+    };
+
+    for (server_id, status, last_error) in pending {
+        if !report_runtime_state(registry, config, server_id, &status, last_error.as_deref()).await
+        {
+            return;
+        }
+    }
+}
+
+#[derive(Debug)]
+enum PanelNotifyError {
+    /// The panel answered with a client error other than 429.
+    Rejected(u16),
+    /// No answer, a timeout, a server error or a 429: worth retrying.
+    Unreachable(anyhow::Error),
+}
+
+/// The status the panel understands for a daemon status: the panel has no
+/// `pending`, which the daemon uses for an install it has not started yet.
+fn panel_status(status: &str) -> &str {
+    match status {
+        "pending" => "installing",
+        other => other,
+    }
 }
 
 async fn notify_panel_runtime_update(
@@ -1463,7 +1751,7 @@ async fn notify_panel_runtime_update(
     server_id: u64,
     status: &str,
     last_error: Option<&str>,
-) -> Result<()> {
+) -> std::result::Result<(), PanelNotifyError> {
     let Some(daemon_secret) = config.panel.daemon_secret.as_deref() else {
         return Ok(());
     };
@@ -1478,18 +1766,24 @@ async fn notify_panel_runtime_update(
             "uuid": config.daemon.uuid,
             "version": env!("CARGO_PKG_VERSION"),
             "protocol_version": crate::configuration::PROTOCOL_VERSION,
-            "status": status,
+            "status": panel_status(status),
             "last_error": last_error,
         }))
         .send()
         .await
-        .context("failed to notify panel about runtime update")?
-        .error_for_status()
-        .context("panel rejected runtime update")?;
+        .map_err(|error| PanelNotifyError::Unreachable(error.into()))?;
 
-    let _ = response;
+    let code = response.status();
+    if code.is_success() {
+        return Ok(());
+    }
+    if code.is_client_error() && code != reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(PanelNotifyError::Rejected(code.as_u16()));
+    }
 
-    Ok(())
+    Err(PanelNotifyError::Unreachable(anyhow!(
+        "panel answered {code} to a runtime update"
+    )))
 }
 
 fn resolve_volume_path(_config: &DaemonConfig, server: &ManagedServerRecord) -> Result<PathBuf> {
@@ -1941,7 +2235,9 @@ async fn run_streaming_command(
                     Some(line) => {
                         registry.append_console_message(server_id, source, &line)?;
                         if let Some(volume_path) = install_log_volume {
-                            append_install_log(volume_path, source, &line)?;
+                            if let Err(error) = append_install_log(volume_path, source, &line) {
+                                warn!(server_id, error = %error, "failed to write the install log");
+                            }
                         }
                     }
                     None => stdout_open = false,
@@ -1952,7 +2248,9 @@ async fn run_streaming_command(
                     Some(line) => {
                         registry.append_console_message(server_id, source, &line)?;
                         if let Some(volume_path) = install_log_volume {
-                            append_install_log(volume_path, source, &line)?;
+                            if let Err(error) = append_install_log(volume_path, source, &line) {
+                                warn!(server_id, error = %error, "failed to write the install log");
+                            }
                         }
                     }
                     None => stderr_open = false,
@@ -2030,6 +2328,58 @@ mod tests {
         assert!(!super::should_reconcile_status("offline"));
         assert!(!super::should_reconcile_status("install_failed"));
         assert!(!super::should_reconcile_status("transferring"));
+        assert!(super::should_reconcile_status("pending"));
+        assert!(super::should_reconcile_status("installing"));
+        // An unknown status must never be mistaken for an install.
+        assert!(!super::should_reconcile_status("suspended"));
+        assert!(!super::should_reconcile_status(""));
+    }
+
+    #[test]
+    fn a_second_crash_within_a_minute_stops_the_restarts() {
+        let id = u64::MAX - 9;
+        let start = std::time::Instant::now();
+        assert_eq!(super::record_crash(id, start), super::CrashResponse::Restart);
+        assert_eq!(
+            super::record_crash(id, start + std::time::Duration::from_secs(30)),
+            super::CrashResponse::GiveUp
+        );
+        // Giving up starts over: the next crash restarts again.
+        assert_eq!(
+            super::record_crash(id, start + std::time::Duration::from_secs(40)),
+            super::CrashResponse::Restart
+        );
+        // Crashes far apart keep restarting.
+        assert_eq!(
+            super::record_crash(id, start + std::time::Duration::from_secs(200)),
+            super::CrashResponse::Restart
+        );
+    }
+
+    #[tokio::test]
+    async fn in_flight_work_is_exclusive_and_cancellable() {
+        let id = u64::MAX - 7;
+        let token = tokio_util::sync::CancellationToken::new();
+        let guard = super::claim_server(id, super::ServerWork::Reconcile, token.clone()).unwrap();
+        assert_eq!(super::server_work(id), Some(super::ServerWork::Reconcile));
+        assert!(
+            super::claim_server(id, super::ServerWork::Reinstall, tokio_util::sync::CancellationToken::new())
+                .is_none()
+        );
+
+        // Work that never lets go makes the wait give up.
+        assert!(!super::cancel_server_work(id, std::time::Duration::from_millis(150)).await);
+        assert!(token.is_cancelled());
+
+        // Work that winds down frees the server.
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            drop(guard);
+        });
+        assert!(super::cancel_server_work(id, std::time::Duration::from_secs(5)).await);
+        assert_eq!(super::server_work(id), None);
+        // Nothing in flight: nothing to wait for.
+        assert!(super::cancel_server_work(id, std::time::Duration::from_millis(10)).await);
     }
     use super::*;
     use crate::server_registry::ServerRegistry;

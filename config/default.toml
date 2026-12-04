@@ -23,3 +23,11 @@ container_log_max_file = 3
 allow_privileged_installs = false
 # Minutes an install script may run before it is stopped (0 = no limit).
 install_timeout_minutes = 120
+# Swap per server on top of its memory limit, in MiB (0 = no swap).
+container_swap_mib = 0
+# Size of each server's /tmp tmpfs, in MiB (0 = no tmpfs).
+container_tmpfs_mib = 100
+# Most processes and threads one server container may run.
+container_pids_limit = 4096
+# TZ inside server containers; empty uses the node's timezone.
+container_timezone = ""

@@ -35,6 +35,16 @@ pub struct DockerSection {
     /// Minutes an install script may run before it is stopped and the
     /// install marked failed. `0` lets installs run for as long as they take.
     pub install_timeout_minutes: u64,
+    /// Swap a runtime container may use on top of its memory limit, in MiB.
+    /// `0` turns swap off, so a server can't page the node's disk to death.
+    pub container_swap_mib: u64,
+    /// Size of the `/tmp` tmpfs given to runtime containers, in MiB. `0`
+    /// leaves `/tmp` on the container's writable layer.
+    pub container_tmpfs_mib: u64,
+    /// Most processes and threads one container may run (fork bombs).
+    pub container_pids_limit: u32,
+    /// `TZ` of runtime containers. Empty uses the node's own timezone.
+    pub container_timezone: String,
 }
 
 impl Default for DockerSection {
@@ -45,11 +55,58 @@ impl Default for DockerSection {
             container_log_max_file: 3,
             allow_privileged_installs: false,
             install_timeout_minutes: 120,
+            container_swap_mib: 0,
+            container_tmpfs_mib: 100,
+            container_pids_limit: 4096,
+            container_timezone: String::new(),
         }
     }
 }
 
 impl DockerSection {
+    /// `docker run` flags for memory: the limit, and swap on top of it
+    /// (`--memory-swap` is the total of both).
+    pub fn memory_args(&self, memory_mib: u64) -> Vec<String> {
+        vec![
+            format!("--memory={memory_mib}m"),
+            format!("--memory-swap={}m", memory_mib.saturating_add(self.container_swap_mib)),
+        ]
+    }
+
+    /// `docker run` flags for the `/tmp` tmpfs, if one is configured.
+    pub fn tmpfs_args(&self) -> Vec<String> {
+        if self.container_tmpfs_mib == 0 {
+            return Vec::new();
+        }
+
+        vec![
+            "--tmpfs".to_string(),
+            format!("/tmp:rw,exec,nosuid,size={}m", self.container_tmpfs_mib),
+        ]
+    }
+
+    /// The `--pids-limit` flag; at least 64 so a server can still start.
+    pub fn pids_limit_arg(&self) -> String {
+        format!("--pids-limit={}", self.container_pids_limit.max(64))
+    }
+
+    /// The timezone runtime containers get: the configured one, else the
+    /// node's (`TZ`, then `/etc/timezone`), else UTC. Anything that doesn't
+    /// look like a zone name is ignored.
+    pub fn timezone(&self) -> String {
+        let candidates = [
+            Some(self.container_timezone.clone()),
+            std::env::var("TZ").ok(),
+            fs::read_to_string("/etc/timezone").ok(),
+        ];
+
+        candidates
+            .into_iter()
+            .flatten()
+            .map(|zone| zone.trim().trim_start_matches(':').to_string())
+            .find(|zone| is_timezone_name(zone))
+            .unwrap_or_else(|| "UTC".to_string())
+    }
     /// How long an install may run, `None` for no limit.
     pub fn install_timeout(&self) -> Option<std::time::Duration> {
         (self.install_timeout_minutes > 0)
@@ -81,6 +138,17 @@ impl DockerSection {
 
         args
     }
+}
+
+/// Whether `zone` looks like an IANA zone name such as `Europe/London`.
+fn is_timezone_name(zone: &str) -> bool {
+    !zone.is_empty()
+        && zone.len() <= 64
+        && !zone.starts_with('/')
+        && !zone.contains("..")
+        && zone
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || "/_+-".contains(character))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -791,6 +859,37 @@ mod tests {
     }
 
     #[test]
+    fn container_limits_come_from_the_docker_section() {
+        let docker = DockerSection::default();
+        assert_eq!(docker.memory_args(1024), vec!["--memory=1024m", "--memory-swap=1024m"]);
+        assert_eq!(docker.tmpfs_args(), vec!["--tmpfs", "/tmp:rw,exec,nosuid,size=100m"]);
+        assert_eq!(docker.pids_limit_arg(), "--pids-limit=4096");
+
+        let tuned = DockerSection {
+            container_swap_mib: 512,
+            container_tmpfs_mib: 0,
+            container_pids_limit: 1,
+            container_timezone: "Europe/London".to_string(),
+            ..DockerSection::default()
+        };
+        assert_eq!(tuned.memory_args(1024)[1], "--memory-swap=1536m");
+        assert!(tuned.tmpfs_args().is_empty());
+        assert_eq!(tuned.pids_limit_arg(), "--pids-limit=64");
+        assert_eq!(tuned.timezone(), "Europe/London");
+    }
+
+    #[test]
+    fn timezone_names_are_validated() {
+        assert!(is_timezone_name("UTC"));
+        assert!(is_timezone_name("America/Argentina/Buenos_Aires"));
+        assert!(is_timezone_name("Etc/GMT+5"));
+        assert!(!is_timezone_name(""));
+        assert!(!is_timezone_name("/etc/passwd"));
+        assert!(!is_timezone_name("../../x"));
+        assert!(!is_timezone_name("UTC; rm -rf /"));
+    }
+
+    #[test]
     fn rotation_options_are_only_passed_to_local_drivers() {
         let local = DockerSection {
             container_log_driver: " local ".to_string(),
@@ -798,6 +897,7 @@ mod tests {
             container_log_max_file: 0,
             allow_privileged_installs: false,
             install_timeout_minutes: 0,
+            ..DockerSection::default()
         };
         assert_eq!(local.container_log_args(), vec!["--log-driver=local".to_string()]);
 

@@ -23,7 +23,6 @@ use crate::volume_fs::{self, OpenMode};
 
 /// `uid:gid` that owns the server volumes and runs the runtime containers.
 const CONTAINER_USER: &str = "1000:1000";
-const CONTAINER_PIDS_LIMIT: u32 = 4096;
 const MIN_INSTALL_MEMORY_MIB: u64 = 2048;
 const SKYPORT_SERVER_ID_LABEL: &str = "skyport.server_id";
 const INSTALL_LOG: &str = "install.log";
@@ -408,6 +407,13 @@ async fn reconcile_server(
         "pending" | "installing" => {
             provision_and_install(&registry, &mut server, &config, &cancellation).await?;
         }
+        "starting" | "running" | "restarting" if server.suspended => {
+            // Suspended by an administrator: keep it down, whatever started it.
+            crate::api::remove_server_containers(server.id).await?;
+            crate::firewall::cleanup_server_firewall(server.id).await;
+            registry.append_console_message(server.id, "system", SUSPENDED_MESSAGE)?;
+            set_runtime_state(&registry, &config, server.id, "offline", None, None).await?;
+        }
         "starting" | "running" => {
             if runtime_container_is_running(&server).await? {
                 if is_followed(server.id) {
@@ -435,6 +441,9 @@ async fn reconcile_server(
             } else {
                 if server.status == "running" {
                     // Nobody asked it to stop: the server process exited.
+                    if runtime_container_oom_killed(server.id).await {
+                        registry.append_console_message(server.id, "system", OOM_MESSAGE)?;
+                    }
                     match record_crash(server.id, Instant::now()) {
                         CrashResponse::Restart => {
                             registry.append_console_message(
@@ -481,6 +490,26 @@ async fn reconcile_server(
 
     Ok(())
 }
+
+const OOM_MESSAGE: &str =
+    "The server ran out of memory and was stopped by the kernel. Raise its memory limit if this keeps happening.";
+
+/// Whether the kernel's out-of-memory killer ended the runtime container.
+/// Unknown (no container, Docker error) counts as no.
+async fn runtime_container_oom_killed(server_id: u64) -> bool {
+    docker_command()
+        .arg("inspect")
+        .arg("--format")
+        .arg("{{.State.OOMKilled}}")
+        .arg(runtime_container_name(server_id))
+        .docker_output()
+        .await
+        .is_ok_and(|output| {
+            output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true"
+        })
+}
+
+const SUSPENDED_MESSAGE: &str = "This server is suspended, so it was stopped.";
 
 /// A server that crashes again within this long of its last crash is left
 /// offline instead of being restarted, like Wings' crash detection.
@@ -644,7 +673,7 @@ async fn provision_and_install(
         command.arg("--privileged");
     }
 
-    command.args(install_container_limit_args(server));
+    command.args(install_container_limit_args(server, &config.docker));
 
     command
         .arg("-v")
@@ -1239,6 +1268,31 @@ async fn apply_config_file_actions(
                     &config_replacements(rule, server),
                 )?;
             }
+            "json" | "yaml" | "yml" | "ini" => {
+                let replacements = config_replacements(rule, server);
+                let existing = read_volume_file(volume_path, relative_path)?.unwrap_or_default();
+                let updated = match parser {
+                    "json" => crate::config_parsers::apply_json(&existing, &replacements),
+                    "ini" => Ok(crate::config_parsers::apply_ini(&existing, &replacements)),
+                    _ => crate::config_parsers::apply_yaml(&existing, &replacements),
+                };
+
+                match updated {
+                    Ok(contents) if contents != existing => {
+                        write_volume_file(volume_path, relative_path, &contents)?;
+                    }
+                    Ok(_) => {}
+                    // A file the server owner broke must not keep the server
+                    // from starting.
+                    Err(error) => {
+                        registry.append_console_message(
+                            server.id,
+                            "system",
+                            &format!("Couldn't update {relative_path}: {error:#}. It was left as it is."),
+                        )?;
+                    }
+                }
+            }
             _ => {
                 registry.append_console_message(
                     server.id,
@@ -1260,11 +1314,17 @@ fn config_replacements(rule: &Value, server: &ManagedServerRecord) -> BTreeMap<S
         .and_then(Value::as_object)
         .into_iter()
         .flatten()
-        .map(|(key, value)| {
-            (
-                key.clone(),
-                interpolate_config_value(value.as_str().unwrap_or_default(), server),
-            )
+        .filter_map(|(key, value)| {
+            // Numbers and booleans are written as they are; anything else
+            // (such as Pterodactyl's match-and-replace objects) is skipped
+            // rather than blanking the key.
+            let value = match value {
+                Value::String(text) => text.clone(),
+                Value::Number(number) => number.to_string(),
+                Value::Bool(boolean) => boolean.to_string(),
+                _ => return None,
+            };
+            Some((key.clone(), interpolate_config_value(&value, server)))
         })
         .collect()
 }
@@ -1565,10 +1625,13 @@ fn runtime_container_run_args(
         "/home/container".to_string(),
         "--cap-drop=ALL".to_string(),
         "--security-opt=no-new-privileges".to_string(),
-        format!("--pids-limit={CONTAINER_PIDS_LIMIT}"),
-        "--memory".to_string(),
-        format!("{}m", server.limits.memory_mib),
+        docker.pids_limit_arg(),
+        "-e".to_string(),
+        format!("TZ={}", docker.timezone()),
     ];
+
+    args.extend(docker.memory_args(server.limits.memory_mib));
+    args.extend(docker.tmpfs_args());
 
     // Unbounded container logs would fill the Docker data directory.
     args.extend(docker.container_log_args());
@@ -1608,12 +1671,9 @@ fn published_port(
 
 /// Restrictions of the install container. It runs as root to install packages,
 /// so it keeps only what `apt` and file ownership changes require.
-fn install_container_limit_args(server: &ManagedServerRecord) -> Vec<String> {
+fn install_container_limit_args(server: &ManagedServerRecord, docker: &DockerSection) -> Vec<String> {
     let memory_mib = server.limits.memory_mib.max(MIN_INSTALL_MEMORY_MIB);
-    let mut args = vec![
-        format!("--pids-limit={CONTAINER_PIDS_LIMIT}"),
-        format!("--memory={memory_mib}m"),
-    ];
+    let mut args = vec![docker.pids_limit_arg(), format!("--memory={memory_mib}m")];
 
     if !server.cargo.requires_privileged {
         args.push("--cap-drop=ALL".to_string());
@@ -2652,6 +2712,25 @@ mod tests {
     }
 
     #[test]
+    fn runtime_container_gets_the_node_container_limits() {
+        let server = sample_server();
+        let docker = crate::config::DockerSection {
+            container_timezone: "Europe/Berlin".to_string(),
+            ..crate::config::DockerSection::default()
+        };
+
+        let args = runtime_container_run_args(&server, Path::new("/tmp/server"), "image", &docker);
+        let memory = server.limits.memory_mib;
+
+        assert!(args.contains(&format!("--memory={memory}m")));
+        assert!(args.contains(&format!("--memory-swap={memory}m")));
+        assert!(args.windows(2).any(|pair| pair[0] == "--tmpfs" && pair[1].starts_with("/tmp:")));
+        assert!(args.contains(&"--pids-limit=4096".to_string()));
+        assert!(args.windows(2).any(|pair| pair[0] == "-e" && pair[1] == "TZ=Europe/Berlin"));
+        assert_eq!(args.last().map(String::as_str), Some("image"));
+    }
+
+    #[test]
     fn runtime_container_publishes_extra_allocations_without_duplicates() {
         let mut server = sample_server();
         server.allocations = vec![
@@ -2693,7 +2772,7 @@ mod tests {
         let mut server = sample_server();
         server.limits.memory_mib = 512;
 
-        let args = super::install_container_limit_args(&server);
+        let args = super::install_container_limit_args(&server, &crate::config::DockerSection::default());
 
         assert!(args.contains(&"--cap-add=FOWNER".to_string()));
         assert!(args.contains(&"--memory=2048m".to_string()));
@@ -2702,7 +2781,7 @@ mod tests {
             || arg.contains("unconfined")));
 
         server.cargo.requires_privileged = true;
-        let privileged = super::install_container_limit_args(&server);
+        let privileged = super::install_container_limit_args(&server, &crate::config::DockerSection::default());
         assert!(!privileged.iter().any(|arg| arg.starts_with("--cap-")));
     }
 
@@ -2853,6 +2932,7 @@ mod tests {
             workflows: vec![],
             container_id: None,
             last_error: None,
+            suspended: false,
             user: crate::server_registry::ManagedServerUser {
                 id: 1,
                 name: "Test".to_string(),

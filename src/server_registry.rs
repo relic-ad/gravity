@@ -235,6 +235,10 @@ pub struct ManagedServerRecord {
     pub workflows: Vec<ManagedServerWorkflow>,
     pub container_id: Option<String>,
     pub last_error: Option<String>,
+    /// Suspended by an administrator: the daemon keeps it stopped and refuses
+    /// to start it.
+    #[serde(default)]
+    pub suspended: bool,
     pub user: ManagedServerUser,
     pub limits: ManagedServerLimits,
     pub cargo: ManagedServerCargo,
@@ -429,7 +433,8 @@ impl ServerRegistry {
                 interconnects_json TEXT NOT NULL DEFAULT '[]',
                 workflows_json TEXT NOT NULL DEFAULT '[]',
                 container_id TEXT,
-                last_error TEXT
+                last_error TEXT,
+                suspended INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_servers_node_id ON servers (node_id);
             CREATE INDEX IF NOT EXISTS idx_servers_status ON servers (status);
@@ -486,7 +491,8 @@ impl ServerRegistry {
                 install_script, install_container, install_entrypoint,
                 features_json, docker_images_json, file_denylist_json, file_hidden_list_json,
                 requires_privileged,
-                variables_json, definition_json, allocation_json, allocations_json, firewall_rules_json, interconnects_json, workflows_json, container_id, last_error
+                variables_json, definition_json, allocation_json, allocations_json, firewall_rules_json, interconnects_json, workflows_json, container_id, last_error,
+                suspended
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8,
@@ -497,7 +503,8 @@ impl ServerRegistry {
                 ?24, ?25, ?26,
                 ?27, ?28, ?29, ?30,
                 ?31,
-                ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40
+                ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40,
+                ?41
             )
             ON CONFLICT(id) DO UPDATE SET
                 node_id = excluded.node_id,
@@ -535,7 +542,8 @@ impl ServerRegistry {
                 allocations_json = excluded.allocations_json,
                 firewall_rules_json = excluded.firewall_rules_json,
                 interconnects_json = excluded.interconnects_json,
-                workflows_json = excluded.workflows_json
+                workflows_json = excluded.workflows_json,
+                suspended = excluded.suspended
             "#,
             params![
                 server.id,
@@ -578,6 +586,7 @@ impl ServerRegistry {
                 serde_json::to_string(&server.workflows)?,
                 None::<String>,
                 None::<String>,
+                server.suspended,
             ],
         )?;
         if let Some(runtime) = self.server_runtime(&connection, server.id)? {
@@ -816,6 +825,13 @@ impl ServerRegistry {
             connection.execute("ALTER TABLE servers ADD COLUMN container_id TEXT", [])?;
         }
 
+        if !existing_columns.iter().any(|column| column == "suspended") {
+            connection.execute(
+                "ALTER TABLE servers ADD COLUMN suspended INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+
         if !existing_columns.iter().any(|column| column == "last_error") {
             connection.execute("ALTER TABLE servers ADD COLUMN last_error TEXT", [])?;
         }
@@ -940,7 +956,8 @@ SELECT
     startup_command, config_files, config_startup, config_logs, config_stop,
     install_script, install_container, install_entrypoint,
     features_json, docker_images_json, file_denylist_json, file_hidden_list_json,
-    variables_json, requires_privileged, definition_json, allocation_json, allocations_json, firewall_rules_json, interconnects_json, workflows_json, container_id, last_error
+    variables_json, requires_privileged, definition_json, allocation_json, allocations_json, firewall_rules_json, interconnects_json, workflows_json, container_id, last_error,
+    suspended
 FROM servers
 "#;
 
@@ -961,6 +978,7 @@ fn map_server_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ManagedServerReco
         workflows: parse_json(row.get::<_, String>(37)?)?,
         container_id: row.get(38)?,
         last_error: row.get(39)?,
+        suspended: row.get::<_, i32>(40)? != 0,
         user: ManagedServerUser {
             id: row.get(8)?,
             name: row.get(9)?,
@@ -1025,6 +1043,7 @@ mod tests {
             docker_image: None,
             container_id: None,
             last_error: None,
+            suspended: false,
             user: ManagedServerUser {
                 id: 1,
                 name: "Jane".to_string(),
@@ -1308,6 +1327,7 @@ mod tests {
             docker_image: None,
             container_id: None,
             last_error: None,
+            suspended: false,
             user: ManagedServerUser {
                 id: 5,
                 name: "Jane Doe".to_string(),

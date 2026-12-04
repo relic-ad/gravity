@@ -936,3 +936,42 @@ async fn a_tls_listener_without_certificates_fails() {
     let error = task.await.unwrap().unwrap_err();
     assert!(format!("{error:#}").contains("failed to load tls certificate files"), "{error:#}");
 }
+
+#[tokio::test]
+async fn caret_stop_commands_send_a_signal_instead_of_console_input() {
+    let (_directory, registry) = support::registry();
+    let mut server = support::server(100_093);
+    server.status = "running".to_string();
+    server.cargo.config_stop = "^C".to_string();
+    registry.upsert_server(&server).unwrap();
+    let docker = fake_docker(100_093);
+    docker
+        .on("inspect", "if [ -f \"$dir/signalled\" ]; then echo false; else echo true; fi")
+        .on("kill", "touch \"$dir/signalled\"")
+        .on("rm", "exit 0");
+
+    graceful_stop(&registry, &server, "offline").await.unwrap();
+
+    let kills = docker.calls_starting("kill");
+    assert_eq!(kills.len(), 1, "{kills:?}");
+    assert!(kills[0].contains("--signal SIGINT"), "{kills:?}");
+    assert!(docker.calls_starting("exec").is_empty());
+}
+
+#[tokio::test]
+async fn suspended_servers_cannot_be_started() {
+    let (_directory, registry) = support::registry();
+    let mut server = support::server(100_094);
+    server.status = "offline".to_string();
+    server.suspended = true;
+    registry.upsert_server(&server).unwrap();
+    let _docker = fake_docker(100_094);
+
+    for signal in [PowerSignal::Start, PowerSignal::Restart, PowerSignal::Reinstall] {
+        let error = apply_power_signal(&registry, &server, signal).await.unwrap_err();
+        assert_eq!(error.to_string(), SUSPENDED_REFUSAL);
+    }
+
+    assert!(registry.get_server(server.id).unwrap().unwrap().suspended);
+    assert_eq!(registry.get_server_status(server.id).unwrap().as_deref(), Some("offline"));
+}

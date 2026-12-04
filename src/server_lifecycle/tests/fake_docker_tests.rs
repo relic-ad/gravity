@@ -80,12 +80,13 @@ async fn a_server_without_an_install_script_boots_until_the_startup_marker() {
     let mut server = with_startup_marker(support::server(200_001));
     server.status = "pending".to_string();
     server.cargo.features = vec!["eula".to_string()];
-    server.cargo.config_files = r#"{"server.properties": {"parser": "properties", "find": {"server-port": "{{server.build.default.port}}"}}, "x.cfg": {"parser": "ini"}}"#.to_string();
+    server.cargo.config_files = r#"{"server.properties": {"parser": "properties", "find": {"server-port": "{{server.build.default.port}}"}}, "x.cfg": {"parser": "xml"}, "config.yml": {"parser": "yaml", "find": {"listeners[0].host": "0.0.0.0:{{server.build.default.port}}"}}}"#.to_string();
     server.interconnects = vec![crate::server_registry::ManagedServerInterconnect {
         id: 7,
         name: "lan".to_string(),
     }];
     let volume = f.add(&server);
+    std::fs::write(volume.join("config.yml"), "listeners:\n- host: 0.0.0.0:25577\n").unwrap();
     let docker = healthy_runtime(server.id, "Loading\\nDone (3.2s)!\\n");
     docker.on("network-connect", "exit 0");
 
@@ -99,11 +100,15 @@ async fn a_server_without_an_install_script_boots_until_the_startup_marker() {
         std::fs::read_to_string(volume.join("server.properties")).unwrap(),
         format!("server-port={}\n", server.allocation.port)
     );
+    assert_eq!(
+        std::fs::read_to_string(volume.join("config.yml")).unwrap(),
+        format!("listeners:\n- host: 0.0.0.0:{}\n", server.allocation.port)
+    );
     for line in [
         "No install container configured. Skipping installation.",
         "Pulling runtime image skyport-image-200001...",
         "pulled",
-        "Skipping unsupported config parser 'ini' for x.cfg.",
+        "Skipping unsupported config parser 'xml' for x.cfg.",
         "All systems ready! Starting server...",
         "Connected to private network 'lan' (reachable as 'server-200001')",
         "Loading",

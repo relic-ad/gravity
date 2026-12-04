@@ -254,6 +254,7 @@ pub fn server(id: u64) -> ManagedServerRecord {
         workflows: vec![],
         container_id: None,
         last_error: None,
+        suspended: false,
         user: ManagedServerUser {
             id: 1,
             name: "Owner".to_string(),

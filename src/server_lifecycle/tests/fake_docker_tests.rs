@@ -242,6 +242,8 @@ async fn image_pull_failures_fall_back_to_a_local_copy() {
 
 #[tokio::test]
 async fn run_failures_are_reported_and_port_conflicts_are_retried() {
+    // The stale container is removed by id, which the fake docker files under `global`.
+    let _global = support::global_docker_lock().await;
     let f = fixture().await;
     let mut server = with_startup_marker(support::server(200_031));
     server.status = "starting".to_string();

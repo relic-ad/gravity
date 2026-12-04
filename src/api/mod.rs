@@ -321,6 +321,8 @@ pub(super) struct ServerPayload {
     interconnects: Vec<ServerInterconnectPayload>,
     #[serde(default)]
     workflows: Vec<ServerWorkflowPayload>,
+    #[serde(default)]
+    suspended: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -911,6 +913,7 @@ pub(super) fn build_managed_server_from_payload(payload: ServerPayload) -> Manag
             .collect(),
         container_id: None,
         last_error: None,
+        suspended: payload.suspended,
         user: ManagedServerUser {
             id: payload.user.id,
             name: payload.user.name,
@@ -1959,6 +1962,9 @@ pub(super) async fn apply_power_signal(
     {
         return Err(PowerRefusal(REINSTALLING_REFUSAL).into());
     }
+    if server.suspended && matches!(signal, PowerSignal::Start | PowerSignal::Restart | PowerSignal::Reinstall) {
+        return Err(PowerRefusal(SUSPENDED_REFUSAL).into());
+    }
     if signal != PowerSignal::Reinstall && matches!(server.status.as_str(), "pending" | "installing") {
         return Err(PowerRefusal(INSTALLING_REFUSAL).into());
     }
@@ -2091,6 +2097,7 @@ impl std::error::Error for PowerRefusal {}
 const INSTALLING_REFUSAL: &str =
     "The server is installing. Wait for the installation to finish, or reinstall it.";
 const REINSTALLING_REFUSAL: &str = "The server is being reinstalled. Try again in a moment.";
+pub(crate) const SUSPENDED_REFUSAL: &str = "This server is suspended and cannot be started.";
 
 /// Stops whatever the daemon is doing with the server (an install, a boot),
 /// then, in the background, stops the server gracefully, clears its files and
@@ -2211,6 +2218,44 @@ pub async fn send_command_to_server(
     Ok(())
 }
 
+/// Signals a stop command can name, Pterodactyl style: `^C` is SIGINT, and
+/// `^SIGTERM` (or `^TERM`, with one or two carets) names one directly.
+const STOP_SIGNALS: [&str; 8] = [
+    "SIGINT", "SIGTERM", "SIGKILL", "SIGHUP", "SIGQUIT", "SIGUSR1", "SIGUSR2", "SIGABRT",
+];
+
+/// The signal a stop command asks for, if it is a signal rather than console
+/// input. An unknown `^` name falls back to SIGINT, the usual interrupt.
+fn stop_signal(command: &str) -> Option<&'static str> {
+    let name = command.trim().strip_prefix('^')?;
+    let name = name.strip_prefix('^').unwrap_or(name).trim().to_ascii_uppercase();
+
+    if name == "C" {
+        return Some("SIGINT");
+    }
+
+    let name = if name.starts_with("SIG") { name } else { format!("SIG{name}") };
+
+    Some(STOP_SIGNALS.into_iter().find(|known| *known == name).unwrap_or("SIGINT"))
+}
+
+async fn signal_runtime_container(server_id: u64, signal: &str) -> Result<()> {
+    let output = docker_command()
+        .arg("kill")
+        .arg("--signal")
+        .arg(signal)
+        .arg(runtime_container_name(server_id))
+        .docker_output()
+        .await
+        .context("failed to signal the server container")?;
+
+    if !output.status.success() {
+        bail!(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+
+    Ok(())
+}
+
 async fn graceful_stop(
     registry: &ServerRegistry,
     server: &ManagedServerRecord,
@@ -2232,7 +2277,22 @@ async fn graceful_stop(
     let stop_command = server.cargo.config_stop.trim();
     let mut graceful_command_sent = false;
 
-    if !stop_command.is_empty() {
+    if let Some(signal) = stop_signal(stop_command) {
+        match signal_runtime_container(server.id, signal).await {
+            Ok(()) => {
+                graceful_command_sent = true;
+            }
+            Err(error) => {
+                registry.append_console_message(
+                    server.id,
+                    "system",
+                    &format!(
+                        "Failed to send the {signal} stop signal. Falling back to docker stop: {error}"
+                    ),
+                )?;
+            }
+        }
+    } else if !stop_command.is_empty() {
         match send_command_to_server(registry, server, stop_command).await {
             Ok(()) => {
                 graceful_command_sent = true;
@@ -3314,6 +3374,7 @@ mod tests {
             workflows: vec![],
             container_id: None,
             last_error: None,
+            suspended: false,
             user: ManagedServerUser {
                 id: 1,
                 name: "Test".to_string(),
@@ -3620,5 +3681,18 @@ mod tests {
         assert!(!stats_sample_is_running(&json!({ "MemUsage": "-- / --" })));
         assert!(!stats_sample_is_running(&json!({ "MemUsage": "0B / 0B" })));
         assert!(stats_sample_is_running(&json!({})));
+    }
+
+    #[test]
+    fn stop_commands_with_a_caret_are_signals() {
+        assert_eq!(stop_signal("^C"), Some("SIGINT"));
+        assert_eq!(stop_signal(" ^c "), Some("SIGINT"));
+        assert_eq!(stop_signal("^SIGTERM"), Some("SIGTERM"));
+        assert_eq!(stop_signal("^^SIGKILL"), Some("SIGKILL"));
+        assert_eq!(stop_signal("^hup"), Some("SIGHUP"));
+        assert_eq!(stop_signal("^SIGNOPE"), Some("SIGINT"));
+        assert_eq!(stop_signal("stop"), None);
+        assert_eq!(stop_signal("end"), None);
+        assert_eq!(stop_signal(""), None);
     }
 }

@@ -107,6 +107,11 @@ pub(super) async fn handle_server_ws(
     request_protocol_version: u32,
 ) {
     let mut authenticated = false;
+    // Like Wings: a client may send a few messages a second, and only a few
+    // authentication attempts, so a broken or hostile client can't make the
+    // daemon spin on HMAC checks and Docker calls.
+    let mut message_limit = TokenBucket::new(WS_MESSAGE_BURST, WS_MESSAGES_PER_SECOND);
+    let mut auth_limit = TokenBucket::new(WS_AUTH_BURST, WS_AUTHS_PER_SECOND);
     let mut token_permissions: Vec<String> = Vec::new();
     // Expiry of the token the socket is currently authorized with.
     let mut token_exp: Option<u64> = None;
@@ -255,6 +260,13 @@ pub(super) async fn handle_server_ws(
                         }
                     }
                     Some(Ok(Message::Text(payload))) => {
+                        if !message_limit.allow(time::Instant::now()) {
+                            if send_ws_event(&mut socket, "throttled", vec![Value::String("global".to_string())]).await.is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+
                         let event = match parse_ws_client_event(payload.as_str()) {
                             Ok(event) => event,
                             Err(error) => {
@@ -266,6 +278,13 @@ pub(super) async fn handle_server_ws(
                         };
 
                         if event.event == "auth" {
+                            if !auth_limit.allow(time::Instant::now()) {
+                                if send_ws_event(&mut socket, "throttled", vec![Value::String("auth".to_string())]).await.is_err() {
+                                    return;
+                                }
+                                continue;
+                            }
+
                             let config = config_rx.borrow().clone();
 
                             match authorize_ws(
@@ -360,6 +379,43 @@ pub(super) async fn handle_server_ws(
 /// How long a socket may stay unauthenticated (after connecting or after its
 /// token expired) before it is closed.
 const WS_AUTH_GRACE: Duration = Duration::from_secs(30);
+/// Messages a client may send in a burst, and refilled per second after.
+const WS_MESSAGE_BURST: f64 = 10.0;
+const WS_MESSAGES_PER_SECOND: f64 = 5.0;
+/// Authentication attempts in a burst, and refilled per second (one per 5s).
+const WS_AUTH_BURST: f64 = 3.0;
+const WS_AUTHS_PER_SECOND: f64 = 0.2;
+
+/// A token bucket: `capacity` actions at once, refilled at `per_second`.
+#[derive(Debug)]
+struct TokenBucket {
+    tokens: f64,
+    capacity: f64,
+    per_second: f64,
+    last: Option<time::Instant>,
+}
+
+impl TokenBucket {
+    fn new(capacity: f64, per_second: f64) -> Self {
+        Self { tokens: capacity, capacity, per_second, last: None }
+    }
+
+    /// Takes a token if one is left at `now`.
+    fn allow(&mut self, now: time::Instant) -> bool {
+        if let Some(last) = self.last {
+            let elapsed = now.saturating_duration_since(last).as_secs_f64();
+            self.tokens = (self.tokens + elapsed * self.per_second).min(self.capacity);
+        }
+        self.last = Some(now);
+
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 /// "token expiring" is sent this many seconds before the token expires so the
 /// client can fetch a new one and re-authenticate without interruption.
@@ -674,6 +730,22 @@ pub fn console_event_name(source: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_token_bucket_allows_a_burst_then_the_refill_rate() {
+        let start = tokio::time::Instant::now();
+        let mut bucket = super::TokenBucket::new(3.0, 0.5);
+
+        assert!((0..3).all(|_| bucket.allow(start)));
+        assert!(!bucket.allow(start));
+        assert!(!bucket.allow(start + Duration::from_millis(1500)));
+        assert!(bucket.allow(start + Duration::from_millis(2100)));
+        assert!(!bucket.allow(start + Duration::from_millis(2200)));
+        // A long pause refills to the burst size, not beyond.
+        let later = start + Duration::from_secs(600);
+        assert!((0..3).all(|_| bucket.allow(later)));
+        assert!(!bucket.allow(later));
+    }
+
     use super::*;
 
     fn perms(keys: &[&str]) -> Vec<String> {
@@ -839,6 +911,7 @@ mod tests {
             workflows: vec![],
             container_id: None,
             last_error: None,
+            suspended: false,
             user: ManagedServerUser {
                 id: 1,
                 name: "Test".to_string(),

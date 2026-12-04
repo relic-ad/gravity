@@ -79,6 +79,52 @@ struct SftpAuthResponse {
 
 /// Granular file permission keys sent by the panel. `*` grants everything;
 /// unknown or legacy keys grant nothing.
+/// Failed logins one IP may make within [`LOGIN_FAILURE_WINDOW`] before its
+/// further attempts are refused here, without asking the panel.
+const MAX_LOGIN_FAILURES: u32 = 10;
+const LOGIN_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+/// Most IPs tracked at once; the table is cleared past this.
+const MAX_TRACKED_LOGIN_IPS: usize = 10_000;
+
+/// Recent failed logins per IP: how many, and when the window started.
+static LOGIN_FAILURES: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<std::net::IpAddr, (u32, std::time::Instant)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn login_failures() -> std::sync::MutexGuard<'static, HashMap<std::net::IpAddr, (u32, std::time::Instant)>> {
+    LOGIN_FAILURES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Whether `ip` has failed too many logins recently.
+fn login_blocked(ip: std::net::IpAddr, now: std::time::Instant) -> bool {
+    login_failures().get(&ip).is_some_and(|(count, since)| {
+        *count >= MAX_LOGIN_FAILURES && now.saturating_duration_since(*since) < LOGIN_FAILURE_WINDOW
+    })
+}
+
+fn record_login_failure(ip: std::net::IpAddr, now: std::time::Instant) {
+    let mut failures = login_failures();
+
+    if failures.len() >= MAX_TRACKED_LOGIN_IPS && !failures.contains_key(&ip) {
+        failures.retain(|_, (_, since)| now.saturating_duration_since(*since) < LOGIN_FAILURE_WINDOW);
+        if failures.len() >= MAX_TRACKED_LOGIN_IPS {
+            failures.clear();
+        }
+    }
+
+    let entry = failures.entry(ip).or_insert((0, now));
+    if now.saturating_duration_since(entry.1) >= LOGIN_FAILURE_WINDOW {
+        *entry = (0, now);
+    }
+    entry.0 = entry.0.saturating_add(1);
+}
+
+fn clear_login_failures(ip: std::net::IpAddr) {
+    login_failures().remove(&ip);
+}
+
 const PERMISSION_READ: &str = "file.read";
 const PERMISSION_CREATE: &str = "file.create";
 const PERMISSION_UPDATE: &str = "file.update";
@@ -1031,8 +1077,18 @@ impl Handler for SftpSession {
         user: &str,
         password: &str,
     ) -> std::result::Result<Auth, Self::Error> {
+        if let Some(ip) = self.peer_ip.filter(|ip| login_blocked(*ip, std::time::Instant::now())) {
+            warn!(user = user, peer = %ip, "SFTP auth refused: too many failed logins");
+            return Ok(Auth::Reject {
+                proceed_with_methods: None,
+            });
+        }
+
         match authenticate_sftp(&self.config, user, password, self.peer_ip).await {
             Ok(auth) => {
+                if let Some(ip) = self.peer_ip {
+                    clear_login_failures(ip);
+                }
                 // Release a slot held from an earlier login on this connection first.
                 self.session_slot = None;
                 self.server_id = None;
@@ -1063,6 +1119,9 @@ impl Handler for SftpSession {
                 Ok(Auth::Accept)
             }
             Err(error) => {
+                if let Some(ip) = self.peer_ip {
+                    record_login_failure(ip, std::time::Instant::now());
+                }
                 warn!(user = user, error = %error, "SFTP auth rejected");
                 Ok(Auth::Reject {
                     proceed_with_methods: None,
@@ -1232,6 +1291,26 @@ impl SftpService {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repeated_failed_logins_block_an_ip_for_the_window() {
+        let ip: std::net::IpAddr = "192.0.2.77".parse().unwrap();
+        let other: std::net::IpAddr = "192.0.2.78".parse().unwrap();
+        let start = std::time::Instant::now();
+
+        for _ in 0..super::MAX_LOGIN_FAILURES - 1 {
+            super::record_login_failure(ip, start);
+        }
+        assert!(!super::login_blocked(ip, start));
+        super::record_login_failure(ip, start);
+        assert!(super::login_blocked(ip, start));
+        assert!(!super::login_blocked(other, start));
+
+        // The block lapses with the window, and a success clears it.
+        assert!(!super::login_blocked(ip, start + super::LOGIN_FAILURE_WINDOW));
+        super::clear_login_failures(ip);
+        assert!(!super::login_blocked(ip, start));
+    }
+
     use std::sync::{Arc, Mutex};
 
     use axum::extract::State;

@@ -2,6 +2,7 @@ mod api;
 mod app;
 mod bounded_lines;
 mod config;
+mod config_parsers;
 mod docker;
 mod firewall;
 mod http;

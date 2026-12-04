@@ -72,7 +72,6 @@ impl Drop for SessionSlot {
 #[derive(Debug, Deserialize)]
 struct SftpAuthResponse {
     server_id: u64,
-    #[allow(dead_code)]
     user_id: u64,
     permissions: Vec<String>,
 }
@@ -155,6 +154,7 @@ impl SshServer for SftpServerInstance {
             quota: None,
             peer_ip: peer_addr.map(|address| address.ip().to_canonical()),
             server_id: None,
+            user_id: None,
             permissions: SftpPermissions::default(),
             session_slot: None,
             open_channels: HashSet::new(),
@@ -179,6 +179,8 @@ struct SftpSession {
     /// Address of the SSH client, sent to the panel for brute-force throttling.
     peer_ip: Option<std::net::IpAddr>,
     server_id: Option<u64>,
+    /// The panel user who logged in, for the activity log.
+    user_id: Option<u64>,
     permissions: SftpPermissions,
     session_slot: Option<SessionSlot>,
     open_channels: HashSet<ChannelId>,
@@ -193,6 +195,10 @@ struct SftpSession {
 enum SftpHandle {
     File {
         file: tokio::fs::File,
+        /// The path the client opened, for the activity log.
+        path: String,
+        /// Whether anything was written through this handle.
+        written: bool,
     },
     Dir {
         dir: Dir,
@@ -242,6 +248,60 @@ fn sftp_realpath(requested: &str) -> String {
 }
 
 impl SftpSession {
+    /// Asks the panel about a login and, when it agrees, binds this
+    /// connection to the server.
+    async fn login(&mut self, user: &str, body: serde_json::Value) -> Auth {
+        let reject = Auth::Reject { proceed_with_methods: None };
+        if let Some(ip) = self.peer_ip.filter(|ip| login_blocked(*ip, std::time::Instant::now())) {
+            warn!(user = user, peer = %ip, "SFTP auth refused: too many failed logins");
+            return reject;
+        }
+
+        let auth = match authenticate_sftp_request(&self.config, &body).await {
+            Ok(auth) => auth,
+            Err(error) => {
+                if let Some(ip) = self.peer_ip {
+                    record_login_failure(ip, std::time::Instant::now());
+                }
+                warn!(user = user, error = %error, "SFTP auth rejected");
+                return reject;
+            }
+        };
+
+        if let Some(ip) = self.peer_ip {
+            clear_login_failures(ip);
+        }
+        // Release a slot held from an earlier login on this connection first.
+        self.session_slot = None;
+        self.server_id = None;
+        self.user_id = None;
+        let server = match self.load_server(auth.server_id).await {
+            Ok(server) => server,
+            Err(error) => {
+                warn!(server_id = auth.server_id, error = %error, "SFTP session rejected");
+                return reject;
+            }
+        };
+        let Some(slot) = SessionSlot::acquire(auth.server_id) else {
+            warn!(server_id = auth.server_id, "SFTP session rejected: too many concurrent sessions");
+            return reject;
+        };
+        info!(server_id = auth.server_id, "SFTP session authenticated");
+        self.session_slot = Some(slot);
+        self.server_id = Some(auth.server_id);
+        self.user_id = Some(auth.user_id);
+        self.apply_server_settings(server.as_ref());
+        self.permissions = SftpPermissions(auth.permissions);
+        Auth::Accept
+    }
+
+    fn record_activity(&self, event: &str, metadata: serde_json::Value) {
+        if let Some(server_id) = self.server_id {
+            let actor = crate::activity::Actor { user_id: self.user_id, ip: self.peer_ip };
+            crate::activity::record(server_id, actor, event, metadata);
+        }
+    }
+
     fn volume_path(&self) -> Result<PathBuf> {
         #[cfg(test)]
         if let Some(root) = &self.test_volume_root {
@@ -459,12 +519,17 @@ fn permission_denied() -> std::io::Error {
 
 /// Asks the panel to authenticate an SFTP login. Any non-2xx response is a
 /// failure; the panel's message is deliberately not interpreted.
+#[cfg(test)]
 async fn authenticate_sftp(
     config: &DaemonConfig,
     username: &str,
     password: &str,
     remote_ip: Option<std::net::IpAddr>,
 ) -> Result<SftpAuthResponse> {
+    authenticate_sftp_request(config, &sftp_auth_body(username, password, remote_ip)).await
+}
+
+async fn authenticate_sftp_request(config: &DaemonConfig, body: &serde_json::Value) -> Result<SftpAuthResponse> {
     let panel_url = config.panel.url.trim_end_matches('/');
     let daemon_secret = config
         .panel
@@ -476,7 +541,7 @@ async fn authenticate_sftp(
     let response = client
         .post(format!("{panel_url}/api/daemon/sftp/auth"))
         .bearer_auth(daemon_secret)
-        .json(&sftp_auth_body(username, password, remote_ip))
+        .json(body)
         .timeout(Duration::from_secs(10))
         .send()
         .await
@@ -507,6 +572,57 @@ fn sftp_auth_body(
     }
 
     body
+}
+
+/// The login check for a public key, in OpenSSH form (`ssh-ed25519 AAAA...`).
+fn sftp_key_auth_body(username: &str, public_key: &str, remote_ip: Option<std::net::IpAddr>) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "username": username,
+        "type": "public_key",
+        "public_key": public_key,
+    });
+
+    if let Some(ip) = remote_ip {
+        body["remote_ip"] = serde_json::Value::String(ip.to_string());
+    }
+
+    body
+}
+
+/// The SSH host key, kept next to the registry so clients see the same key
+/// after a restart. A missing or unreadable key is replaced by a new one.
+fn load_or_create_host_key(path: &Path) -> Result<PrivateKey> {
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        match PrivateKey::from_openssh(existing.trim()) {
+            Ok(key) => return Ok(key),
+            Err(error) => warn!(path = %path.display(), error = %error, "the SFTP host key is unreadable; creating a new one"),
+        }
+    }
+
+    let key = PrivateKey::random(&mut rand::thread_rng(), ssh_key::Algorithm::Ed25519)
+        .context("failed to generate SSH host key")?;
+    let encoded = key.to_openssh(ssh_key::LineEnding::LF).context("failed to encode the SSH host key")?;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    let temporary = path.with_extension("tmp");
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::remove_file(&temporary);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .with_context(|| format!("failed to write {}", temporary.display()))?;
+        file.write_all(encoded.as_bytes())?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&temporary, path).with_context(|| format!("failed to save {}", path.display()))?;
+
+    Ok(key)
 }
 
 // SFTP packet type constants
@@ -813,7 +929,7 @@ impl SftpSession {
 
                 let mut handles = self.handles.lock().await;
                 match handles.get_mut(&handle_key) {
-                    Some(SftpHandle::File { file }) => {
+                    Some(SftpHandle::File { file, .. }) => {
                         use tokio::io::AsyncWriteExt;
                         let _ = file.flush().await;
                         let growth = attrs.size.map_or(0, |size| {
@@ -912,7 +1028,8 @@ impl SftpSession {
                 match opened {
                     Ok(file) => {
                         let file = tokio::fs::File::from_std(file);
-                        match self.alloc_handle(SftpHandle::File { file }).await {
+                        let path = sftp_realpath(path_str);
+                        match self.alloc_handle(SftpHandle::File { file, path, written: false }).await {
                             Some(handle) => handle_packet(id, &handle),
                             None => status_packet(id, SSH_FX_FAILURE, "Too many open handles"),
                         }
@@ -930,7 +1047,7 @@ impl SftpSession {
                 };
 
                 let mut handles = self.handles.lock().await;
-                if let Some(SftpHandle::File { file }) = handles.get_mut(&handle_key) {
+                if let Some(SftpHandle::File { file, .. }) = handles.get_mut(&handle_key) {
                     use tokio::io::{AsyncReadExt, AsyncSeekExt};
                     if file.seek(std::io::SeekFrom::Start(offset)).await.is_err() {
                         return Some(status_packet(id, SSH_FX_FAILURE, "Read failed"));
@@ -960,7 +1077,7 @@ impl SftpSession {
                 };
 
                 let mut handles = self.handles.lock().await;
-                if let Some(SftpHandle::File { file }) = handles.get_mut(&handle_key) {
+                if let Some(SftpHandle::File { file, written, .. }) = handles.get_mut(&handle_key) {
                     use tokio::io::{AsyncSeekExt, AsyncWriteExt};
                     // Only growth of the file counts against the disk limit.
                     let _ = file.flush().await;
@@ -977,6 +1094,7 @@ impl SftpSession {
                     match file.write_all(write_data).await {
                         Ok(()) => {
                             self.charge(growth);
+                            *written = true;
                             status_packet(id, SSH_FX_OK, "OK")
                         }
                         Err(_) => status_packet(id, SSH_FX_FAILURE, "Write failed"),
@@ -990,9 +1108,12 @@ impl SftpSession {
                     malformed!()
                 };
                 match self.handles.lock().await.remove(&handle_key) {
-                    Some(SftpHandle::File { mut file }) => {
+                    Some(SftpHandle::File { mut file, path, written }) => {
                         use tokio::io::AsyncWriteExt;
                         let _ = file.flush().await;
+                        if written {
+                            self.record_activity("server:sftp.write", serde_json::json!({ "files": [path] }));
+                        }
                         status_packet(id, SSH_FX_OK, "OK")
                     }
                     Some(SftpHandle::Dir { .. }) => status_packet(id, SSH_FX_OK, "OK"),
@@ -1006,7 +1127,7 @@ impl SftpSession {
 
                 let handles = self.handles.lock().await;
                 let stat = match handles.get(&handle_key) {
-                    Some(SftpHandle::File { file }) => Some(volume_fs::fd_stat(file)),
+                    Some(SftpHandle::File { file, .. }) => Some(volume_fs::fd_stat(file)),
                     Some(SftpHandle::Dir { dir, .. }) => Some(volume_fs::fd_stat(dir)),
                     None => None,
                 };
@@ -1027,6 +1148,9 @@ impl SftpSession {
                     }
                     parent.remove_file(&name)
                 });
+                if result.is_ok() {
+                    self.record_activity("server:sftp.delete", serde_json::json!({ "files": [sftp_realpath(path_str)] }));
+                }
                 ok_or_status(id, result)
             }
             SSH_FXP_MKDIR => {
@@ -1036,6 +1160,9 @@ impl SftpSession {
                     .ensure_entry_allowed(path_str, Some(true))
                     .and_then(|()| self.resolve_parent(path_str))
                     .and_then(|(parent, name)| parent.create_dir(&name, 0o755));
+                if result.is_ok() {
+                    self.record_activity("server:sftp.create-directory", serde_json::json!({ "files": [sftp_realpath(path_str)] }));
+                }
                 ok_or_status(id, result)
             }
             SSH_FXP_RMDIR => {
@@ -1045,6 +1172,9 @@ impl SftpSession {
                     .ensure_tree_allowed(path_str, None)
                     .and_then(|()| self.resolve_parent(path_str))
                     .and_then(|(parent, name)| parent.remove_dir(&name));
+                if result.is_ok() {
+                    self.record_activity("server:sftp.delete", serde_json::json!({ "files": [sftp_realpath(path_str)] }));
+                }
                 ok_or_status(id, result)
             }
             SSH_FXP_RENAME => {
@@ -1059,6 +1189,12 @@ impl SftpSession {
                     let (to, to_name) = self.resolve_parent(new_str)?;
                     from.rename(&from_name, &to, &to_name, false)
                 });
+                if result.is_ok() {
+                    self.record_activity(
+                        "server:sftp.rename",
+                        serde_json::json!({ "files": [{ "from": sftp_realpath(old_str), "to": sftp_realpath(new_str) }] }),
+                    );
+                }
                 ok_or_status(id, result)
             }
             _ => status_packet(id, SSH_FX_OP_UNSUPPORTED, "Operation not supported"),
@@ -1077,57 +1213,20 @@ impl Handler for SftpSession {
         user: &str,
         password: &str,
     ) -> std::result::Result<Auth, Self::Error> {
-        if let Some(ip) = self.peer_ip.filter(|ip| login_blocked(*ip, std::time::Instant::now())) {
-            warn!(user = user, peer = %ip, "SFTP auth refused: too many failed logins");
-            return Ok(Auth::Reject {
-                proceed_with_methods: None,
-            });
-        }
+        let body = sftp_auth_body(user, password, self.peer_ip);
+        Ok(self.login(user, body).await)
+    }
 
-        match authenticate_sftp(&self.config, user, password, self.peer_ip).await {
-            Ok(auth) => {
-                if let Some(ip) = self.peer_ip {
-                    clear_login_failures(ip);
-                }
-                // Release a slot held from an earlier login on this connection first.
-                self.session_slot = None;
-                self.server_id = None;
-                let server = match self.load_server(auth.server_id).await {
-                    Ok(server) => server,
-                    Err(error) => {
-                        warn!(server_id = auth.server_id, error = %error, "SFTP session rejected");
-                        return Ok(Auth::Reject {
-                            proceed_with_methods: None,
-                        });
-                    }
-                };
-                let Some(slot) = SessionSlot::acquire(auth.server_id) else {
-                    warn!(
-                        server_id = auth.server_id,
-                        "SFTP session rejected: too many concurrent sessions"
-                    );
-                    self.server_id = None;
-                    return Ok(Auth::Reject {
-                        proceed_with_methods: None,
-                    });
-                };
-                info!(server_id = auth.server_id, "SFTP session authenticated");
-                self.session_slot = Some(slot);
-                self.server_id = Some(auth.server_id);
-                self.apply_server_settings(server.as_ref());
-                self.permissions = SftpPermissions(auth.permissions);
-                Ok(Auth::Accept)
-            }
-            Err(error) => {
-                if let Some(ip) = self.peer_ip {
-                    record_login_failure(ip, std::time::Instant::now());
-                }
-                warn!(user = user, error = %error, "SFTP auth rejected");
-                Ok(Auth::Reject {
-                    proceed_with_methods: None,
-                })
-            }
-        }
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        public_key: &ssh_key::PublicKey,
+    ) -> std::result::Result<Auth, Self::Error> {
+        let Ok(encoded) = public_key.to_openssh() else {
+            return Ok(Auth::Reject { proceed_with_methods: None });
+        };
+        let body = sftp_key_auth_body(user, &encoded, self.peer_ip);
+        Ok(self.login(user, body).await)
     }
 
     async fn channel_open_session(
@@ -1253,8 +1352,7 @@ impl SftpService {
         let sftp_port = node.sftp_port;
         let listen_addr = format!("0.0.0.0:{sftp_port}");
 
-        let key_pair = PrivateKey::random(&mut rand::thread_rng(), ssh_key::Algorithm::Ed25519)
-            .context("failed to generate SSH host key")?;
+        let key_pair = load_or_create_host_key(&crate::config::project_root()?.join("sftp_host_key"))?;
 
         let ssh_config = russh::server::Config {
             auth_rejection_time: Duration::from_secs(1),
@@ -1334,6 +1432,7 @@ mod tests {
             quota: None,
             peer_ip: None,
             server_id: Some(104),
+            user_id: None,
             permissions: SftpPermissions(vec!["*".to_string()]),
             session_slot: None,
             open_channels: HashSet::new(),
@@ -1384,6 +1483,81 @@ mod tests {
         })
         .await
         .2
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sftp_changes_are_recorded_for_the_activity_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = test_session(dir.path());
+        session.server_id = Some(990_104);
+        session.user_id = Some(12);
+        session.peer_ip = Some("203.0.113.4".parse().unwrap());
+
+        let handle = open_request(&mut session, "/notes.txt", 0x02 | 0x08 | 0x10).await.expect("handle");
+        let unwritten = open_request(&mut session, "/read-only.txt", 0x02 | 0x08).await.expect("handle");
+        request(&mut session, SSH_FXP_WRITE, |payload| {
+            write_string(payload, handle.as_bytes());
+            payload.extend_from_slice(&0u64.to_be_bytes());
+            write_string(payload, b"hello");
+        })
+        .await;
+        for key in [&handle, &unwritten] {
+            request(&mut session, SSH_FXP_CLOSE, |payload| write_string(payload, key.as_bytes())).await;
+        }
+        assert_eq!(path_request(&mut session, SSH_FXP_MKDIR, "/plugins").await, Some(SSH_FX_OK));
+        request(&mut session, SSH_FXP_RENAME, |payload| {
+            write_string(payload, b"/notes.txt");
+            write_string(payload, b"/plugins/notes.txt");
+        })
+        .await;
+        assert_eq!(path_request(&mut session, SSH_FXP_REMOVE, "/plugins/notes.txt").await, Some(SSH_FX_OK));
+        assert_eq!(path_request(&mut session, SSH_FXP_REMOVE, "/missing.txt").await, Some(SSH_FX_NO_SUCH_FILE));
+
+        let events = crate::activity::queued_for(990_104);
+        let summary: Vec<(&str, serde_json::Value)> =
+            events.iter().map(|event| (event.event.as_str(), event.metadata["files"].clone())).collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("server:sftp.write", serde_json::json!(["/notes.txt"])),
+                ("server:sftp.create-directory", serde_json::json!(["/plugins"])),
+                ("server:sftp.rename", serde_json::json!([{ "from": "/notes.txt", "to": "/plugins/notes.txt" }])),
+                ("server:sftp.delete", serde_json::json!(["/plugins/notes.txt"])),
+            ]
+        );
+        assert!(events.iter().all(|event| event.user_id == Some(12) && event.ip.as_deref() == Some("203.0.113.4")));
+    }
+
+    #[test]
+    fn public_key_logins_send_the_key_in_openssh_form() {
+        let body = sftp_key_auth_body("a@b.c.4", "ssh-ed25519 AAAA", Some("198.51.100.1".parse().unwrap()));
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "username": "a@b.c.4",
+                "type": "public_key",
+                "public_key": "ssh-ed25519 AAAA",
+                "remote_ip": "198.51.100.1",
+            })
+        );
+    }
+
+    #[test]
+    fn the_host_key_survives_restarts_and_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data/sftp_host_key");
+        let first = load_or_create_host_key(&path).expect("created");
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let second = load_or_create_host_key(&path).expect("loaded");
+        assert_eq!(first.public_key(), second.public_key());
+
+        fs::write(&path, "not a key").unwrap();
+        let replaced = load_or_create_host_key(&path).expect("replaced");
+        assert_ne!(replaced.public_key(), first.public_key());
+        assert_eq!(load_or_create_host_key(&path).unwrap().public_key(), replaced.public_key());
     }
 
     type Captured = Arc<Mutex<Option<(String, serde_json::Value)>>>;

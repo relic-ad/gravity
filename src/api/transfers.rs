@@ -3268,6 +3268,8 @@ mod tests {
                 shutdown_timeout: Duration::from_secs(30),
                 allow_private_webhooks: false,
                 allow_private_downloads: false,
+                allowed_origins: Vec::new(),
+                trusted_proxies: Vec::new(),
             },
             panel: PanelSection {
                 url: panel_url.to_string(),
@@ -3317,6 +3319,7 @@ mod tests {
             container_id: None,
             last_error: None,
             suspended: false,
+            mounts: Vec::new(),
             user: ManagedServerUser {
                 id: 1,
                 name: "Test".to_string(),
@@ -3326,6 +3329,8 @@ mod tests {
                 memory_mib: 1024,
                 cpu_limit: 100,
                 disk_mib,
+                cpu_pinning: String::new(),
+                io_weight: 0,
             },
             cargo: ManagedServerCargo {
                 id: 1,

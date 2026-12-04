@@ -6,6 +6,10 @@ shutdown_timeout = "30s"
 allow_private_webhooks = false
 # Allow "pull file from URL" to fetch from private/internal addresses.
 allow_private_downloads = false
+# Extra browser origins allowed to open console websockets (the panel's own is always allowed).
+allowed_origins = []
+# Reverse proxies in front of the daemon whose X-Forwarded-For is trusted, e.g. ["127.0.0.1", "10.0.0.0/8"].
+trusted_proxies = []
 
 [panel]
 url = "http://127.0.0.1:8000"
@@ -38,6 +42,8 @@ container_tmpfs_mib = 100
 container_pids_limit = 4096
 # TZ inside server containers; empty uses the node's timezone.
 container_timezone = ""
+# Host directories the panel may mount into servers, e.g. ["/srv/skyport/shared"].
+allowed_mounts = []
 # Private registry logins, used when pulling server and install images:
 # [docker.registries."ghcr.io"]
 # username = "bot"

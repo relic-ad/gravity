@@ -73,6 +73,13 @@ pub(super) struct BackupRequest {
     panel_version: String,
     protocol_version: u32,
     uuid: String,
+    /// `local` (default) keeps the archive on this node; `s3` uploads it
+    /// through presigned URLs the panel hands out and restores from one.
+    #[serde(default)]
+    storage: String,
+    /// For an S3 restore: a presigned URL of the archive.
+    #[serde(default)]
+    download_url: Option<String>,
 }
 
 pub(super) async fn handle_backup(
@@ -159,6 +166,25 @@ pub(super) async fn handle_backup(
                 .map(|m| m.len())
                 .unwrap_or(0);
 
+            if payload.storage == "s3" {
+                let _ = state.server_registry.append_console_message(
+                    server.id,
+                    "system",
+                    &format!("Uploading backup '{}' ({})...", payload.backup_name, format_backup_size(size)),
+                );
+                let uploaded = upload_backup_to_s3(&config, server.id, &backup_uuid, &backup_path, size).await;
+                let _ = std::fs::remove_file(&backup_path);
+
+                if let Err(error) = uploaded {
+                    let message = format!("Uploading the backup failed: {error:#}");
+                    warn!(server_id = server.id, %message, "backup upload failed");
+                    let _ = state.server_registry.append_console_message(server.id, "system", &message);
+                    let _ = notify_backup_status(&config, server.id, payload.backup_id, "failed", 0, Some(&message)).await;
+
+                    return Err(error_response(StatusCode::BAD_GATEWAY, message));
+                }
+            }
+
             let _ = state.server_registry.append_console_message(
                 server.id,
                 "system",
@@ -186,12 +212,33 @@ pub(super) async fn handle_backup(
                 &format!("Restoring backup '{}'...", payload.backup_name),
             );
 
-            let Some(backup_path) = existing_backup_path(&backups_dir, server.id, &backup_uuid)
-            else {
-                return Err(error_response(
-                    StatusCode::NOT_FOUND,
-                    "Backup file not found on this node.".to_string(),
-                ));
+            // An S3 backup is downloaded next to the local ones first and
+            // removed again whatever happens to the restore.
+            let mut downloaded = None;
+            let backup_path = if payload.storage == "s3" {
+                let Some(url) = payload.download_url.as_deref() else {
+                    return Err(error_response(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "An S3 restore needs a download URL.".to_string(),
+                    ));
+                };
+                let destination = server_backups_dir.join(format!(".{backup_uuid}.download"));
+                if let Err(error) = download_backup_archive(url, &destination).await {
+                    let _ = std::fs::remove_file(&destination);
+                    let message = format!("Downloading the backup failed: {error:#}");
+                    let _ = notify_backup_status(&config, server.id, payload.backup_id, "failed", 0, Some(&message)).await;
+                    return Err(error_response(StatusCode::BAD_GATEWAY, message));
+                }
+                downloaded = Some(RemoveOnDrop(destination.clone()));
+                destination
+            } else {
+                let Some(backup_path) = existing_backup_path(&backups_dir, server.id, &backup_uuid) else {
+                    return Err(error_response(
+                        StatusCode::NOT_FOUND,
+                        "Backup file not found on this node.".to_string(),
+                    ));
+                };
+                backup_path
             };
 
             // The backup is unpacked into a private staging directory while
@@ -247,6 +294,7 @@ pub(super) async fn handle_backup(
 
             crate::quota::DiskQuota::new(server.id, server.limits.disk_mib, &volume_path)
                 .invalidate();
+            drop(downloaded);
 
             let _ = notify_backup_status(
                 &config,
@@ -281,6 +329,162 @@ pub(super) async fn handle_backup(
     }
 
     Ok(Json(ApiSuccessResponse { ok: true }))
+}
+
+/// Deletes a temporary file when dropped.
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// How the panel wants an archive uploaded: one presigned `PUT` URL per part
+/// of a multipart upload, plus the URLs that complete or abort it.
+#[derive(Debug, Deserialize)]
+struct UploadPlan {
+    part_size: u64,
+    parts: Vec<String>,
+    complete_url: String,
+    abort_url: String,
+}
+
+/// An upload may take this long per part before it is given up.
+const S3_PART_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+fn s3_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(S3_PART_TIMEOUT)
+        .build()
+        .context("failed to build the S3 client")
+}
+
+async fn upload_backup_to_s3(
+    config: &DaemonConfig,
+    server_id: u64,
+    backup_uuid: &str,
+    archive: &StdPath,
+    size: u64,
+) -> Result<()> {
+    let panel_url = config.panel.url.trim_end_matches('/');
+    let secret = config.panel.daemon_secret.as_deref().context("missing daemon secret")?;
+    let response = crate::http::client()
+        .post(format!("{panel_url}/api/daemon/servers/{server_id}/backups/{backup_uuid}/upload"))
+        .bearer_auth(secret)
+        .json(&serde_json::json!({
+            "uuid": config.daemon.uuid,
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocol_version": crate::configuration::PROTOCOL_VERSION,
+            "size": size,
+        }))
+        .send()
+        .await
+        .context("the panel could not be reached")?;
+    if !response.status().is_success() {
+        bail!("the panel refused to start the upload ({})", response.status());
+    }
+    let plan: UploadPlan = response.json().await.context("the panel's upload plan is invalid")?;
+
+    let client = s3_client()?;
+    match upload_parts(&client, archive, size, &plan).await {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = client.delete(&plan.abort_url).send().await;
+            Err(error)
+        }
+    }
+}
+
+async fn upload_parts(client: &reqwest::Client, archive: &StdPath, size: u64, plan: &UploadPlan) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    let expected_parts = size.div_ceil(plan.part_size.max(1)).max(1);
+    if plan.part_size == 0 || plan.parts.len() as u64 != expected_parts {
+        bail!("the panel planned {} parts of {} bytes for {size} bytes", plan.parts.len(), plan.part_size);
+    }
+
+    let mut etags = Vec::with_capacity(plan.parts.len());
+    for (index, url) in plan.parts.iter().enumerate() {
+        let offset = index as u64 * plan.part_size;
+        let length = plan.part_size.min(size - offset.min(size));
+        let mut file = tokio::fs::File::open(archive).await.context("failed to open the archive")?;
+        file.seek(std::io::SeekFrom::Start(offset)).await?;
+        let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file.take(length)));
+
+        let response = client
+            .put(url)
+            .header(http::header::CONTENT_LENGTH, length)
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| anyhow::anyhow!("part {} could not be sent: {}", index + 1, super::without_url(&error)))?;
+        if !response.status().is_success() {
+            bail!("storage refused part {} ({})", index + 1, response.status());
+        }
+        let etag = response
+            .headers()
+            .get(http::header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .with_context(|| format!("storage returned no ETag for part {}", index + 1))?;
+        etags.push(etag.to_string());
+    }
+
+    let response = client
+        .post(&plan.complete_url)
+        .header(http::header::CONTENT_TYPE, "application/xml")
+        .body(complete_multipart_body(&etags))
+        .send()
+        .await
+        .map_err(|error| anyhow::anyhow!("the upload could not be completed: {}", super::without_url(&error)))?;
+    let status = response.status();
+    // S3 can answer 200 with an error document when completion fails late.
+    let body = response.text().await.unwrap_or_default();
+    if !status.is_success() || body.contains("<Error>") {
+        bail!("storage did not complete the upload ({status})");
+    }
+
+    Ok(())
+}
+
+fn complete_multipart_body(etags: &[String]) -> String {
+    let mut body = String::from("<CompleteMultipartUpload>");
+    for (index, etag) in etags.iter().enumerate() {
+        let etag = etag.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        body.push_str(&format!("<Part><PartNumber>{}</PartNumber><ETag>{etag}</ETag></Part>", index + 1));
+    }
+    body.push_str("</CompleteMultipartUpload>");
+    body
+}
+
+async fn download_backup_archive(url: &str, destination: &StdPath) -> Result<u64> {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+
+    let response = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .build()
+        .context("failed to build the S3 client")?
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| anyhow::anyhow!("storage could not be reached: {}", super::without_url(&error)))?;
+    if !response.status().is_success() {
+        bail!("storage answered {}", response.status());
+    }
+
+    let mut file = tokio::fs::File::create(destination).await.context("failed to create the download file")?;
+    let mut written = 0u64;
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| anyhow::anyhow!("the download broke off: {}", super::without_url(&error)))?;
+        file.write_all(&chunk).await?;
+        written += chunk.len() as u64;
+    }
+    file.sync_all().await?;
+
+    Ok(written)
 }
 
 pub(super) async fn download_backup(
@@ -741,5 +945,138 @@ mod tests {
         assert_eq!(error.to_string(), QUOTA_EXCEEDED_MESSAGE);
         assert_eq!(std::fs::read_to_string(volume.join("keep")).unwrap(), "keep");
         assert!(!volume.join("zeros").exists());
+    }
+
+    #[tokio::test]
+    async fn s3_uploads_send_every_part_complete_the_upload_and_abort_on_failure() {
+        use axum::routing::{post, put};
+        use axum::{Router, body::Bytes, extract::Query as AxumQuery, http::StatusCode as Code};
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Storage {
+            parts: HashMap<u32, Vec<u8>>,
+            completed: Option<String>,
+            aborted: bool,
+            fail_part: Option<u32>,
+        }
+        let storage: Arc<Mutex<Storage>> = Arc::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let base = format!("http://{address}");
+
+        let app = Router::new()
+            .route(
+                "/api/daemon/servers/{server}/backups/{uuid}/upload",
+                post({
+                    let base = base.clone();
+                    move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                        assert!(body["uuid"].is_string() && body["protocol_version"].is_u64());
+                        let size = body["size"].as_u64().unwrap();
+                        let count = size.div_ceil(4).max(1);
+                        axum::Json(serde_json::json!({
+                            "part_size": 4,
+                            "parts": (1..=count).map(|n| format!("{base}/bucket/key?partNumber={n}&uploadId=u")).collect::<Vec<_>>(),
+                            "complete_url": format!("{base}/bucket/key?uploadId=u"),
+                            "abort_url": format!("{base}/bucket/key?uploadId=u"),
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/bucket/key",
+                put({
+                    let storage = storage.clone();
+                    move |AxumQuery(query): AxumQuery<HashMap<String, String>>, headers: axum::http::HeaderMap, body: Bytes| async move {
+                        let number: u32 = query["partNumber"].parse().unwrap();
+                        assert_eq!(headers["content-length"], body.len().to_string());
+                        let mut storage = storage.lock().unwrap();
+                        if storage.fail_part == Some(number) {
+                            return (Code::FORBIDDEN, [("etag", String::new())]);
+                        }
+                        storage.parts.insert(number, body.to_vec());
+                        (Code::OK, [("etag", format!("\"etag-{number}\""))])
+                    }
+                })
+                .post({
+                    let storage = storage.clone();
+                    move |body: String| async move {
+                        storage.lock().unwrap().completed = Some(body);
+                        "<CompleteMultipartUploadResult/>"
+                    }
+                })
+                .delete({
+                    let storage = storage.clone();
+                    move || async move {
+                        storage.lock().unwrap().aborted = true;
+                        Code::NO_CONTENT
+                    }
+                })
+                .get(|| async { "archive-bytes" }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let mut config = crate::test_support::config(&base);
+        config.panel.daemon_secret = Some("secret".to_string());
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("a.tar.gz");
+        std::fs::write(&archive, b"0123456789").unwrap();
+        let uuid = "11111111-2222-3333-4444-555555555555";
+
+        upload_backup_to_s3(&config, 1, uuid, &archive, 10).await.expect("uploaded");
+        {
+            let storage = storage.lock().unwrap();
+            assert_eq!(storage.parts[&1], b"0123");
+            assert_eq!(storage.parts[&2], b"4567");
+            assert_eq!(storage.parts[&3], b"89");
+            assert_eq!(
+                storage.completed.as_deref(),
+                Some(concat!(
+                    "<CompleteMultipartUpload>",
+                    "<Part><PartNumber>1</PartNumber><ETag>\"etag-1\"</ETag></Part>",
+                    "<Part><PartNumber>2</PartNumber><ETag>\"etag-2\"</ETag></Part>",
+                    "<Part><PartNumber>3</PartNumber><ETag>\"etag-3\"</ETag></Part>",
+                    "</CompleteMultipartUpload>"
+                ))
+            );
+            assert!(!storage.aborted);
+        }
+
+        *storage.lock().unwrap() = Storage { fail_part: Some(2), ..Default::default() };
+        let error = upload_backup_to_s3(&config, 1, uuid, &archive, 10).await.unwrap_err();
+        assert!(error.to_string().contains("part 2"), "{error}");
+        assert!(storage.lock().unwrap().aborted);
+        assert!(storage.lock().unwrap().completed.is_none());
+
+        let empty = dir.path().join("empty.tar.gz");
+        std::fs::write(&empty, b"").unwrap();
+        *storage.lock().unwrap() = Storage::default();
+        upload_backup_to_s3(&config, 1, uuid, &empty, 0).await.expect("an empty archive is one empty part");
+        assert_eq!(storage.lock().unwrap().parts[&1], b"");
+
+        let destination = dir.path().join("download");
+        assert_eq!(download_backup_archive(&format!("{base}/bucket/key"), &destination).await.unwrap(), 13);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"archive-bytes");
+        let error = download_backup_archive(&format!("{base}/missing"), &destination).await.unwrap_err();
+        assert!(error.to_string().contains("404"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn upload_plans_must_cover_the_whole_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("a");
+        std::fs::write(&archive, b"0123456789").unwrap();
+        let plan = |part_size, parts: usize| UploadPlan {
+            part_size,
+            parts: vec!["http://127.0.0.1:9/part".to_string(); parts],
+            complete_url: String::new(),
+            abort_url: String::new(),
+        };
+        let client = reqwest::Client::new();
+        for bad in [plan(4, 2), plan(4, 4), plan(0, 1)] {
+            let error = upload_parts(&client, &archive, 10, &bad).await.unwrap_err();
+            assert!(error.to_string().contains("planned"), "{error}");
+        }
     }
 }

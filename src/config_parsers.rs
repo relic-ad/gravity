@@ -1,5 +1,5 @@
 //! Structured config file parsers for cargo `config.files` rules (`json`,
-//! `yaml`, `ini`), matching how Pterodactyl eggs address keys: dotted paths
+//! `yaml`, `ini`, `xml`), matching how Pterodactyl eggs address keys: dotted paths
 //! such as `settings.port`, array indexes such as `listeners[0].host`, and
 //! `*` for every child of an object or array.
 
@@ -321,6 +321,74 @@ fn set_ini_value(lines: &mut Vec<String>, section: &str, key: &str, value: &str)
     }
 }
 
+/// Applies `replacements` to an XML document. `Server.Port` sets the text of
+/// `<Port>` inside the root `<Server>`, creating missing elements; a last
+/// segment of `@name` sets an attribute instead (`Server.Listener.@port`).
+/// Comments inside the root element survive; the declaration is rewritten.
+pub fn apply_xml(existing: &str, replacements: &BTreeMap<String, String>) -> Result<String> {
+    let mut root: Option<xmltree::Element> = if existing.trim().is_empty() {
+        None
+    } else {
+        let config = xmltree::ParserConfig::new().trim_whitespace(true).whitespace_to_characters(true).ignore_comments(false);
+        Some(
+            xmltree::Element::parse_with_config(existing.as_bytes(), config)
+                .context("the file is not valid XML")?,
+        )
+    };
+
+    for (path, value) in replacements {
+        let segments: Vec<&str> = path.split('.').map(str::trim).collect();
+        if segments.iter().any(|segment| segment.is_empty()) {
+            continue;
+        }
+        let (attribute, elements) = match segments.split_last() {
+            Some((last, rest)) if last.starts_with('@') => (Some(&last[1..]), rest),
+            _ => (None, segments.as_slice()),
+        };
+        let Some((root_name, children)) = elements.split_first() else {
+            continue;
+        };
+
+        let element = root.get_or_insert_with(|| xmltree::Element::new(root_name));
+        if element.name != *root_name {
+            continue;
+        }
+
+        let mut element = element;
+        for name in children {
+            if element.get_child(*name).is_none() {
+                element.children.push(xmltree::XMLNode::Element(xmltree::Element::new(name)));
+            }
+            element = element.get_mut_child(*name).expect("the child exists");
+        }
+
+        match attribute {
+            Some(attribute) if !attribute.is_empty() => {
+                element.attributes.insert(attribute.to_string(), value.clone());
+            }
+            Some(_) => {}
+            None => {
+                element
+                    .children
+                    .retain(|node| !matches!(node, xmltree::XMLNode::Text(_) | xmltree::XMLNode::CData(_)));
+                element.children.insert(0, xmltree::XMLNode::Text(value.clone()));
+            }
+        }
+    }
+
+    let Some(root) = root else {
+        return Ok(existing.to_string());
+    };
+    let mut output = Vec::new();
+    root.write_with_config(
+        &mut output,
+        xmltree::EmitterConfig::new().perform_indent(true).indent_string("  "),
+    )
+    .context("failed to write the XML document")?;
+
+    Ok(String::from_utf8(output).context("the XML document is not UTF-8")? + "\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,5 +508,48 @@ mod tests {
             "; global\nname = Skyport\ntop=1\n\n[Server]\nPort=27015\nMaxPlayers=16\n# keep me\n\n[Other]\nPort=5\n\n[Fresh]\nKey=yes\n"
         );
         assert_eq!(apply_ini("", &rules(&[("S.k", "v")])), "[S]\nk=v\n");
+    }
+
+    #[test]
+    fn xml_elements_and_attributes_are_set_and_created() {
+        let existing = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Settings>
+  <!-- keep me -->
+  <Server>
+    <Port>7777</Port>
+    <Name>old</Name>
+  </Server>
+</Settings>
+"#;
+        let updated = apply_xml(
+            existing,
+            &rules(&[
+                ("Settings.Server.Port", "25565"),
+                ("Settings.Server.Query.@port", "27015"),
+                ("Settings.Server.Motd", "A & B <3"),
+                ("Other.Root", "ignored"),
+                ("Settings..Broken", "ignored"),
+            ]),
+        )
+        .expect("valid xml");
+
+        assert!(updated.contains("<!-- keep me -->"), "{updated}");
+        assert!(updated.contains("<Port>25565</Port>"), "{updated}");
+        assert!(updated.contains("<Name>old</Name>"), "{updated}");
+        assert!(updated.contains(r#"<Query port="27015" />"#) || updated.contains(r#"<Query port="27015"/>"#), "{updated}");
+        assert!(updated.contains("<Motd>A &amp; B &lt;3</Motd>"), "{updated}");
+        assert!(!updated.contains("ignored"), "{updated}");
+
+        let reparsed = apply_xml(&updated, &rules(&[("Settings.Server.Port", "1")])).expect("still valid");
+        assert!(reparsed.contains("<Port>1</Port>"));
+        assert!(apply_xml("<Settings><Unclosed></Settings>", &rules(&[("Settings.A", "1")])).is_err());
+    }
+
+    #[test]
+    fn xml_documents_start_from_the_first_root_named() {
+        let created = apply_xml("", &rules(&[("Config.Port", "1"), ("Config.@version", "2")])).expect("created");
+        assert!(created.contains(r#"<Config version="2">"#), "{created}");
+        assert!(created.contains("<Port>1</Port>"), "{created}");
+        assert_eq!(apply_xml("  ", &BTreeMap::new()).expect("nothing to do"), "  ");
     }
 }

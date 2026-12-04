@@ -146,6 +146,8 @@ async fn daemon_restart_does_not_restart_running_servers() {
             shutdown_timeout: Duration::from_secs(30),
             allow_private_webhooks: false,
             allow_private_downloads: false,
+            allowed_origins: Vec::new(),
+            trusted_proxies: Vec::new(),
         },
         panel: PanelSection {
             url: "http://127.0.0.1:1".to_string(),
@@ -249,6 +251,8 @@ async fn pending_servers_boot_and_crashed_containers_are_restarted() {
             shutdown_timeout: Duration::from_secs(30),
             allow_private_webhooks: false,
             allow_private_downloads: false,
+            allowed_origins: Vec::new(),
+            trusted_proxies: Vec::new(),
         },
         panel: PanelSection {
             url: "http://127.0.0.1:1".to_string(),

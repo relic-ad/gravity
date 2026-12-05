@@ -586,6 +586,103 @@ async fn synced_servers_are_stored_and_offline_changes_recreate_the_container() 
     assert!(api.registry.get_server(100_052).unwrap().is_none());
 }
 
+#[tokio::test]
+async fn a_different_server_with_a_known_id_does_not_inherit_the_old_files() {
+    let api = Api::start().await;
+    let docker = fake_docker(100_079);
+    docker.on("rm", "exit 0");
+    let created = |created_at: &str, updated_at: &str| {
+        let mut payload = server_payload(100_079, NODE_ID);
+        payload["created_at"] = json!(created_at);
+        payload["updated_at"] = json!(updated_at);
+        json!({ "server": payload })
+    };
+    let sync = |body: Value| api.call(Method::POST, "/api/daemon/servers/sync", body);
+
+    let first = sync(created(
+        "2026-03-01T10:00:00+00:00",
+        "2026-03-01T10:00:00+00:00",
+    ))
+    .await;
+    assert_eq!(first.0, HttpStatus::OK, "{:?}", first.1);
+    let volume = fresh_volume(100_079);
+    std::fs::write(volume.join("old-owner.txt"), "private").unwrap();
+    let retired_root = volume
+        .parent()
+        .unwrap()
+        .join(crate::volume_fs::RETIRED_DIR_NAME);
+    let retired = || -> Vec<PathBuf> {
+        std::fs::read_dir(&retired_root)
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.unwrap().path())
+                    .filter(|path| {
+                        path.file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .starts_with("100079-")
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    // The same server, later and in another format: an ordinary update.
+    let same = sync(created(
+        "2026-03-01 10:00:00",
+        "2026-04-01T00:00:00.000000Z",
+    ))
+    .await;
+    assert_eq!(same.0, HttpStatus::OK, "{:?}", same.1);
+    // An old panel sends the current time for a server without a creation time.
+    let unknown = sync(created(
+        "2026-12-31T23:59:59+00:00",
+        "2026-04-01T00:00:00+00:00",
+    ))
+    .await;
+    assert_eq!(unknown.0, HttpStatus::OK, "{:?}", unknown.1);
+    assert!(volume.join("old-owner.txt").exists());
+    assert!(docker.calls_starting("rm").is_empty());
+    assert!(retired().is_empty());
+    assert_eq!(
+        api.registry.get_server(100_079).unwrap().unwrap().created_at,
+        "2026-03-01 10:00:00",
+        "a placeholder creation time is not stored"
+    );
+
+    // A server created later with the same id (the node joined a new panel).
+    api.registry
+        .set_server_runtime(100_079, "running", None, None)
+        .unwrap();
+    let newer = || created("2026-06-01T09:00:00+00:00", "2026-06-01T09:00:00+00:00");
+    // The files only move once Docker confirms the old container is gone.
+    let container = "skyport-server-100079".to_string();
+    test_docker::FAILING_CONTAINERS.lock().unwrap().insert(container.clone());
+    let refused = sync(newer()).await;
+    test_docker::FAILING_CONTAINERS.lock().unwrap().remove(&container);
+    assert_eq!(refused.0, HttpStatus::INTERNAL_SERVER_ERROR, "{:?}", refused.1);
+    assert!(volume.join("old-owner.txt").exists());
+    assert_eq!(api.registry.get_server(100_079).unwrap().unwrap().status, "running");
+
+    let replaced = sync(newer()).await;
+    assert_eq!(replaced.0, HttpStatus::OK, "{:?}", replaced.1);
+    assert!(
+        !volume.join("old-owner.txt").exists(),
+        "the new server starts without the old files"
+    );
+    let moved = retired();
+    assert_eq!(moved.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(moved[0].join("old-owner.txt")).unwrap(),
+        "private"
+    );
+    let stored = api.registry.get_server(100_079).unwrap().unwrap();
+    assert_eq!(stored.created_at, "2026-06-01T09:00:00+00:00");
+    assert_eq!(stored.status, "offline", "the old runtime state is gone");
+
+    std::fs::remove_dir_all(&moved[0]).unwrap();
+}
+
 #[test]
 fn recreate_detection_covers_endpoints_limits_and_image() {
     let base = support::server(1);

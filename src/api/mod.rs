@@ -828,7 +828,20 @@ async fn sync_server(
             )
         })?;
 
-    let server = build_managed_server_from_payload(payload.server);
+    let existing = match existing {
+        Some(previous) if is_replaced_by(&previous, &payload.server) => {
+            retire_replaced_server(&state, &previous).await?;
+            None
+        }
+        existing => existing,
+    };
+
+    let keep_creation_time = trusted_creation_time(&payload.server).is_none();
+    let mut server = build_managed_server_from_payload(payload.server);
+    // A placeholder creation time must not replace the one already known.
+    if let Some(previous) = existing.as_ref().filter(|_| keep_creation_time) {
+        server.created_at.clone_from(&previous.created_at);
+    }
 
     state
         .server_registry
@@ -849,6 +862,112 @@ async fn sync_server(
     info!(server_id = server.id, node_id = server.node_id, name = %server.name, "server state synced");
 
     Ok(Json(ApiSuccessResponse { ok: true }))
+}
+
+/// Whether `incoming` is a different server than `previous` that reuses its
+/// id: it was created later. Server ids restart at 1 when a node is enrolled
+/// with a new panel, and the new server must not inherit the old one's
+/// container or files.
+///
+/// Only the seconds of the timestamps are compared, so formatting changes
+/// between panel versions do not count. A payload whose creation time is
+/// after its own update time (an old panel sends the current time for a
+/// server without one) is never treated as a replacement.
+fn is_replaced_by(previous: &ManagedServerRecord, incoming: &ServerPayload) -> bool {
+    let (Some(before), Some(created)) = (
+        timestamp_seconds(&previous.created_at),
+        trusted_creation_time(incoming),
+    ) else {
+        return false;
+    };
+
+    created > before
+}
+
+/// The payload's creation time, unless it is after its own update time.
+fn trusted_creation_time(payload: &ServerPayload) -> Option<String> {
+    let created = timestamp_seconds(&payload.created_at)?;
+    let updated = timestamp_seconds(&payload.updated_at)?;
+    (created <= updated).then_some(created)
+}
+
+/// `YYYY-MM-DDTHH:MM:SS` from the start of an ISO 8601 or SQL timestamp.
+fn timestamp_seconds(timestamp: &str) -> Option<String> {
+    let prefix = timestamp.get(..19)?;
+    let shape_ok = prefix.bytes().enumerate().all(|(index, byte)| match index {
+        4 | 7 => byte == b'-',
+        10 => byte == b'T' || byte == b' ',
+        13 | 16 => byte == b':',
+        _ => byte.is_ascii_digit(),
+    });
+    shape_ok.then(|| prefix.replace(' ', "T"))
+}
+
+/// Stops and removes what is left of `previous`, a server that was replaced
+/// by a different server with the same id, and moves its files aside into
+/// the retired directory next to the volumes instead of handing them to the
+/// new server. Nothing is deleted.
+async fn retire_replaced_server(
+    state: &ApiState,
+    previous: &ManagedServerRecord,
+) -> std::result::Result<(), (StatusCode, Json<ApiErrorResponse>)> {
+    let server_id = previous.id;
+    warn!(
+        server_id,
+        name = %previous.name,
+        created_at = %previous.created_at,
+        "the panel sent a different server with the id of an existing one; retiring the old server"
+    );
+
+    crate::server_lifecycle::cancel_server_work(
+        server_id,
+        crate::server_lifecycle::IN_FLIGHT_CANCEL_TIMEOUT,
+    )
+    .await;
+
+    // Its files may only move once no container can still write to them.
+    remove_server_containers_strictly(server_id)
+        .await
+        .map_err(|error| {
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to remove the containers of the replaced server: {error:#}"),
+            )
+        })?;
+    forget_resource_snapshot(server_id);
+    crate::firewall::forget_server_firewall_lock(server_id);
+
+    let volume_path = state
+        .transfers
+        .volume_path_for(server_id)
+        .map_err(internal_error)?;
+    let retired =
+        tokio::task::spawn_blocking(move || crate::volume_fs::retire_volume(&volume_path))
+            .await
+            .context("failed to join volume retire task")
+            .map_err(internal_error)?
+            .map_err(|error| {
+                error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to move the replaced server's files aside: {error}"),
+                )
+            })?;
+
+    state
+        .server_registry
+        .delete_server(server_id)
+        .map_err(internal_error)?;
+
+    if let Some(name) = retired {
+        warn!(
+            server_id,
+            retired_as = %name.to_string_lossy(),
+            "the replaced server's files were moved to {}",
+            crate::volume_fs::RETIRED_DIR_NAME
+        );
+    }
+
+    Ok(())
 }
 
 /// Stores a server the panel expects on this node but the daemon does not

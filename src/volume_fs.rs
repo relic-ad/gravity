@@ -1043,6 +1043,24 @@ impl TrashedVolume {
 /// Returns `None` when there is no volume. The rename never follows links:
 /// a symlink planted at `volume_path` is moved, not its target.
 pub fn trash_volume(volume_path: &Path) -> io::Result<Option<TrashedVolume>> {
+    Ok(move_volume_into(volume_path, TRASH_DIR_NAME)?
+        .map(|(trash, name)| TrashedVolume { trash, name }))
+}
+
+/// Name of the directory next to the server volumes holding the files of
+/// servers that were replaced by a different server with the same id (after
+/// the node was enrolled with a new panel). Nothing deletes them: an admin
+/// can recover or remove them by hand.
+pub const RETIRED_DIR_NAME: &str = ".skyport-retired";
+
+/// Moves the volume at `volume_path` into [`RETIRED_DIR_NAME`] and returns
+/// the name it was given there, or `None` when there is no volume. Like
+/// [`trash_volume`], the rename never follows links.
+pub fn retire_volume(volume_path: &Path) -> io::Result<Option<OsString>> {
+    Ok(move_volume_into(volume_path, RETIRED_DIR_NAME)?.map(|(_, name)| name))
+}
+
+fn move_volume_into(volume_path: &Path, dir_name: &str) -> io::Result<Option<(Dir, OsString)>> {
     let (Some(volumes_root), Some(volume_name)) = (volume_path.parent(), volume_path.file_name())
     else {
         return Err(invalid_input("volume path has no parent or name"));
@@ -1058,12 +1076,12 @@ pub fn trash_volume(volume_path: &Path) -> io::Result<Option<TrashedVolume>> {
         return Ok(None);
     }
 
-    let trash = open_private_daemon_dir(&volumes, OsStr::new(TRASH_DIR_NAME))?;
+    let target = open_private_daemon_dir(&volumes, OsStr::new(dir_name))?;
 
     match reserve_unique_name(&volume_name.to_string_lossy(), |name| {
-        volumes.rename(volume_name, &trash, name, false)
+        volumes.rename(volume_name, &target, name, false)
     }) {
-        Ok(name) => Ok(Some(TrashedVolume { trash, name })),
+        Ok(name) => Ok(Some((target, name))),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
@@ -1584,6 +1602,39 @@ mod tests {
         assert!(trash_volume(&volumes.join("10")).is_err());
         assert!(volumes.join("10").is_dir(), "nothing is moved when the trash is unsafe");
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn retire_volume_keeps_the_files_and_never_follows_symlinks() {
+        let root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        std::fs::write(outside.path().join("keep"), "keep").unwrap();
+        let volumes = root.path().join("volumes");
+        assert!(retire_volume(&volumes.join("1")).unwrap().is_none());
+
+        std::fs::create_dir_all(volumes.join("1/world")).unwrap();
+        std::fs::write(volumes.join("1/world/level.dat"), "old").unwrap();
+        let name = retire_volume(&volumes.join("1")).unwrap().unwrap();
+        assert!(!volumes.join("1").exists());
+        let retired = volumes.join(RETIRED_DIR_NAME).join(&name);
+        assert_eq!(std::fs::read_to_string(retired.join("world/level.dat")).unwrap(), "old");
+
+        // A planted symlink is moved itself; its target is left alone.
+        symlink(outside.path(), volumes.join("2")).unwrap();
+        let name = retire_volume(&volumes.join("2")).unwrap().unwrap();
+        assert!(std::fs::symlink_metadata(volumes.join("2")).is_err());
+        let moved = volumes.join(RETIRED_DIR_NAME).join(&name);
+        assert!(std::fs::symlink_metadata(&moved).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(outside.path().join("keep")).unwrap(), "keep");
+
+        // A symlinked retired directory is refused and nothing moves.
+        let other = tempdir().unwrap();
+        let volumes = other.path().join("volumes");
+        std::fs::create_dir_all(volumes.join("3")).unwrap();
+        symlink(outside.path(), volumes.join(RETIRED_DIR_NAME)).unwrap();
+        assert!(retire_volume(&volumes.join("3")).is_err());
+        assert!(volumes.join("3").is_dir());
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 1);
     }
 
     #[test]

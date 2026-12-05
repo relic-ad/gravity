@@ -429,3 +429,32 @@ async fn every_kind_of_write_open_needs_the_update_permission() {
     assert!(super::open_request(&mut session, "/a.txt", 0x01).await.is_some());
     assert_eq!(std::fs::read_to_string(directory.path().join("a.txt")).unwrap(), "a");
 }
+
+#[tokio::test]
+async fn the_daemon_closes_the_channel_once_the_client_is_done() {
+    let daemon = Daemon::start().await;
+    let server = support::server(400_090);
+    daemon.serve(&server, &["*"]);
+
+    let mut handle = daemon.connect().await;
+    assert!(handle.authenticate_password("player.400090", "pw").await.unwrap());
+    let mut channel = handle.channel_open_session().await.unwrap();
+    channel.request_subsystem(true, "sftp").await.unwrap();
+    // `sftp -b` and `scp` end a session like this, then wait for the server to close the channel.
+    channel.eof().await.unwrap();
+
+    let mut exit_status = None;
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(message) = channel.wait().await {
+            match message {
+                russh::ChannelMsg::ExitStatus { exit_status: status } => exit_status = Some(status),
+                russh::ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+
+    assert!(ended.is_ok(), "the daemon never closed the channel");
+    assert_eq!(exit_status, Some(0));
+}

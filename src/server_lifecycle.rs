@@ -330,7 +330,9 @@ async fn reconcile_one(
 
     let failure_status = reconciliation_failure_status(&server.status).to_string();
 
-    if let Err(error) = reconcile_server(registry.clone(), server, config.clone(), cancellation).await {
+    if let Err(error) =
+        reconcile_server(registry.clone(), server, config.clone(), cancellation).await
+    {
         // A hung or unreachable docker daemon says nothing about the server
         // itself; leave its state alone and retry on the next tick.
         if is_transient_docker_error(&error) {
@@ -432,9 +434,7 @@ async fn reconcile_server(
                 if server.status == "starting" {
                     // The daemon went away while the server was booting:
                     // resume waiting for the startup marker.
-                    let container_id = runtime_container_id(server.id)
-                        .await?
-                        .unwrap_or_default();
+                    let container_id = runtime_container_id(server.id).await?.unwrap_or_default();
                     registry.append_console_message(
                         server.id,
                         "system",
@@ -460,7 +460,11 @@ async fn reconcile_server(
                             )?;
                         }
                         CrashResponse::GiveUp => {
-                            registry.append_console_message(server.id, "system", CRASH_LOOP_MESSAGE)?;
+                            registry.append_console_message(
+                                server.id,
+                                "system",
+                                CRASH_LOOP_MESSAGE,
+                            )?;
                             crate::firewall::cleanup_server_firewall(server.id).await;
                             set_runtime_state(
                                 &registry,
@@ -491,15 +495,18 @@ async fn reconcile_server(
             }
         }
         other => {
-            warn!(server_id = server.id, status = other, "leaving a server with an unknown status alone");
+            warn!(
+                server_id = server.id,
+                status = other,
+                "leaving a server with an unknown status alone"
+            );
         }
     }
 
     Ok(())
 }
 
-const OOM_MESSAGE: &str =
-    "The server ran out of memory and was stopped by the kernel. Raise its memory limit if this keeps happening.";
+const OOM_MESSAGE: &str = "The server ran out of memory and was stopped by the kernel. Raise its memory limit if this keeps happening.";
 
 /// Whether the kernel's out-of-memory killer ended the runtime container.
 /// Unknown (no container, Docker error) counts as no.
@@ -521,8 +528,7 @@ const SUSPENDED_MESSAGE: &str = "This server is suspended, so it was stopped.";
 /// A server that crashes again within this long of its last crash is left
 /// offline instead of being restarted, like Wings' crash detection.
 const CRASH_LOOP_WINDOW: Duration = Duration::from_secs(60);
-const CRASH_LOOP_MESSAGE: &str =
-    "The server crashed twice within 60 seconds, so it was not restarted. Check the console output, then start it again.";
+const CRASH_LOOP_MESSAGE: &str = "The server crashed twice within 60 seconds, so it was not restarted. Check the console output, then start it again.";
 
 /// When each server last crashed.
 static LAST_CRASHES: LazyLock<std::sync::Mutex<std::collections::HashMap<u64, Instant>>> =
@@ -738,15 +744,14 @@ async fn provision_and_install(
             // Shutdown, reinstall or delete: the status stays `installing`,
             // so the install runs again from the start when the daemon is
             // back, and a reinstall or delete takes over from here.
-            let _ = registry.append_console_message(server.id, "system", "Installation interrupted.");
+            let _ =
+                registry.append_console_message(server.id, "system", "Installation interrupted.");
             let _ = append_install_log(&volume_path, "system", "Installation interrupted.");
             return Ok(());
         }
 
         let minutes = config.docker.install_timeout_minutes;
-        let message = format!(
-            "Installation timed out after {minutes} minutes and was stopped."
-        );
+        let message = format!("Installation timed out after {minutes} minutes and was stopped.");
         registry.append_console_message(server.id, "system", &message)?;
         let _ = append_install_log(&volume_path, "system", &message);
         set_runtime_state(
@@ -920,7 +925,12 @@ async fn start_runtime_container(
     )?;
 
     let mut command = docker_command();
-    command.args(runtime_container_run_args(server, &volume_path, &image, &config.docker));
+    command.args(runtime_container_run_args(
+        server,
+        &volume_path,
+        &image,
+        &config.docker,
+    ));
 
     let output = command
         .docker_output()
@@ -931,7 +941,8 @@ async fn start_runtime_container(
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
 
         // If the port is still occupied after cleanup, try once more.
-        if stderr.contains("port is already allocated") || stderr.contains("address already in use") {
+        if stderr.contains("port is already allocated") || stderr.contains("address already in use")
+        {
             registry.append_console_message(
                 server.id,
                 "system",
@@ -941,18 +952,33 @@ async fn start_runtime_container(
             time::sleep(Duration::from_secs(2)).await;
 
             let mut retry_command = docker_command();
-            retry_command.args(runtime_container_run_args(server, &volume_path, &image, &config.docker));
+            retry_command.args(runtime_container_run_args(
+                server,
+                &volume_path,
+                &image,
+                &config.docker,
+            ));
             let retry_output = retry_command
                 .docker_output()
                 .await
                 .context("failed to start runtime container on retry")?;
 
             if retry_output.status.success() {
-                let container_id = String::from_utf8_lossy(&retry_output.stdout).trim().to_string();
+                let container_id = String::from_utf8_lossy(&retry_output.stdout)
+                    .trim()
+                    .to_string();
                 crate::api::reset_stats_collector(server.id);
                 connect_interconnect_networks(registry, server, &container_id).await;
                 crate::firewall::sync_server_firewall(server).await;
-                set_runtime_state(registry, config, server.id, "starting", Some(&container_id), None).await?;
+                set_runtime_state(
+                    registry,
+                    config,
+                    server.id,
+                    "starting",
+                    Some(&container_id),
+                    None,
+                )
+                .await?;
                 return Ok(Some(container_id));
             }
         }
@@ -1120,9 +1146,7 @@ async fn wait_for_startup(
 
 /// Game servers sometimes print binary garbage. A line that is not valid
 /// UTF-8 must not stop the log stream, so it is replaced by a marker.
-fn tolerate_invalid_utf8(
-    line: std::io::Result<Option<String>>,
-) -> std::io::Result<Option<String>> {
+fn tolerate_invalid_utf8(line: std::io::Result<Option<String>>) -> std::io::Result<Option<String>> {
     match line {
         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
             Ok(Some("[binary output skipped]".to_string()))
@@ -1305,7 +1329,9 @@ async fn apply_config_file_actions(
                         registry.append_console_message(
                             server.id,
                             "system",
-                            &format!("Couldn't update {relative_path}: {error:#}. It was left as it is."),
+                            &format!(
+                                "Couldn't update {relative_path}: {error:#}. It was left as it is."
+                            ),
                         )?;
                     }
                 }
@@ -1466,7 +1492,10 @@ fn read_volume_file(volume_path: &Path, relative_path: &str) -> Result<Option<St
         .with_context(|| format!("failed to read {relative_path}"))?;
 
     if contents.len() as u64 > MAX_CONFIG_FILE_BYTES {
-        warn!(path = relative_path, "config file grew past the size limit while being read");
+        warn!(
+            path = relative_path,
+            "config file grew past the size limit while being read"
+        );
         bail!("{relative_path} is too large to be updated (limit {MAX_CONFIG_FILE_BYTES} bytes).");
     }
 
@@ -1667,11 +1696,17 @@ fn runtime_container_run_args(
     }
 
     if is_valid_cpuset(&server.limits.cpu_pinning) {
-        args.push(format!("--cpuset-cpus={}", server.limits.cpu_pinning.trim()));
+        args.push(format!(
+            "--cpuset-cpus={}",
+            server.limits.cpu_pinning.trim()
+        ));
     }
 
     if server.limits.io_weight > 0 {
-        args.push(format!("--blkio-weight={}", server.limits.io_weight.clamp(10, 1000)));
+        args.push(format!(
+            "--blkio-weight={}",
+            server.limits.io_weight.clamp(10, 1000)
+        ));
     }
 
     for mount in resolve_mounts(server, docker).0 {
@@ -1714,7 +1749,11 @@ struct ResolvedMount {
 
 impl ResolvedMount {
     fn docker_arg(&self) -> String {
-        let mut arg = format!("type=bind,source={},target={}", self.source.display(), self.target);
+        let mut arg = format!(
+            "type=bind,source={},target={}",
+            self.source.display(),
+            self.target
+        );
         if self.read_only {
             arg.push_str(",readonly");
         }
@@ -1725,7 +1764,10 @@ impl ResolvedMount {
 /// The mounts of `server` the node allows, and why each other one was
 /// refused. A source must resolve (symlinks followed) to a directory or file
 /// inside one of `docker.allowed_mounts`.
-fn resolve_mounts(server: &ManagedServerRecord, docker: &DockerSection) -> (Vec<ResolvedMount>, Vec<String>) {
+fn resolve_mounts(
+    server: &ManagedServerRecord,
+    docker: &DockerSection,
+) -> (Vec<ResolvedMount>, Vec<String>) {
     let allowed: Vec<PathBuf> = docker
         .allowed_mounts
         .iter()
@@ -1757,7 +1799,9 @@ fn resolve_mount(
         return Err("paths may not contain commas, quotes or control characters.");
     }
     if !mount.target.starts_with('/')
-        || Path::new(target).components().any(|component| matches!(component, std::path::Component::ParentDir))
+        || Path::new(target)
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
     {
         return Err("the target must be an absolute path without '..'.");
     }
@@ -1765,12 +1809,19 @@ fn resolve_mount(
         return Err("the target may not replace / or the server's own files.");
     }
 
-    let source = std::fs::canonicalize(&mount.source).map_err(|_| "the source does not exist on this node.")?;
+    let source = std::fs::canonicalize(&mount.source)
+        .map_err(|_| "the source does not exist on this node.")?;
     if !allowed.iter().any(|root| source.starts_with(root)) {
-        return Err("the source is not inside a directory this node allows (docker.allowed_mounts).");
+        return Err(
+            "the source is not inside a directory this node allows (docker.allowed_mounts).",
+        );
     }
 
-    Ok(ResolvedMount { source, target: target.to_string(), read_only: mount.read_only })
+    Ok(ResolvedMount {
+        source,
+        target: target.to_string(),
+        read_only: mount.read_only,
+    })
 }
 
 fn published_port(
@@ -1785,7 +1836,10 @@ fn published_port(
 
 /// Restrictions of the install container. It runs as root to install packages,
 /// so it keeps only what `apt` and file ownership changes require.
-fn install_container_limit_args(server: &ManagedServerRecord, docker: &DockerSection) -> Vec<String> {
+fn install_container_limit_args(
+    server: &ManagedServerRecord,
+    docker: &DockerSection,
+) -> Vec<String> {
     let memory_mib = server.limits.memory_mib.max(MIN_INSTALL_MEMORY_MIB);
     let mut args = vec![docker.pids_limit_arg(), format!("--memory={memory_mib}m")];
 
@@ -1803,7 +1857,10 @@ fn install_container_limit_args(server: &ManagedServerRecord, docker: &DockerSec
 
 /// Why the install container of `server` may not run, if it asks for
 /// `--privileged` and the node operator has not allowed that.
-fn privileged_install_refusal(server: &ManagedServerRecord, docker: &DockerSection) -> Option<String> {
+fn privileged_install_refusal(
+    server: &ManagedServerRecord,
+    docker: &DockerSection,
+) -> Option<String> {
     (server.cargo.requires_privileged && !docker.allow_privileged_installs).then(|| {
         "Installation refused: this cargo requires a privileged install container, which this \
          node does not allow. The node operator can enable docker.allow_privileged_installs in \
@@ -1982,14 +2039,17 @@ async fn enforce_disk_limits(registry: &ServerRegistry, node_id: u64) {
     };
 
     for server in servers {
-        if !matches!(server.status.as_str(), "running" | "starting") || server.limits.disk_mib == 0 {
+        if !matches!(server.status.as_str(), "running" | "starting") || server.limits.disk_mib == 0
+        {
             continue;
         }
 
         let Ok(volume_path) = managed_server_volume_path(server.id) else {
             continue;
         };
-        let used_bytes = match tokio::task::spawn_blocking(move || directory_size(&volume_path)).await {
+        let used_bytes = match tokio::task::spawn_blocking(move || directory_size(&volume_path))
+            .await
+        {
             Ok(Ok(used_bytes)) => used_bytes,
             Ok(Err(error)) => {
                 warn!(server_id = server.id, error = %error, "failed to measure server disk usage");
@@ -2007,7 +2067,12 @@ async fn enforce_disk_limits(registry: &ServerRegistry, node_id: u64) {
             used_bytes / (1024 * 1024),
             server.limits.disk_mib,
         );
-        warn!(server_id = server.id, used_bytes, limit_mib = server.limits.disk_mib, "server exceeded its disk limit, stopping it");
+        warn!(
+            server_id = server.id,
+            used_bytes,
+            limit_mib = server.limits.disk_mib,
+            "server exceeded its disk limit, stopping it"
+        );
         let _ = registry.append_console_message(server.id, "system", &message);
 
         if let Err(error) = crate::api::request_server_stop(registry, &server).await {
@@ -2148,7 +2213,9 @@ async fn runtime_container_id(server_id: u64) -> Result<Option<String>> {
         return Ok(None);
     }
 
-    Ok(Some(String::from_utf8_lossy(&output.stdout).trim().to_string()))
+    Ok(Some(
+        String::from_utf8_lossy(&output.stdout).trim().to_string(),
+    ))
 }
 
 async fn runtime_image_exists_locally(image: &str) -> bool {
@@ -2204,14 +2271,22 @@ async fn sweep_orphan_containers(registry: &ServerRegistry, node_id: u64) -> Res
     ] {
         let output = docker_command()
             .args(["ps", "-a", "--filter", &filter, "--format"])
-            .arg(format!("{{{{.Names}}}}\t{{{{.Label \"{SKYPORT_SERVER_ID_LABEL}\"}}}}"))
+            .arg(format!(
+                "{{{{.Names}}}}\t{{{{.Label \"{SKYPORT_SERVER_ID_LABEL}\"}}}}"
+            ))
             .docker_output()
             .await
             .context("failed to list containers")?;
         if !output.status.success() {
-            bail!("docker ps failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+            bail!(
+                "docker ps failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
         }
-        orphans.extend(orphan_containers(&String::from_utf8_lossy(&output.stdout), &known));
+        orphans.extend(orphan_containers(
+            &String::from_utf8_lossy(&output.stdout),
+            &known,
+        ));
     }
     orphans.sort();
     orphans.dedup();
@@ -2241,7 +2316,10 @@ fn orphan_containers(listing: &str, known: &HashSet<u64>) -> Vec<String> {
             let (name, label) = line.trim().split_once('\t').unwrap_or((line.trim(), ""));
             let install = name.starts_with("skyport-install-");
             let runtime = name.starts_with("skyport-server-")
-                && label.trim().parse::<u64>().is_ok_and(|id| !known.contains(&id));
+                && label
+                    .trim()
+                    .parse::<u64>()
+                    .is_ok_and(|id| !known.contains(&id));
             (install || runtime).then(|| name.to_string())
         })
         .collect()
@@ -2360,7 +2438,13 @@ async fn fix_volume_permissions(volume_path: &Path) {
 fn slugify_server_name(name: &str) -> String {
     let slug: String = name
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
         .collect();
 
     let trimmed = slug.trim_matches('-').to_string();
@@ -2399,7 +2483,14 @@ async fn connect_interconnect_networks(
         // Connect the container to the network with a human-friendly alias.
         let alias = slugify_server_name(&server.name);
         let result = docker_command()
-            .args(["network", "connect", "--alias", &alias, &network_name, &container_name])
+            .args([
+                "network",
+                "connect",
+                "--alias",
+                &alias,
+                &network_name,
+                &container_name,
+            ])
             .docker_output()
             .await;
 
@@ -2535,7 +2626,9 @@ mod tests {
         );
         assert!(super::tolerate_invalid_utf8(other).is_err());
         assert_eq!(
-            super::tolerate_invalid_utf8(Ok(Some("ok".into()))).unwrap().as_deref(),
+            super::tolerate_invalid_utf8(Ok(Some("ok".into())))
+                .unwrap()
+                .as_deref(),
             Some("ok")
         );
     }
@@ -2544,7 +2637,8 @@ mod tests {
     fn timeouts_and_unreachable_docker_are_transient() {
         let timeout = anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::TimedOut, "slow"))
             .context("failed to inspect runtime container");
-        let unreachable = anyhow::anyhow!("docker inspect failed: Cannot connect to the Docker daemon");
+        let unreachable =
+            anyhow::anyhow!("docker inspect failed: Cannot connect to the Docker daemon");
         let real = anyhow::anyhow!("failed to pull runtime image");
 
         assert!(super::is_transient_docker_error(&timeout));
@@ -2554,9 +2648,15 @@ mod tests {
 
     #[test]
     fn missing_container_errors_are_recognised_whatever_the_casing() {
-        assert!(super::is_missing_object_error("Error: No such object: skyport-server-1"));
-        assert!(super::is_missing_object_error("error: no such object: skyport-server-1"));
-        assert!(super::is_missing_object_error("Error response from daemon: No such container: x"));
+        assert!(super::is_missing_object_error(
+            "Error: No such object: skyport-server-1"
+        ));
+        assert!(super::is_missing_object_error(
+            "error: no such object: skyport-server-1"
+        ));
+        assert!(super::is_missing_object_error(
+            "Error response from daemon: No such container: x"
+        ));
         assert!(!super::is_missing_object_error(
             "Cannot connect to the Docker daemon at unix:///var/run/docker.sock"
         ));
@@ -2580,7 +2680,10 @@ mod tests {
     fn a_second_crash_within_a_minute_stops_the_restarts() {
         let id = u64::MAX - 9;
         let start = std::time::Instant::now();
-        assert_eq!(super::record_crash(id, start), super::CrashResponse::Restart);
+        assert_eq!(
+            super::record_crash(id, start),
+            super::CrashResponse::Restart
+        );
         assert_eq!(
             super::record_crash(id, start + std::time::Duration::from_secs(30)),
             super::CrashResponse::GiveUp
@@ -2604,8 +2707,12 @@ mod tests {
         let guard = super::claim_server(id, super::ServerWork::Reconcile, token.clone()).unwrap();
         assert_eq!(super::server_work(id), Some(super::ServerWork::Reconcile));
         assert!(
-            super::claim_server(id, super::ServerWork::Reinstall, tokio_util::sync::CancellationToken::new())
-                .is_none()
+            super::claim_server(
+                id,
+                super::ServerWork::Reinstall,
+                tokio_util::sync::CancellationToken::new()
+            )
+            .is_none()
         );
 
         // Work that never lets go makes the wait give up.
@@ -2700,8 +2807,7 @@ mod tests {
             ("server-port".to_string(), "25565".to_string()),
         ]);
 
-        apply_properties_replacements(tempdir.path(), "server.properties", &replacements)
-            .unwrap();
+        apply_properties_replacements(tempdir.path(), "server.properties", &replacements).unwrap();
 
         let contents = std::fs::read_to_string(file).unwrap();
         assert!(contents.contains("server-ip=0.0.0.0"));
@@ -2786,7 +2892,11 @@ mod tests {
             .unwrap()
             .set_len(super::MAX_CONFIG_FILE_BYTES)
             .unwrap();
-        assert!(super::read_volume_file(tempdir.path(), "server.properties").unwrap().is_some());
+        assert!(
+            super::read_volume_file(tempdir.path(), "server.properties")
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]
@@ -2856,7 +2966,10 @@ mod tests {
         // Docker options placed after the image would be passed to the container.
         assert!(user < image);
         assert_eq!(args[user + 1], super::CONTAINER_USER);
-        assert!(args.windows(2).any(|pair| pair == ["-e", "HOME=/home/container"]));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-e", "HOME=/home/container"])
+        );
     }
 
     #[test]
@@ -2864,13 +2977,20 @@ mod tests {
         let mut server = sample_server();
         let docker = crate::config::DockerSection::default();
         let args = runtime_container_run_args(&server, Path::new("/tmp/server"), "image", &docker);
-        assert!(!args.iter().any(|arg| arg.starts_with("--cpuset-cpus") || arg.starts_with("--blkio-weight")));
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.starts_with("--cpuset-cpus") || arg.starts_with("--blkio-weight"))
+        );
 
         server.limits.cpu_pinning = " 0-3,6 ".to_string();
         server.limits.io_weight = 5000;
         let args = runtime_container_run_args(&server, Path::new("/tmp/server"), "image", &docker);
         let image = args.iter().position(|arg| arg == "image").expect("image");
-        let cpuset = args.iter().position(|arg| arg == "--cpuset-cpus=0-3,6").expect("cpuset flag");
+        let cpuset = args
+            .iter()
+            .position(|arg| arg == "--cpuset-cpus=0-3,6")
+            .expect("cpuset flag");
         assert!(cpuset < image);
         assert!(args.iter().any(|arg| arg == "--blkio-weight=1000"));
 
@@ -2924,18 +3044,33 @@ mod tests {
 
         let (mounts, refusals) = super::resolve_mounts(&server, &docker);
         let canonical_maps = std::fs::canonicalize(allowed.join("maps")).expect("canonical");
-        assert_eq!(mounts, vec![super::ResolvedMount { source: canonical_maps.clone(), target: "/mnt/maps".to_string(), read_only: true }]);
+        assert_eq!(
+            mounts,
+            vec![super::ResolvedMount {
+                source: canonical_maps.clone(),
+                target: "/mnt/maps".to_string(),
+                read_only: true
+            }]
+        );
         assert_eq!(refusals.len(), 8, "{refusals:?}");
         assert!(refusals[0].contains("not inside a directory"));
         assert!(refusals[1].contains("not inside a directory"));
         assert!(refusals[2].contains("does not exist"));
 
         let args = runtime_container_run_args(&server, Path::new("/tmp/server"), "image", &docker);
-        let expected = format!("type=bind,source={},target=/mnt/maps,readonly", canonical_maps.display());
-        assert!(args.windows(2).any(|pair| pair[0] == "--mount" && pair[1] == expected), "{args:?}");
+        let expected = format!(
+            "type=bind,source={},target=/mnt/maps,readonly",
+            canonical_maps.display()
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--mount" && pair[1] == expected),
+            "{args:?}"
+        );
         assert_eq!(args.iter().filter(|arg| *arg == "--mount").count(), 1);
 
-        let (mounts, refusals) = super::resolve_mounts(&server, &crate::config::DockerSection::default());
+        let (mounts, refusals) =
+            super::resolve_mounts(&server, &crate::config::DockerSection::default());
         assert!(mounts.is_empty());
         assert_eq!(refusals.len(), 9);
     }
@@ -2961,13 +3096,21 @@ mod tests {
     #[test]
     fn runtime_container_publishes_tcp_and_udp_with_restrictions() {
         let server = sample_server();
-        let args = runtime_container_run_args(&server, Path::new("/tmp/server"), "image", &crate::config::DockerSection::default());
+        let args = runtime_container_run_args(
+            &server,
+            Path::new("/tmp/server"),
+            "image",
+            &crate::config::DockerSection::default(),
+        );
         let port = server.allocation.port;
         let address = format!("{}:{port}:{port}", server.allocation.bind_ip);
 
         for protocol in ["tcp", "udp"] {
             let published = format!("{address}/{protocol}");
-            assert!(args.windows(2).any(|pair| pair[0] == "-p" && pair[1] == published));
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair[0] == "-p" && pair[1] == published)
+            );
         }
         assert!(args.contains(&"--cap-drop=ALL".to_string()));
         assert!(args.contains(&"--security-opt=no-new-privileges".to_string()));
@@ -2986,9 +3129,15 @@ mod tests {
 
         assert!(args.contains(&format!("--memory={memory}m")));
         assert!(args.contains(&format!("--memory-swap={memory}m")));
-        assert!(args.windows(2).any(|pair| pair[0] == "--tmpfs" && pair[1].starts_with("/tmp:")));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--tmpfs" && pair[1].starts_with("/tmp:"))
+        );
         assert!(args.contains(&"--pids-limit=4096".to_string()));
-        assert!(args.windows(2).any(|pair| pair[0] == "-e" && pair[1] == "TZ=Europe/Berlin"));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-e" && pair[1] == "TZ=Europe/Berlin")
+        );
         assert_eq!(args.last().map(String::as_str), Some("image"));
     }
 
@@ -3011,7 +3160,12 @@ mod tests {
             },
         ];
 
-        let args = runtime_container_run_args(&server, Path::new("/tmp/server"), "image", &crate::config::DockerSection::default());
+        let args = runtime_container_run_args(
+            &server,
+            Path::new("/tmp/server"),
+            "image",
+            &crate::config::DockerSection::default(),
+        );
 
         for expected in [
             "0.0.0.0:25565:25565/tcp",
@@ -3034,7 +3188,8 @@ mod tests {
         let mut server = sample_server();
         server.limits.memory_mib = 512;
 
-        let args = super::install_container_limit_args(&server, &crate::config::DockerSection::default());
+        let args =
+            super::install_container_limit_args(&server, &crate::config::DockerSection::default());
 
         assert!(args.contains(&"--cap-add=FOWNER".to_string()));
         assert!(args.contains(&"--memory=2048m".to_string()));
@@ -3043,7 +3198,8 @@ mod tests {
             || arg.contains("unconfined")));
 
         server.cargo.requires_privileged = true;
-        let privileged = super::install_container_limit_args(&server, &crate::config::DockerSection::default());
+        let privileged =
+            super::install_container_limit_args(&server, &crate::config::DockerSection::default());
         assert!(!privileged.iter().any(|arg| arg.starts_with("--cap-")));
     }
 
@@ -3102,7 +3258,10 @@ mod tests {
         apply_config_file_actions(&registry, &server, volume.path())
             .await
             .expect_err("symlinked parent dir must be rejected");
-        assert_eq!(std::fs::read_to_string(&outside_prop).unwrap(), "motd=host\n");
+        assert_eq!(
+            std::fs::read_to_string(&outside_prop).unwrap(),
+            "motd=host\n"
+        );
         assert_eq!(
             std::fs::read_to_string(&outside_cfg).unwrap(),
             "host: original\n"
@@ -3324,7 +3483,10 @@ mod tests {
             &crate::config::DockerSection::default(),
         );
         let image = args.iter().position(|arg| arg == "image").unwrap();
-        let max_size = args.iter().position(|arg| arg == "--log-opt=max-size=10m").expect("max-size");
+        let max_size = args
+            .iter()
+            .position(|arg| arg == "--log-opt=max-size=10m")
+            .expect("max-size");
 
         assert!(max_size < image);
         assert!(args.contains(&"--log-driver=json-file".to_string()));
@@ -3471,7 +3633,10 @@ mod tests {
                 Some(*status)
             );
             assert!(
-                registry.recent_console_messages(server_id, 50).unwrap().is_empty(),
+                registry
+                    .recent_console_messages(server_id, 50)
+                    .unwrap()
+                    .is_empty(),
                 "skipped reconciliation must not append console messages"
             );
 
@@ -3536,7 +3701,12 @@ mod tests {
         boot_server(&registry, &mut server, &config, &CancellationToken::new())
             .await
             .expect("boot_server must return early when status is transferring");
-        assert!(registry.recent_console_messages(server_id, 50).unwrap().is_empty());
+        assert!(
+            registry
+                .recent_console_messages(server_id, 50)
+                .unwrap()
+                .is_empty()
+        );
 
         server.status = "offline".to_string();
         registry.upsert_server(&server).unwrap();
@@ -3545,6 +3715,11 @@ mod tests {
         boot_server(&registry, &mut server, &config, &CancellationToken::new())
             .await
             .expect("boot_server must return early when active transfer exists");
-        assert!(registry.recent_console_messages(server_id, 50).unwrap().is_empty());
+        assert!(
+            registry
+                .recent_console_messages(server_id, 50)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

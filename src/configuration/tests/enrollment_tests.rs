@@ -3,8 +3,8 @@
 
 use serde_json::{Value, json};
 
-use super::{Terminal, sample_config};
 use super::super::*;
+use super::{Terminal, sample_config};
 use crate::test_support::{self as support, Panel, local_config_lock, local_config_lock_blocking};
 
 const ENROLL: &str = "/api/daemon/enroll";
@@ -72,14 +72,20 @@ async fn enrollment_stores_the_issued_identity() {
         .await
         .unwrap();
 
-    assert_eq!(configured.panel.daemon_secret.as_deref(), Some("issued-secret"));
+    assert_eq!(
+        configured.panel.daemon_secret.as_deref(),
+        Some("issued-secret")
+    );
     assert_eq!(
         configured.panel.daemon_callback_token.as_deref(),
         Some("issued-callback")
     );
     assert_eq!(configured.panel.node_id, Some(42));
     assert_eq!(configured.panel.configuration_token, None);
-    assert_eq!(configured.daemon.uuid, "11111111-2222-3333-4444-555555555555");
+    assert_eq!(
+        configured.daemon.uuid,
+        "11111111-2222-3333-4444-555555555555"
+    );
     let node = configured.node.unwrap();
     assert_eq!(node.fqdn, "node.skyport.test");
     assert_eq!(node.daemon_port, 2800);
@@ -109,7 +115,10 @@ async fn enrollment_stores_the_issued_identity() {
         "11111111-2222-3333-4444-555555555555",
         "node.skyport.test",
     ] {
-        assert!(persisted.contains(expected), "{expected} missing from {persisted}");
+        assert!(
+            persisted.contains(expected),
+            "{expected} missing from {persisted}"
+        );
     }
 }
 
@@ -123,7 +132,10 @@ async fn panels_with_another_protocol_are_refused() {
         .await
         .unwrap_err();
 
-    assert_eq!(error.to_string(), incompatible_panel_message(PROTOCOL_VERSION + 1));
+    assert_eq!(
+        error.to_string(),
+        incompatible_panel_message(PROTOCOL_VERSION + 1)
+    );
     assert!(!local_toml().contains("issued-secret"));
 }
 
@@ -135,7 +147,11 @@ async fn failure(config: DaemonConfig) -> String {
 #[tokio::test]
 async fn rejected_enrollments_report_the_panel_message() {
     let panel = Panel::spawn().await;
-    panel.respond(ENROLL, 401, json!({"message": "The enrollment token is invalid."}));
+    panel.respond(
+        ENROLL,
+        401,
+        json!({"message": "The enrollment token is invalid."}),
+    );
 
     assert_eq!(
         failure(sample_config(&panel.url, Some("tok"))).await,
@@ -229,9 +245,16 @@ async fn interactive_setup_prompts_until_enrollment_succeeds() {
 
     let configured = ensure_configured(sample_config("", None)).await.unwrap();
 
-    assert!(terminal.remaining().is_empty(), "{:?}", terminal.remaining());
+    assert!(
+        terminal.remaining().is_empty(),
+        "{:?}",
+        terminal.remaining()
+    );
     assert_eq!(configured.panel.url, panel.url);
-    assert_eq!(configured.panel.daemon_secret.as_deref(), Some("issued-secret"));
+    assert_eq!(
+        configured.panel.daemon_secret.as_deref(),
+        Some("issued-secret")
+    );
     let requests = panel.requests_to(ENROLL);
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].body["token"], "first-token");
@@ -259,7 +282,9 @@ async fn interactive_setup_fails_when_input_ends() {
     let _lock = local_config_lock().await;
     let _terminal = Terminal::attach(&["https://panel.skyport.test"]);
 
-    let error = ensure_configured(sample_config("", None)).await.unwrap_err();
+    let error = ensure_configured(sample_config("", None))
+        .await
+        .unwrap_err();
 
     assert_eq!(error.to_string(), "failed to read setup input");
 }
@@ -294,7 +319,10 @@ async fn ssl_nodes_prompt_for_missing_certificates() {
     assert_eq!(node.tls_cert_path.as_deref(), Some(cert.as_str()));
     assert_eq!(node.tls_key_path.as_deref(), Some(key.as_str()));
     let persisted = local_toml();
-    assert!(persisted.contains(&cert) && persisted.contains(&key), "{persisted}");
+    assert!(
+        persisted.contains(&cert) && persisted.contains(&key),
+        "{persisted}"
+    );
 }
 
 fn ssl_config(cert: Option<&str>, key: Option<&str>) -> DaemonConfig {
@@ -340,7 +368,9 @@ fn missing_certificates_need_a_terminal() {
         let mut config = config;
         let error = ensure_node_runtime_configuration(&mut config).unwrap_err();
         assert!(
-            error.to_string().starts_with("daemon requires interactive setup"),
+            error
+                .to_string()
+                .starts_with("daemon requires interactive setup"),
             "{error}"
         );
     }

@@ -1,21 +1,21 @@
-mod filesystem;
 mod backups;
+mod filesystem;
 mod transfers;
 mod websocket;
 
-use filesystem::*;
 use backups::*;
+use filesystem::*;
 use transfers::*;
 use websocket::*;
 
-pub use transfers::{cleanup_orphaned_transfers, has_active_transfer};
 #[cfg(test)]
 pub(crate) use transfers::register_test_active_transfer;
+pub use transfers::{cleanup_orphaned_transfers, has_active_transfer};
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, LazyLock};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path as StdPath, PathBuf};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 #[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -39,17 +39,18 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::config::{DaemonConfig, NodeSection, managed_server_volume_path};
 #[cfg(test)]
 use crate::config::project_root;
+use crate::config::{DaemonConfig, NodeSection, managed_server_volume_path};
 use crate::configuration;
 use crate::docker::{DockerOutput, docker_command};
 #[cfg(test)]
 use crate::server_registry::ConsoleMessageRecord;
 use crate::server_registry::{
     ManagedServerAllocation, ManagedServerCargo, ManagedServerFirewallRule,
-    ManagedServerInterconnect, ManagedServerLimits, ManagedServerMount, ManagedServerWorkflow, ManagedServerWorkflowStep,
-    ManagedServerRecord, ManagedServerUser, ManagedServerVariable, ServerRegistry,
+    ManagedServerInterconnect, ManagedServerLimits, ManagedServerMount, ManagedServerRecord,
+    ManagedServerUser, ManagedServerVariable, ManagedServerWorkflow, ManagedServerWorkflowStep,
+    ServerRegistry,
 };
 
 use crate::configuration::PROTOCOL_VERSION;
@@ -240,7 +241,9 @@ struct ServerUploadFileQuery {
 
 fn query_flag(value: Option<&str>) -> bool {
     matches!(
-        value.map(|value| value.trim().to_ascii_lowercase()).as_deref(),
+        value
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref(),
         Some("true" | "1" | "yes" | "on")
     )
 }
@@ -637,10 +640,19 @@ fn build_router(state: ApiState) -> Router {
             // enforces `MAX_UPLOAD_BYTES` + disk quota in `stream_body_to_file`.
             post(upload_server_file).layer(DefaultBodyLimit::disable()),
         )
-        .route("/api/daemon/servers/{server_id}/files/pull", post(pull_server_file))
+        .route(
+            "/api/daemon/servers/{server_id}/files/pull",
+            post(pull_server_file),
+        )
         .route("/api/daemon/servers/{server_id}/power", post(power_server))
-        .route("/api/daemon/servers/{server_id}/backups", post(handle_backup))
-        .route("/api/daemon/servers/{server_id}/transfer", post(handle_transfer))
+        .route(
+            "/api/daemon/servers/{server_id}/backups",
+            post(handle_backup),
+        )
+        .route(
+            "/api/daemon/servers/{server_id}/transfer",
+            post(handle_transfer),
+        )
         .route(
             "/api/daemon/servers/{server_id}/backups/{backup_uuid}/download",
             get(download_backup),
@@ -1012,11 +1024,7 @@ pub(super) fn build_managed_server_from_payload(payload: ServerPayload) -> Manag
         updated_at: payload.updated_at,
         docker_image: payload.docker_image,
         allocation: payload.allocation.into(),
-        allocations: payload
-            .allocations
-            .into_iter()
-            .map(Into::into)
-            .collect(),
+        allocations: payload.allocations.into_iter().map(Into::into).collect(),
         firewall_rules: payload
             .firewall_rules
             .into_iter()
@@ -1201,7 +1209,10 @@ async fn purge_server_volume(
         return Ok(());
     };
 
-    info!(server_id, "server volume detached; deleting in the background");
+    info!(
+        server_id,
+        "server volume detached; deleting in the background"
+    );
     tokio::task::spawn_blocking(move || {
         if let Err(error) = trashed.purge() {
             warn!(server_id, error = %error, "failed to delete trashed server volume; it will be retried on restart");
@@ -1575,7 +1586,10 @@ async fn upload_server_file(
     let (limit, limit_message) = if allowance < MAX_UPLOAD_BYTES {
         (allowance, QUOTA_EXCEEDED_MESSAGE)
     } else {
-        (MAX_UPLOAD_BYTES, "Uploaded files may not be larger than 1 GB.")
+        (
+            MAX_UPLOAD_BYTES,
+            "Uploaded files may not be larger than 1 GB.",
+        )
     };
     let size = stream_body_to_file_with_reserve(
         body,
@@ -1675,7 +1689,12 @@ async fn pull_server_file(
         break (response, target.url);
     };
 
-    let file_name = match payload.name.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
+    let file_name = match payload
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
         Some(name) => name.to_string(),
         None => pull_file_name(&final_url)
             .ok_or_else(|| refuse("Give the downloaded file a name.".to_string()))?,
@@ -1692,7 +1711,10 @@ async fn pull_server_file(
     .map_err(upload_error)?;
 
     let allowance = upload.allowance();
-    if response.content_length().is_some_and(|length| length > allowance) {
+    if response
+        .content_length()
+        .is_some_and(|length| length > allowance)
+    {
         return Err(error_response(
             StatusCode::PAYLOAD_TOO_LARGE,
             QUOTA_EXCEEDED_MESSAGE.to_string(),
@@ -1701,10 +1723,19 @@ async fn pull_server_file(
     let (limit, limit_message) = if allowance < MAX_UPLOAD_BYTES {
         (allowance, QUOTA_EXCEEDED_MESSAGE)
     } else {
-        (MAX_UPLOAD_BYTES, "Downloaded files may not be larger than 1 GB.")
+        (
+            MAX_UPLOAD_BYTES,
+            "Downloaded files may not be larger than 1 GB.",
+        )
     };
-    if response.content_length().is_some_and(|length| length > limit) {
-        return Err(error_response(StatusCode::PAYLOAD_TOO_LARGE, limit_message.to_string()));
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit)
+    {
+        return Err(error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            limit_message.to_string(),
+        ));
     }
 
     let body = axum::body::Body::from_stream(response.bytes_stream());
@@ -1734,7 +1765,9 @@ async fn pull_server_file(
 fn without_url(error: &reqwest::Error) -> String {
     let mut message = error.to_string();
     if let Some(url) = error.url() {
-        message = message.replace(&format!(" ({url})"), "").replace(url.as_str(), "the URL");
+        message = message
+            .replace(&format!(" ({url})"), "")
+            .replace(url.as_str(), "the URL");
     }
     if error.is_timeout() {
         return "the remote server took too long to respond.".to_string();
@@ -1856,7 +1889,6 @@ async fn power_server(
     Ok(Json(ApiSuccessResponse { ok: true }))
 }
 
-
 async fn download_install_log(
     Path(server_id): Path<u64>,
     Query(query): Query<WsAuthorizationQuery>,
@@ -1883,8 +1915,8 @@ async fn download_install_log(
     })?;
 
     // Streamed so a large log never has to fit in memory.
-    let mut response = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file))
-        .into_response();
+    let mut response =
+        axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file)).into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
@@ -2207,8 +2239,10 @@ async fn cached_disk_usage(server: &ManagedServerRecord) -> u64 {
     match cached {
         None => {
             let bytes = current_disk_usage_bytes(server).await.unwrap_or(0);
-            *cache.value.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                Some((Instant::now(), bytes));
+            *cache
+                .value
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((Instant::now(), bytes));
             bytes
         }
         Some((at, bytes)) => {
@@ -2217,7 +2251,10 @@ async fn cached_disk_usage(server: &ManagedServerRecord) -> u64 {
 
                 tokio::spawn(async move {
                     let bytes = current_disk_usage_bytes(&server).await.unwrap_or(0);
-                    *cache.value.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    *cache
+                        .value
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
                         Some((Instant::now(), bytes));
                     cache.refreshing.store(false, Ordering::Release);
                 });
@@ -2267,7 +2304,10 @@ pub async fn request_server_power(
 }
 
 /// Gracefully stops a server, as a panel stop request would.
-pub async fn request_server_stop(registry: &ServerRegistry, server: &ManagedServerRecord) -> Result<()> {
+pub async fn request_server_stop(
+    registry: &ServerRegistry,
+    server: &ManagedServerRecord,
+) -> Result<()> {
     apply_power_signal(registry, server, PowerSignal::Stop).await
 }
 
@@ -2284,14 +2324,23 @@ pub(super) async fn apply_power_signal(
     {
         return Err(PowerRefusal(REINSTALLING_REFUSAL).into());
     }
-    if server.suspended && matches!(signal, PowerSignal::Start | PowerSignal::Restart | PowerSignal::Reinstall) {
+    if server.suspended
+        && matches!(
+            signal,
+            PowerSignal::Start | PowerSignal::Restart | PowerSignal::Reinstall
+        )
+    {
         return Err(PowerRefusal(SUSPENDED_REFUSAL).into());
     }
-    if signal != PowerSignal::Reinstall && matches!(server.status.as_str(), "pending" | "installing") {
+    if signal != PowerSignal::Reinstall
+        && matches!(server.status.as_str(), "pending" | "installing")
+    {
         return Err(PowerRefusal(INSTALLING_REFUSAL).into());
     }
-    if matches!(signal, PowerSignal::Stop | PowerSignal::Kill | PowerSignal::Restart)
-        && server.status == "starting"
+    if matches!(
+        signal,
+        PowerSignal::Stop | PowerSignal::Kill | PowerSignal::Restart
+    ) && server.status == "starting"
     {
         // A boot may be pulling the image or creating the container: stop it
         // first, or it would bring the server up after this action.
@@ -2426,12 +2475,18 @@ pub(crate) const SUSPENDED_REFUSAL: &str = "This server is suspended and cannot 
 /// hands it to the lifecycle worker to install again. The server is held for
 /// the reinstall meanwhile, so neither the worker nor power actions touch it.
 async fn start_reinstall(registry: &ServerRegistry, server: &ManagedServerRecord) -> Result<()> {
-    use crate::server_lifecycle::{IN_FLIGHT_CANCEL_TIMEOUT, ServerWork, cancel_server_work, claim_server};
+    use crate::server_lifecycle::{
+        IN_FLIGHT_CANCEL_TIMEOUT, ServerWork, cancel_server_work, claim_server,
+    };
 
     if !cancel_server_work(server.id, IN_FLIGHT_CANCEL_TIMEOUT).await {
-        return Err(PowerRefusal("The server is busy and could not be reinstalled. Try again in a moment.").into());
+        return Err(PowerRefusal(
+            "The server is busy and could not be reinstalled. Try again in a moment.",
+        )
+        .into());
     }
-    let Some(guard) = claim_server(server.id, ServerWork::Reinstall, CancellationToken::new()) else {
+    let Some(guard) = claim_server(server.id, ServerWork::Reinstall, CancellationToken::new())
+    else {
         return Err(PowerRefusal(REINSTALLING_REFUSAL).into());
     };
     registry.append_console_message(
@@ -2550,15 +2605,28 @@ const STOP_SIGNALS: [&str; 8] = [
 /// input. An unknown `^` name falls back to SIGINT, the usual interrupt.
 fn stop_signal(command: &str) -> Option<&'static str> {
     let name = command.trim().strip_prefix('^')?;
-    let name = name.strip_prefix('^').unwrap_or(name).trim().to_ascii_uppercase();
+    let name = name
+        .strip_prefix('^')
+        .unwrap_or(name)
+        .trim()
+        .to_ascii_uppercase();
 
     if name == "C" {
         return Some("SIGINT");
     }
 
-    let name = if name.starts_with("SIG") { name } else { format!("SIG{name}") };
+    let name = if name.starts_with("SIG") {
+        name
+    } else {
+        format!("SIG{name}")
+    };
 
-    Some(STOP_SIGNALS.into_iter().find(|known| *known == name).unwrap_or("SIGINT"))
+    Some(
+        STOP_SIGNALS
+            .into_iter()
+            .find(|known| *known == name)
+            .unwrap_or("SIGINT"),
+    )
 }
 
 async fn signal_runtime_container(server_id: u64, signal: &str) -> Result<()> {
@@ -2902,7 +2970,11 @@ async fn force_remove_container(name: &str) -> Result<()> {
 
 #[cfg(test)]
 async fn force_remove_container(name: &str) -> Result<()> {
-    if test_docker::FAILING_CONTAINERS.lock().unwrap().contains(name) {
+    if test_docker::FAILING_CONTAINERS
+        .lock()
+        .unwrap()
+        .contains(name)
+    {
         bail!("Cannot connect to the Docker daemon (test)");
     }
     Ok(())
@@ -2968,7 +3040,8 @@ fn directory_size(path: &StdPath) -> Result<u64> {
     let directory = crate::volume_fs::Dir::open(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
 
-    crate::quota::tree_size(&directory).with_context(|| format!("failed to read {}", path.display()))
+    crate::quota::tree_size(&directory)
+        .with_context(|| format!("failed to read {}", path.display()))
 }
 
 fn internal_error(error: anyhow::Error) -> (StatusCode, Json<ApiErrorResponse>) {
@@ -2992,8 +3065,11 @@ mod tests {
     use serde_json::json;
     use tempfile::tempdir;
 
+    use super::websocket::{
+        authenticate_ws_event, console_event_name, hex_encode, parse_power_signal,
+        parse_ws_client_event, runtime_status_after_start_request, ws_event_payload,
+    };
     use super::*;
-    use super::websocket::{authenticate_ws_event, console_event_name, hex_encode, parse_power_signal, parse_ws_client_event, runtime_status_after_start_request, ws_event_payload};
 
     fn ws_test_config(node_id: u64) -> DaemonConfig {
         DaemonConfig {
@@ -3047,10 +3123,7 @@ mod tests {
     }
 
     /// Reads websocket events until `predicate` matches or `wait` elapses.
-    async fn next_ws_event<S>(
-        stream: &mut S,
-        wait: Duration,
-    ) -> Option<(String, Vec<Value>)>
+    async fn next_ws_event<S>(stream: &mut S, wait: Duration) -> Option<(String, Vec<Value>)>
     where
         S: futures_util::Stream<
                 Item = std::result::Result<
@@ -3062,7 +3135,10 @@ mod tests {
         use futures_util::StreamExt;
 
         loop {
-            let message = tokio::time::timeout(wait, stream.next()).await.ok()??.ok()?;
+            let message = tokio::time::timeout(wait, stream.next())
+                .await
+                .ok()??
+                .ok()?;
 
             if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
                 let value: Value = serde_json::from_str(text.as_str()).unwrap();
@@ -3123,7 +3199,9 @@ mod tests {
             .await
             .unwrap();
 
-        let (event, _) = next_ws_event(&mut socket, Duration::from_secs(2)).await.unwrap();
+        let (event, _) = next_ws_event(&mut socket, Duration::from_secs(2))
+            .await
+            .unwrap();
         assert_eq!(event, "auth success");
 
         // Only status events and no history: the next console event must be
@@ -3149,16 +3227,22 @@ mod tests {
             }
         }
         assert!(saw_status);
-        assert!(begin.elapsed() < Duration::from_millis(600), "live delivery was slow");
+        assert!(
+            begin.elapsed() < Duration::from_millis(600),
+            "live delivery was slow"
+        );
 
         // History is delivered on request, last 50 lines only.
         socket
-            .send(Message::Text(json!({"event": "send logs", "args": []}).to_string().into()))
+            .send(Message::Text(
+                json!({"event": "send logs", "args": []}).to_string().into(),
+            ))
             .await
             .unwrap();
 
         let mut lines = Vec::new();
-        while let Some((event, args)) = next_ws_event(&mut socket, Duration::from_millis(500)).await {
+        while let Some((event, args)) = next_ws_event(&mut socket, Duration::from_millis(500)).await
+        {
             if event == "console output" {
                 lines.push(args[0].as_str().unwrap().to_string());
             }
@@ -3187,10 +3271,16 @@ mod tests {
                 "console output" => {
                     last = args[0].as_str().unwrap().to_string();
 
-                    if let Some(index) = last.strip_prefix("burst ").and_then(|n| n.parse::<u64>().ok()) {
+                    if let Some(index) = last
+                        .strip_prefix("burst ")
+                        .and_then(|n| n.parse::<u64>().ok())
+                    {
                         if let Some(previous) = previous {
                             if index != previous + 1 {
-                                assert!(gap_announced, "silent gap between burst {previous} and {index}");
+                                assert!(
+                                    gap_announced,
+                                    "silent gap between burst {previous} and {index}"
+                                );
                             }
                         }
                         previous = Some(index);
@@ -3215,7 +3305,12 @@ mod tests {
         let _ = socket.close(None).await;
     }
 
-    fn ws_token_with(config: &DaemonConfig, server_id: u64, exp: u64, permissions: &[&str]) -> String {
+    fn ws_token_with(
+        config: &DaemonConfig,
+        server_id: u64,
+        exp: u64,
+        permissions: &[&str],
+    ) -> String {
         let payload = WsTokenPayload {
             daemon_uuid: config.daemon.uuid.clone(),
             exp,
@@ -3234,7 +3329,10 @@ mod tests {
         format!("{payload_hex}.{}", hex_encode(signature.as_ref()))
     }
 
-    async fn spawn_ws_test_server(registry: &ServerRegistry, config: &DaemonConfig) -> std::net::SocketAddr {
+    async fn spawn_ws_test_server(
+        registry: &ServerRegistry,
+        config: &DaemonConfig,
+    ) -> std::net::SocketAddr {
         let (config_tx, config_rx) = watch::channel(config.clone());
         let state = ApiState {
             config_rx,
@@ -3270,7 +3368,9 @@ mod tests {
             server.id, config.daemon.uuid
         );
         let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
-        let auth = |token: String| Message::Text(json!({"event": "auth", "args": [token]}).to_string().into());
+        let auth = |token: String| {
+            Message::Text(json!({"event": "auth", "args": [token]}).to_string().into())
+        };
 
         let short_lived = ws_token_with(&config, server.id, current_unix_timestamp() + 2, &["*"]);
         socket.send(auth(short_lived)).await.unwrap();
@@ -3287,20 +3387,31 @@ mod tests {
         let expiring = events.iter().position(|event| event == "token expiring");
         let expired = events.iter().position(|event| event == "token expired");
         assert!(expiring.is_some(), "no expiring warning: {events:?}");
-        assert!(expired > expiring, "no expiry event after the warning: {events:?}");
+        assert!(
+            expired > expiring,
+            "no expiry event after the warning: {events:?}"
+        );
 
         // Privileged events are refused once the token has expired.
         socket
-            .send(Message::Text(json!({"event": "send command", "args": ["say hi"]}).to_string().into()))
+            .send(Message::Text(
+                json!({"event": "send command", "args": ["say hi"]})
+                    .to_string()
+                    .into(),
+            ))
             .await
             .unwrap();
-        let (event, _) = next_ws_event(&mut socket, Duration::from_secs(2)).await.unwrap();
+        let (event, _) = next_ws_event(&mut socket, Duration::from_secs(2))
+            .await
+            .unwrap();
         assert_eq!(event, "jwt error");
 
         // A fresh token re-authorizes the same socket.
         let fresh = ws_token_with(&config, server.id, current_unix_timestamp() + 600, &["*"]);
         socket.send(auth(fresh)).await.unwrap();
-        let (event, _) = next_ws_event(&mut socket, Duration::from_secs(2)).await.unwrap();
+        let (event, _) = next_ws_event(&mut socket, Duration::from_secs(2))
+            .await
+            .unwrap();
         assert_eq!(event, "auth success");
 
         let _ = socket.close(None).await;
@@ -3322,7 +3433,11 @@ mod tests {
         // (server id in the URL, daemon uuid in the URL, token)
         let cases = [
             (999_u64, config.daemon.uuid.clone(), ws_token(&config, 999)),
-            (server.id, "not-this-daemon".to_string(), ws_token(&config, server.id)),
+            (
+                server.id,
+                "not-this-daemon".to_string(),
+                ws_token(&config, server.id),
+            ),
             (server.id, config.daemon.uuid.clone(), "00.00".to_string()),
             (999_u64, config.daemon.uuid.clone(), "00.00".to_string()),
         ];
@@ -3335,16 +3450,25 @@ mod tests {
             // The upgrade itself never reveals whether the server exists.
             let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
             socket
-                .send(Message::Text(json!({"event": "auth", "args": [token]}).to_string().into()))
+                .send(Message::Text(
+                    json!({"event": "auth", "args": [token]}).to_string().into(),
+                ))
                 .await
                 .unwrap();
-            responses.push(next_ws_event(&mut socket, Duration::from_secs(2)).await.unwrap());
+            responses.push(
+                next_ws_event(&mut socket, Duration::from_secs(2))
+                    .await
+                    .unwrap(),
+            );
             let _ = socket.close(None).await;
         }
 
         for response in &responses {
             assert_eq!(response.0, "jwt error");
-            assert_eq!(response.1, vec![Value::String("Authentication failed.".to_string())]);
+            assert_eq!(
+                response.1,
+                vec![Value::String("Authentication failed.".to_string())]
+            );
         }
         assert!(registry.get_server(999).unwrap().is_none());
     }
@@ -3357,7 +3481,9 @@ mod tests {
         let body = Body::from_stream(futures_util::stream::iter(chunks));
         let file = tokio::fs::File::create(&path).await.unwrap();
 
-        stream_body_to_file(body, file, 1024 * 1024, "too big").await.unwrap();
+        stream_body_to_file(body, file, 1024 * 1024, "too big")
+            .await
+            .unwrap();
 
         let written = std::fs::read(&path).unwrap();
         assert_eq!(written.len(), 64 * 4096);
@@ -3378,7 +3504,6 @@ mod tests {
 
         assert_eq!(error.to_string(), QUOTA_EXCEEDED_MESSAGE);
     }
-
 
     #[test]
     fn install_console_messages_use_install_output_events() {
@@ -3540,7 +3665,10 @@ mod tests {
         use super::websocket::has_permission;
 
         assert!(has_permission(&["*".to_string()], "power"));
-        assert!(has_permission(&["power".to_string(), "console".to_string()], "power"));
+        assert!(has_permission(
+            &["power".to_string(), "console".to_string()],
+            "power"
+        ));
         assert!(!has_permission(&["console".to_string()], "power"));
         assert!(!has_permission(&[], "power"));
     }
@@ -3575,12 +3703,14 @@ mod tests {
         let mut updated_allocation = sample_managed_server();
         updated_allocation.allocation.port = 25566;
         let mut updated_extra_allocation = sample_managed_server();
-        updated_extra_allocation.allocations.push(ManagedServerAllocation {
-            id: 2,
-            bind_ip: "0.0.0.0".to_string(),
-            port: 25567,
-            ip_alias: None,
-        });
+        updated_extra_allocation
+            .allocations
+            .push(ManagedServerAllocation {
+                id: 2,
+                bind_ip: "0.0.0.0".to_string(),
+                port: 25567,
+                ip_alias: None,
+            });
         let mut legacy_primary_only = sample_managed_server();
         legacy_primary_only.allocations = vec![legacy_primary_only.allocation.clone()];
         let mut updated_docker_image = sample_managed_server();
@@ -3588,8 +3718,14 @@ mod tests {
 
         assert!(server_requires_recreate(&existing, &updated_limits));
         assert!(server_requires_recreate(&existing, &updated_allocation));
-        assert!(server_requires_recreate(&existing, &updated_extra_allocation));
-        assert!(server_requires_recreate(&updated_extra_allocation, &existing));
+        assert!(server_requires_recreate(
+            &existing,
+            &updated_extra_allocation
+        ));
+        assert!(server_requires_recreate(
+            &updated_extra_allocation,
+            &existing
+        ));
         assert!(!server_requires_recreate(&existing, &legacy_primary_only));
         assert!(server_requires_recreate(&existing, &updated_docker_image));
         assert!(!server_requires_recreate(
@@ -3749,8 +3885,9 @@ mod tests {
 
         assert!(ensure_compatible_request(&config, &config.daemon.uuid, PROTOCOL_VERSION).is_ok());
 
-        let (status, body) = ensure_compatible_request(&config, &config.daemon.uuid, PROTOCOL_VERSION + 1)
-            .expect_err("mismatched protocol version should fail");
+        let (status, body) =
+            ensure_compatible_request(&config, &config.daemon.uuid, PROTOCOL_VERSION + 1)
+                .expect_err("mismatched protocol version should fail");
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(
             body.0.message,
@@ -3882,7 +4019,9 @@ mod tests {
         assert_eq!(sync_response.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
         let write_response = client
-            .put(format!("http://{address}/api/daemon/servers/1/files/contents"))
+            .put(format!(
+                "http://{address}/api/daemon/servers/1/files/contents"
+            ))
             .bearer_auth("ws-secret")
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(oversized_json)
@@ -3923,7 +4062,9 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
-            std::fs::metadata(volume_path.join("large.bin")).unwrap().len(),
+            std::fs::metadata(volume_path.join("large.bin"))
+                .unwrap()
+                .len(),
             payload_len as u64
         );
 
@@ -3977,7 +4118,10 @@ mod tests {
 
         let mut config = ws_test_config(server.node_id);
         config.daemon.allowed_origins = vec!["https://console.example.com".to_string()];
-        let panel_origin = url::Url::parse(&config.panel.url).unwrap().origin().ascii_serialization();
+        let panel_origin = url::Url::parse(&config.panel.url)
+            .unwrap()
+            .origin()
+            .ascii_serialization();
         let address = spawn_api_test_server(&registry, &config).await;
         let url = format!(
             "ws://{address}/api/daemon/servers/{}/ws?uuid={}&panel_version=1.0.0-alpha2&protocol_version={PROTOCOL_VERSION}",
@@ -3990,7 +4134,9 @@ mod tests {
             ("https://console.example.com", true),
         ] {
             let mut request = url.clone().into_client_request().unwrap();
-            request.headers_mut().insert("origin", origin.parse().unwrap());
+            request
+                .headers_mut()
+                .insert("origin", origin.parse().unwrap());
             match tokio_tungstenite::connect_async(request).await {
                 Ok((mut socket, _)) => {
                     assert!(allowed, "{origin} was let in");
@@ -4035,8 +4181,14 @@ mod tests {
         {
             let cache = RESOURCE_CACHE.lock().unwrap();
             let entry = cache.get(&server_id).expect("entry kept");
-            assert!(entry.collector.is_none(), "the next reader starts a new stream");
-            assert!(Arc::ptr_eq(&entry.disk, &disk), "the disk cache survives a recreate");
+            assert!(
+                entry.collector.is_none(),
+                "the next reader starts a new stream"
+            );
+            assert!(
+                Arc::ptr_eq(&entry.disk, &disk),
+                "the disk cache survives a recreate"
+            );
         }
 
         forget_resource_snapshot(server_id);
@@ -4051,7 +4203,9 @@ mod tests {
 
     #[test]
     fn placeholder_stats_samples_are_not_running() {
-        assert!(stats_sample_is_running(&json!({ "MemUsage": "870.2MiB / 2GiB" })));
+        assert!(stats_sample_is_running(
+            &json!({ "MemUsage": "870.2MiB / 2GiB" })
+        ));
         assert!(!stats_sample_is_running(&json!({ "MemUsage": "-- / --" })));
         assert!(!stats_sample_is_running(&json!({ "MemUsage": "0B / 0B" })));
         assert!(stats_sample_is_running(&json!({})));

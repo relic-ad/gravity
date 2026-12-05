@@ -90,7 +90,8 @@ static LOGIN_FAILURES: std::sync::LazyLock<
     std::sync::Mutex<HashMap<std::net::IpAddr, (u32, std::time::Instant)>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
-fn login_failures() -> std::sync::MutexGuard<'static, HashMap<std::net::IpAddr, (u32, std::time::Instant)>> {
+fn login_failures()
+-> std::sync::MutexGuard<'static, HashMap<std::net::IpAddr, (u32, std::time::Instant)>> {
     LOGIN_FAILURES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -107,7 +108,8 @@ fn record_login_failure(ip: std::net::IpAddr, now: std::time::Instant) {
     let mut failures = login_failures();
 
     if failures.len() >= MAX_TRACKED_LOGIN_IPS && !failures.contains_key(&ip) {
-        failures.retain(|_, (_, since)| now.saturating_duration_since(*since) < LOGIN_FAILURE_WINDOW);
+        failures
+            .retain(|_, (_, since)| now.saturating_duration_since(*since) < LOGIN_FAILURE_WINDOW);
         if failures.len() >= MAX_TRACKED_LOGIN_IPS {
             failures.clear();
         }
@@ -134,7 +136,9 @@ struct SftpPermissions(Vec<String>);
 
 impl SftpPermissions {
     fn allows(&self, key: &str) -> bool {
-        self.0.iter().any(|granted| granted == "*" || granted == key)
+        self.0
+            .iter()
+            .any(|granted| granted == "*" || granted == key)
     }
 }
 
@@ -251,8 +255,13 @@ impl SftpSession {
     /// Asks the panel about a login and, when it agrees, binds this
     /// connection to the server.
     async fn login(&mut self, user: &str, body: serde_json::Value) -> Auth {
-        let reject = Auth::Reject { proceed_with_methods: None };
-        if let Some(ip) = self.peer_ip.filter(|ip| login_blocked(*ip, std::time::Instant::now())) {
+        let reject = Auth::Reject {
+            proceed_with_methods: None,
+        };
+        if let Some(ip) = self
+            .peer_ip
+            .filter(|ip| login_blocked(*ip, std::time::Instant::now()))
+        {
             warn!(user = user, peer = %ip, "SFTP auth refused: too many failed logins");
             return reject;
         }
@@ -283,7 +292,10 @@ impl SftpSession {
             }
         };
         let Some(slot) = SessionSlot::acquire(auth.server_id) else {
-            warn!(server_id = auth.server_id, "SFTP session rejected: too many concurrent sessions");
+            warn!(
+                server_id = auth.server_id,
+                "SFTP session rejected: too many concurrent sessions"
+            );
             return reject;
         };
         info!(server_id = auth.server_id, "SFTP session authenticated");
@@ -297,7 +309,10 @@ impl SftpSession {
 
     fn record_activity(&self, event: &str, metadata: serde_json::Value) {
         if let Some(server_id) = self.server_id {
-            let actor = crate::activity::Actor { user_id: self.user_id, ip: self.peer_ip };
+            let actor = crate::activity::Actor {
+                user_id: self.user_id,
+                ip: self.peer_ip,
+            };
             crate::activity::record(server_id, actor, event, metadata);
         }
     }
@@ -338,8 +353,7 @@ impl SftpSession {
 
     /// Whether the cargo denylist protects `relative`.
     fn is_denied(&self, relative: &Path, is_dir: bool) -> bool {
-        self.denylist
-            .is_denied(&relative.to_string_lossy(), is_dir)
+        self.denylist.is_denied(&relative.to_string_lossy(), is_dir)
     }
 
     /// Refuses when the entry at `source` (or anything below it) is on the
@@ -460,7 +474,13 @@ impl SftpSession {
                 return Err(denied());
             }
             // O_EXCL: only a file this request creates is covered by `file.create`.
-            match parent.open_file(&name, OpenMode { create_new: true, ..mode }) {
+            match parent.open_file(
+                &name,
+                OpenMode {
+                    create_new: true,
+                    ..mode
+                },
+            ) {
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && !exclusive => {}
                 result => return result,
             }
@@ -529,7 +549,10 @@ async fn authenticate_sftp(
     authenticate_sftp_request(config, &sftp_auth_body(username, password, remote_ip)).await
 }
 
-async fn authenticate_sftp_request(config: &DaemonConfig, body: &serde_json::Value) -> Result<SftpAuthResponse> {
+async fn authenticate_sftp_request(
+    config: &DaemonConfig,
+    body: &serde_json::Value,
+) -> Result<SftpAuthResponse> {
     let panel_url = config.panel.url.trim_end_matches('/');
     let daemon_secret = config
         .panel
@@ -575,7 +598,11 @@ fn sftp_auth_body(
 }
 
 /// The login check for a public key, in OpenSSH form (`ssh-ed25519 AAAA...`).
-fn sftp_key_auth_body(username: &str, public_key: &str, remote_ip: Option<std::net::IpAddr>) -> serde_json::Value {
+fn sftp_key_auth_body(
+    username: &str,
+    public_key: &str,
+    remote_ip: Option<std::net::IpAddr>,
+) -> serde_json::Value {
     let mut body = serde_json::json!({
         "username": username,
         "type": "public_key",
@@ -595,16 +622,21 @@ fn load_or_create_host_key(path: &Path) -> Result<PrivateKey> {
     if let Ok(existing) = std::fs::read_to_string(path) {
         match PrivateKey::from_openssh(existing.trim()) {
             Ok(key) => return Ok(key),
-            Err(error) => warn!(path = %path.display(), error = %error, "the SFTP host key is unreadable; creating a new one"),
+            Err(error) => {
+                warn!(path = %path.display(), error = %error, "the SFTP host key is unreadable; creating a new one")
+            }
         }
     }
 
     let key = PrivateKey::random(&mut rand::thread_rng(), ssh_key::Algorithm::Ed25519)
         .context("failed to generate SSH host key")?;
-    let encoded = key.to_openssh(ssh_key::LineEnding::LF).context("failed to encode the SSH host key")?;
+    let encoded = key
+        .to_openssh(ssh_key::LineEnding::LF)
+        .context("failed to encode the SSH host key")?;
 
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
     }
     let temporary = path.with_extension("tmp");
     {
@@ -620,7 +652,8 @@ fn load_or_create_host_key(path: &Path) -> Result<PrivateKey> {
         file.write_all(encoded.as_bytes())?;
         file.sync_all()?;
     }
-    std::fs::rename(&temporary, path).with_context(|| format!("failed to save {}", path.display()))?;
+    std::fs::rename(&temporary, path)
+        .with_context(|| format!("failed to save {}", path.display()))?;
 
     Ok(key)
 }
@@ -741,9 +774,11 @@ fn map_io_status(id: u32, error: &std::io::Error) -> Vec<u8> {
         std::io::ErrorKind::PermissionDenied => {
             status_packet(id, SSH_FX_PERMISSION_DENIED, "Permission denied")
         }
-        _ if error.raw_os_error() == Some(libc::ELOOP) => {
-            status_packet(id, SSH_FX_PERMISSION_DENIED, "Symbolic links are not followed")
-        }
+        _ if error.raw_os_error() == Some(libc::ELOOP) => status_packet(
+            id,
+            SSH_FX_PERMISSION_DENIED,
+            "Symbolic links are not followed",
+        ),
         _ => status_packet(id, SSH_FX_FAILURE, "Operation failed"),
     }
 }
@@ -889,7 +924,9 @@ impl SftpSession {
                 sftp_packet(SSH_FXP_NAME, &payload)
             }
             SSH_FXP_STAT | SSH_FXP_LSTAT => {
-                let Some(path_str) = reader.read_str() else { malformed!() };
+                let Some(path_str) = reader.read_str() else {
+                    malformed!()
+                };
 
                 match self.stat_path(path_str) {
                     Ok(stat) => attrs_packet(id, &stat),
@@ -933,7 +970,9 @@ impl SftpSession {
                         use tokio::io::AsyncWriteExt;
                         let _ = file.flush().await;
                         let growth = attrs.size.map_or(0, |size| {
-                            size.saturating_sub(volume_fs::fd_stat(file).map_or(0, |stat| stat.size))
+                            size.saturating_sub(
+                                volume_fs::fd_stat(file).map_or(0, |stat| stat.size),
+                            )
                         });
                         if let Err(error) = self.ensure_room(growth).await {
                             return Some(quota_status(id, &error));
@@ -954,7 +993,9 @@ impl SftpSession {
                 }
             }
             SSH_FXP_OPENDIR => {
-                let Some(path_str) = reader.read_str() else { malformed!() };
+                let Some(path_str) = reader.read_str() else {
+                    malformed!()
+                };
 
                 match self.open_dir(path_str) {
                     Ok(dir) => {
@@ -980,7 +1021,8 @@ impl SftpSession {
                 };
 
                 let mut handles = self.handles.lock().await;
-                let Some(SftpHandle::Dir { dir, pending, .. }) = handles.get_mut(&handle_key) else {
+                let Some(SftpHandle::Dir { dir, pending, .. }) = handles.get_mut(&handle_key)
+                else {
                     return Some(status_packet(id, SSH_FX_FAILURE, "Invalid handle"));
                 };
 
@@ -1029,7 +1071,14 @@ impl SftpSession {
                     Ok(file) => {
                         let file = tokio::fs::File::from_std(file);
                         let path = sftp_realpath(path_str);
-                        match self.alloc_handle(SftpHandle::File { file, path, written: false }).await {
+                        match self
+                            .alloc_handle(SftpHandle::File {
+                                file,
+                                path,
+                                written: false,
+                            })
+                            .await
+                        {
                             Some(handle) => handle_packet(id, &handle),
                             None => status_packet(id, SSH_FX_FAILURE, "Too many open handles"),
                         }
@@ -1108,11 +1157,18 @@ impl SftpSession {
                     malformed!()
                 };
                 match self.handles.lock().await.remove(&handle_key) {
-                    Some(SftpHandle::File { mut file, path, written }) => {
+                    Some(SftpHandle::File {
+                        mut file,
+                        path,
+                        written,
+                    }) => {
                         use tokio::io::AsyncWriteExt;
                         let _ = file.flush().await;
                         if written {
-                            self.record_activity("server:sftp.write", serde_json::json!({ "files": [path] }));
+                            self.record_activity(
+                                "server:sftp.write",
+                                serde_json::json!({ "files": [path] }),
+                            );
                         }
                         status_packet(id, SSH_FX_OK, "OK")
                     }
@@ -1139,7 +1195,9 @@ impl SftpSession {
                 }
             }
             SSH_FXP_REMOVE => {
-                let Some(path_str) = reader.read_str() else { malformed!() };
+                let Some(path_str) = reader.read_str() else {
+                    malformed!()
+                };
 
                 let result = self.ensure_tree_allowed(path_str, None).and_then(|()| {
                     let (parent, name) = self.resolve_parent(path_str)?;
@@ -1149,31 +1207,44 @@ impl SftpSession {
                     parent.remove_file(&name)
                 });
                 if result.is_ok() {
-                    self.record_activity("server:sftp.delete", serde_json::json!({ "files": [sftp_realpath(path_str)] }));
+                    self.record_activity(
+                        "server:sftp.delete",
+                        serde_json::json!({ "files": [sftp_realpath(path_str)] }),
+                    );
                 }
                 ok_or_status(id, result)
             }
             SSH_FXP_MKDIR => {
-                let Some(path_str) = reader.read_str() else { malformed!() };
+                let Some(path_str) = reader.read_str() else {
+                    malformed!()
+                };
 
                 let result = self
                     .ensure_entry_allowed(path_str, Some(true))
                     .and_then(|()| self.resolve_parent(path_str))
                     .and_then(|(parent, name)| parent.create_dir(&name, 0o755));
                 if result.is_ok() {
-                    self.record_activity("server:sftp.create-directory", serde_json::json!({ "files": [sftp_realpath(path_str)] }));
+                    self.record_activity(
+                        "server:sftp.create-directory",
+                        serde_json::json!({ "files": [sftp_realpath(path_str)] }),
+                    );
                 }
                 ok_or_status(id, result)
             }
             SSH_FXP_RMDIR => {
-                let Some(path_str) = reader.read_str() else { malformed!() };
+                let Some(path_str) = reader.read_str() else {
+                    malformed!()
+                };
 
                 let result = self
                     .ensure_tree_allowed(path_str, None)
                     .and_then(|()| self.resolve_parent(path_str))
                     .and_then(|(parent, name)| parent.remove_dir(&name));
                 if result.is_ok() {
-                    self.record_activity("server:sftp.delete", serde_json::json!({ "files": [sftp_realpath(path_str)] }));
+                    self.record_activity(
+                        "server:sftp.delete",
+                        serde_json::json!({ "files": [sftp_realpath(path_str)] }),
+                    );
                 }
                 ok_or_status(id, result)
             }
@@ -1186,9 +1257,9 @@ impl SftpSession {
                     .ensure_tree_allowed(old_str, Some(new_str))
                     .and_then(|()| self.resolve_parent(old_str))
                     .and_then(|(from, from_name)| {
-                    let (to, to_name) = self.resolve_parent(new_str)?;
-                    from.rename(&from_name, &to, &to_name, false)
-                });
+                        let (to, to_name) = self.resolve_parent(new_str)?;
+                        from.rename(&from_name, &to, &to_name, false)
+                    });
                 if result.is_ok() {
                     self.record_activity(
                         "server:sftp.rename",
@@ -1223,7 +1294,9 @@ impl Handler for SftpSession {
         public_key: &ssh_key::PublicKey,
     ) -> std::result::Result<Auth, Self::Error> {
         let Ok(encoded) = public_key.to_openssh() else {
-            return Ok(Auth::Reject { proceed_with_methods: None });
+            return Ok(Auth::Reject {
+                proceed_with_methods: None,
+            });
         };
         let body = sftp_key_auth_body(user, &encoded, self.peer_ip);
         Ok(self.login(user, body).await)
@@ -1370,7 +1443,8 @@ impl SftpService {
         let sftp_port = node.sftp_port;
         let listen_addr = format!("0.0.0.0:{sftp_port}");
 
-        let key_pair = load_or_create_host_key(&crate::config::project_root()?.join("sftp_host_key"))?;
+        let key_pair =
+            load_or_create_host_key(&crate::config::project_root()?.join("sftp_host_key"))?;
 
         let ssh_config = russh::server::Config {
             auth_rejection_time: Duration::from_secs(1),
@@ -1422,7 +1496,10 @@ mod tests {
         assert!(!super::login_blocked(other, start));
 
         // The block lapses with the window, and a success clears it.
-        assert!(!super::login_blocked(ip, start + super::LOGIN_FAILURE_WINDOW));
+        assert!(!super::login_blocked(
+            ip,
+            start + super::LOGIN_FAILURE_WINDOW
+        ));
         super::clear_login_failures(ip);
         assert!(!super::login_blocked(ip, start));
     }
@@ -1488,9 +1565,11 @@ mod tests {
     }
 
     async fn path_request(session: &mut SftpSession, packet_type: u8, path: &str) -> Option<u32> {
-        request(session, packet_type, |payload| write_string(payload, path.as_bytes()))
-            .await
-            .1
+        request(session, packet_type, |payload| {
+            write_string(payload, path.as_bytes())
+        })
+        .await
+        .1
     }
 
     async fn open_request(session: &mut SftpSession, path: &str, pflags: u32) -> Option<String> {
@@ -1512,8 +1591,12 @@ mod tests {
         session.user_id = Some(12);
         session.peer_ip = Some("203.0.113.4".parse().unwrap());
 
-        let handle = open_request(&mut session, "/notes.txt", 0x02 | 0x08 | 0x10).await.expect("handle");
-        let unwritten = open_request(&mut session, "/read-only.txt", 0x02 | 0x08).await.expect("handle");
+        let handle = open_request(&mut session, "/notes.txt", 0x02 | 0x08 | 0x10)
+            .await
+            .expect("handle");
+        let unwritten = open_request(&mut session, "/read-only.txt", 0x02 | 0x08)
+            .await
+            .expect("handle");
         request(&mut session, SSH_FXP_WRITE, |payload| {
             write_string(payload, handle.as_bytes());
             payload.extend_from_slice(&0u64.to_be_bytes());
@@ -1521,35 +1604,66 @@ mod tests {
         })
         .await;
         for key in [&handle, &unwritten] {
-            request(&mut session, SSH_FXP_CLOSE, |payload| write_string(payload, key.as_bytes())).await;
+            request(&mut session, SSH_FXP_CLOSE, |payload| {
+                write_string(payload, key.as_bytes())
+            })
+            .await;
         }
-        assert_eq!(path_request(&mut session, SSH_FXP_MKDIR, "/plugins").await, Some(SSH_FX_OK));
+        assert_eq!(
+            path_request(&mut session, SSH_FXP_MKDIR, "/plugins").await,
+            Some(SSH_FX_OK)
+        );
         request(&mut session, SSH_FXP_RENAME, |payload| {
             write_string(payload, b"/notes.txt");
             write_string(payload, b"/plugins/notes.txt");
         })
         .await;
-        assert_eq!(path_request(&mut session, SSH_FXP_REMOVE, "/plugins/notes.txt").await, Some(SSH_FX_OK));
-        assert_eq!(path_request(&mut session, SSH_FXP_REMOVE, "/missing.txt").await, Some(SSH_FX_NO_SUCH_FILE));
+        assert_eq!(
+            path_request(&mut session, SSH_FXP_REMOVE, "/plugins/notes.txt").await,
+            Some(SSH_FX_OK)
+        );
+        assert_eq!(
+            path_request(&mut session, SSH_FXP_REMOVE, "/missing.txt").await,
+            Some(SSH_FX_NO_SUCH_FILE)
+        );
 
         let events = crate::activity::queued_for(990_104);
-        let summary: Vec<(&str, serde_json::Value)> =
-            events.iter().map(|event| (event.event.as_str(), event.metadata["files"].clone())).collect();
+        let summary: Vec<(&str, serde_json::Value)> = events
+            .iter()
+            .map(|event| (event.event.as_str(), event.metadata["files"].clone()))
+            .collect();
         assert_eq!(
             summary,
             vec![
                 ("server:sftp.write", serde_json::json!(["/notes.txt"])),
-                ("server:sftp.create-directory", serde_json::json!(["/plugins"])),
-                ("server:sftp.rename", serde_json::json!([{ "from": "/notes.txt", "to": "/plugins/notes.txt" }])),
-                ("server:sftp.delete", serde_json::json!(["/plugins/notes.txt"])),
+                (
+                    "server:sftp.create-directory",
+                    serde_json::json!(["/plugins"])
+                ),
+                (
+                    "server:sftp.rename",
+                    serde_json::json!([{ "from": "/notes.txt", "to": "/plugins/notes.txt" }])
+                ),
+                (
+                    "server:sftp.delete",
+                    serde_json::json!(["/plugins/notes.txt"])
+                ),
             ]
         );
-        assert!(events.iter().all(|event| event.user_id == Some(12) && event.ip.as_deref() == Some("203.0.113.4")));
+        assert!(
+            events.iter().all(
+                |event| event.user_id == Some(12) && event.ip.as_deref() == Some("203.0.113.4")
+            )
+        );
     }
 
     #[test]
     fn public_key_logins_send_the_key_in_openssh_form() {
-        let body = sftp_key_auth_body("a@b.c.4", "ssh-ed25519 AAAA", Some("198.51.100.1".parse().unwrap()));
+        let body = sftp_key_auth_body(
+            "a@b.c.4",
+            "ssh-ed25519 AAAA",
+            Some("198.51.100.1".parse().unwrap()),
+        );
         assert_eq!(
             body,
             serde_json::json!({
@@ -1568,14 +1682,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data/sftp_host_key");
         let first = load_or_create_host_key(&path).expect("created");
-        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         let second = load_or_create_host_key(&path).expect("loaded");
         assert_eq!(first.public_key(), second.public_key());
 
         fs::write(&path, "not a key").unwrap();
         let replaced = load_or_create_host_key(&path).expect("replaced");
         assert_ne!(replaced.public_key(), first.public_key());
-        assert_eq!(load_or_create_host_key(&path).unwrap().public_key(), replaced.public_key());
+        assert_eq!(
+            load_or_create_host_key(&path).unwrap().public_key(),
+            replaced.public_key()
+        );
     }
 
     type Captured = Arc<Mutex<Option<(String, serde_json::Value)>>>;
@@ -1605,7 +1725,10 @@ mod tests {
                                 })),
                             )
                         } else {
-                            (status, Json(serde_json::json!({"message": "Invalid credentials."})))
+                            (
+                                status,
+                                Json(serde_json::json!({"message": "Invalid credentials."})),
+                            )
                         }
                     },
                 ),
@@ -1784,7 +1907,10 @@ mod tests {
         write_u32(&mut fsetstat_payload, 1_700_000_010);
         write_u32(&mut fsetstat_payload, 1_700_000_020);
         let fsetstat_frame = sftp_packet(SSH_FXP_FSETSTAT, &fsetstat_payload);
-        let fsetstat_resp = session.handle_sftp_packet(&fsetstat_frame[4..]).await.unwrap();
+        let fsetstat_resp = session
+            .handle_sftp_packet(&fsetstat_frame[4..])
+            .await
+            .unwrap();
         assert_eq!(fsetstat_resp[4], SSH_FXP_STATUS);
         let mut r = PacketReader::new(&fsetstat_resp[5..]);
         assert_eq!(r.read_u32(), Some(2));
@@ -1810,7 +1936,10 @@ mod tests {
         write_u32(&mut setstat_payload, 1_700_000_100);
         write_u32(&mut setstat_payload, 1_700_000_200);
         let setstat_frame = sftp_packet(SSH_FXP_SETSTAT, &setstat_payload);
-        let setstat_resp = session.handle_sftp_packet(&setstat_frame[4..]).await.unwrap();
+        let setstat_resp = session
+            .handle_sftp_packet(&setstat_frame[4..])
+            .await
+            .unwrap();
         assert_eq!(setstat_resp[4], SSH_FXP_STATUS);
         let mut r = PacketReader::new(&setstat_resp[5..]);
         assert_eq!(r.read_u32(), Some(4));
@@ -1833,7 +1962,10 @@ mod tests {
 
         let mut session = test_session(dir.path());
 
-        for (req_id, path) in [(10u32, b"/link.txt".as_slice()), (11u32, b"/../secret.txt".as_slice())] {
+        for (req_id, path) in [
+            (10u32, b"/link.txt".as_slice()),
+            (11u32, b"/../secret.txt".as_slice()),
+        ] {
             let mut payload = Vec::new();
             write_u32(&mut payload, req_id);
             write_string(&mut payload, path);
@@ -1847,7 +1979,10 @@ mod tests {
             assert_ne!(r.read_u32(), Some(SSH_FX_OK));
         }
 
-        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[tokio::test]
@@ -1864,21 +1999,39 @@ mod tests {
         let mut session = test_session(&volume);
 
         // `..` with a missing parent used to pass a lexical starts_with check.
-        for prefix in ["/missing/../../outside", "/../outside", "/link", "/relative"] {
+        for prefix in [
+            "/missing/../../outside",
+            "/../outside",
+            "/link",
+            "/relative",
+        ] {
             let victim = format!("{prefix}/victim.txt");
             let victim_dir = format!("{prefix}/victim_dir");
-            assert_ne!(path_request(&mut session, SSH_FXP_REMOVE, &victim).await, Some(SSH_FX_OK));
-            assert_ne!(path_request(&mut session, SSH_FXP_RMDIR, &victim_dir).await, Some(SSH_FX_OK));
+            assert_ne!(
+                path_request(&mut session, SSH_FXP_REMOVE, &victim).await,
+                Some(SSH_FX_OK)
+            );
+            assert_ne!(
+                path_request(&mut session, SSH_FXP_RMDIR, &victim_dir).await,
+                Some(SSH_FX_OK)
+            );
             assert_ne!(
                 path_request(&mut session, SSH_FXP_MKDIR, &format!("{prefix}/made")).await,
                 Some(SSH_FX_OK)
             );
             assert!(open_request(&mut session, &victim, 0x01).await.is_none());
-            assert!(open_request(&mut session, &format!("{prefix}/new"), 0x02 | 0x08).await.is_none());
-            assert_eq!(
-                request(&mut session, SSH_FXP_OPENDIR, |p| write_string(p, prefix.as_bytes()))
+            assert!(
+                open_request(&mut session, &format!("{prefix}/new"), 0x02 | 0x08)
                     .await
-                    .0,
+                    .is_none()
+            );
+            assert_eq!(
+                request(&mut session, SSH_FXP_OPENDIR, |p| write_string(
+                    p,
+                    prefix.as_bytes()
+                ))
+                .await
+                .0,
                 SSH_FXP_STATUS
             );
             let (_, status, _) = request(&mut session, SSH_FXP_RENAME, |p| {
@@ -1896,11 +2049,25 @@ mod tests {
         }
 
         // Symlinked files are neither opened nor stat-followed.
-        assert!(open_request(&mut session, "/file_link", 0x01).await.is_none());
-        assert!(open_request(&mut session, "/file_link", 0x02 | 0x10).await.is_none());
-        assert_eq!(path_request(&mut session, SSH_FXP_REMOVE, "/file_link").await, Some(SSH_FX_OK));
+        assert!(
+            open_request(&mut session, "/file_link", 0x01)
+                .await
+                .is_none()
+        );
+        assert!(
+            open_request(&mut session, "/file_link", 0x02 | 0x10)
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            path_request(&mut session, SSH_FXP_REMOVE, "/file_link").await,
+            Some(SSH_FX_OK)
+        );
 
-        assert_eq!(fs::read_to_string(outside.join("victim.txt")).unwrap(), "secret");
+        assert_eq!(
+            fs::read_to_string(outside.join("victim.txt")).unwrap(),
+            "secret"
+        );
         assert!(outside.join("victim_dir").is_dir());
         assert!(!outside.join("made").exists());
         assert!(!outside.join("new").exists());
@@ -1914,7 +2081,10 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let mut session = test_session(temp.path());
 
-        assert_eq!(path_request(&mut session, SSH_FXP_MKDIR, "/a").await, Some(SSH_FX_OK));
+        assert_eq!(
+            path_request(&mut session, SSH_FXP_MKDIR, "/a").await,
+            Some(SSH_FX_OK)
+        );
         for index in 0..300 {
             fs::write(temp.path().join(format!("a/{index}")), "").unwrap();
         }
@@ -1924,8 +2094,10 @@ mod tests {
             .unwrap();
         let mut batches = 0;
         loop {
-            let (kind, status, _) =
-                request(&mut session, SSH_FXP_READDIR, |p| write_string(p, handle.as_bytes())).await;
+            let (kind, status, _) = request(&mut session, SSH_FXP_READDIR, |p| {
+                write_string(p, handle.as_bytes())
+            })
+            .await;
             if kind == SSH_FXP_STATUS {
                 assert_eq!(status, Some(SSH_FX_EOF));
                 break;
@@ -1940,13 +2112,17 @@ mod tests {
         })
         .await;
         assert_ne!(status, Some(SSH_FX_OK), "rename must not replace");
-        assert_ne!(path_request(&mut session, SSH_FXP_RMDIR, "/a").await, Some(SSH_FX_OK));
+        assert_ne!(
+            path_request(&mut session, SSH_FXP_RMDIR, "/a").await,
+            Some(SSH_FX_OK)
+        );
         assert_eq!(sftp_realpath("/a/../../b/./c"), "/b/c");
     }
 
     fn session_with(root: &Path, permissions: &[&str]) -> SftpSession {
         let mut session = test_session(root);
-        session.permissions = SftpPermissions(permissions.iter().map(|key| key.to_string()).collect());
+        session.permissions =
+            SftpPermissions(permissions.iter().map(|key| key.to_string()).collect());
         session
     }
 
@@ -1981,59 +2157,146 @@ mod tests {
 
         // No permissions (or only legacy/unknown keys): nothing works.
         let mut none = session_with(root, &["file.sftp", "files.manage", "control.console"]);
-        assert_eq!(path_request(&mut none, SSH_FXP_STAT, "/existing.txt").await, denied);
         assert_eq!(
-            request(&mut none, SSH_FXP_OPENDIR, |p| write_string(p, b"/")).await.1,
+            path_request(&mut none, SSH_FXP_STAT, "/existing.txt").await,
             denied
         );
-        assert!(open_request(&mut none, "/existing.txt", 0x01).await.is_none());
-        assert!(open_request(&mut none, "/existing.txt", CREATE_TRUNC).await.is_none());
-        assert!(open_request(&mut none, "/new.txt", CREATE_TRUNC).await.is_none());
+        assert_eq!(
+            request(&mut none, SSH_FXP_OPENDIR, |p| write_string(p, b"/"))
+                .await
+                .1,
+            denied
+        );
+        assert!(
+            open_request(&mut none, "/existing.txt", 0x01)
+                .await
+                .is_none()
+        );
+        assert!(
+            open_request(&mut none, "/existing.txt", CREATE_TRUNC)
+                .await
+                .is_none()
+        );
+        assert!(
+            open_request(&mut none, "/new.txt", CREATE_TRUNC)
+                .await
+                .is_none()
+        );
         assert_eq!(path_request(&mut none, SSH_FXP_MKDIR, "/d2").await, denied);
-        assert_eq!(path_request(&mut none, SSH_FXP_REMOVE, "/existing.txt").await, denied);
+        assert_eq!(
+            path_request(&mut none, SSH_FXP_REMOVE, "/existing.txt").await,
+            denied
+        );
         assert_eq!(path_request(&mut none, SSH_FXP_RMDIR, "/dir").await, denied);
-        assert_eq!(rename_request(&mut none, "/existing.txt", "/x").await, denied);
+        assert_eq!(
+            rename_request(&mut none, "/existing.txt", "/x").await,
+            denied
+        );
         assert_eq!(setstat_request(&mut none, "/existing.txt").await, denied);
 
         // Read only.
         let mut reader = session_with(root, &["file.read"]);
         assert_eq!(
-            request(&mut reader, SSH_FXP_STAT, |p| write_string(p, b"/existing.txt")).await.0,
+            request(&mut reader, SSH_FXP_STAT, |p| write_string(
+                p,
+                b"/existing.txt"
+            ))
+            .await
+            .0,
             SSH_FXP_ATTRS
         );
-        assert!(open_request(&mut reader, "/existing.txt", 0x01).await.is_some());
-        assert!(open_request(&mut reader, "/existing.txt", 0x01 | WRITE).await.is_none());
+        assert!(
+            open_request(&mut reader, "/existing.txt", 0x01)
+                .await
+                .is_some()
+        );
+        assert!(
+            open_request(&mut reader, "/existing.txt", 0x01 | WRITE)
+                .await
+                .is_none()
+        );
 
         // Create without update: new files only, never existing ones.
         let mut creator = session_with(root, &["file.create"]);
-        assert!(open_request(&mut creator, "/new.txt", CREATE_TRUNC).await.is_some());
-        assert!(open_request(&mut creator, "/existing.txt", CREATE_TRUNC).await.is_none());
-        assert!(open_request(&mut creator, "/existing.txt", WRITE).await.is_none());
-        assert_eq!(path_request(&mut creator, SSH_FXP_MKDIR, "/made").await, Some(SSH_FX_OK));
+        assert!(
+            open_request(&mut creator, "/new.txt", CREATE_TRUNC)
+                .await
+                .is_some()
+        );
+        assert!(
+            open_request(&mut creator, "/existing.txt", CREATE_TRUNC)
+                .await
+                .is_none()
+        );
+        assert!(
+            open_request(&mut creator, "/existing.txt", WRITE)
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            path_request(&mut creator, SSH_FXP_MKDIR, "/made").await,
+            Some(SSH_FX_OK)
+        );
         assert_eq!(setstat_request(&mut creator, "/new.txt").await, denied);
-        assert_eq!(rename_request(&mut creator, "/new.txt", "/renamed").await, denied);
-        assert_eq!(fs::read_to_string(root.join("existing.txt")).unwrap(), "keep");
+        assert_eq!(
+            rename_request(&mut creator, "/new.txt", "/renamed").await,
+            denied
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("existing.txt")).unwrap(),
+            "keep"
+        );
 
         // Update without create: existing files only; renames need both.
         let mut updater = session_with(root, &["file.update"]);
-        assert!(open_request(&mut updater, "/existing.txt", WRITE).await.is_some());
-        assert!(open_request(&mut updater, "/brand-new.txt", CREATE_TRUNC).await.is_none());
+        assert!(
+            open_request(&mut updater, "/existing.txt", WRITE)
+                .await
+                .is_some()
+        );
+        assert!(
+            open_request(&mut updater, "/brand-new.txt", CREATE_TRUNC)
+                .await
+                .is_none()
+        );
         assert!(!root.join("brand-new.txt").exists());
-        assert_eq!(setstat_request(&mut updater, "/existing.txt").await, Some(SSH_FX_OK));
-        assert_eq!(rename_request(&mut updater, "/new.txt", "/renamed").await, denied);
-        assert_eq!(path_request(&mut updater, SSH_FXP_REMOVE, "/new.txt").await, denied);
+        assert_eq!(
+            setstat_request(&mut updater, "/existing.txt").await,
+            Some(SSH_FX_OK)
+        );
+        assert_eq!(
+            rename_request(&mut updater, "/new.txt", "/renamed").await,
+            denied
+        );
+        assert_eq!(
+            path_request(&mut updater, SSH_FXP_REMOVE, "/new.txt").await,
+            denied
+        );
 
         let mut mover = session_with(root, &["file.update", "file.create"]);
-        assert_eq!(rename_request(&mut mover, "/new.txt", "/renamed").await, Some(SSH_FX_OK));
+        assert_eq!(
+            rename_request(&mut mover, "/new.txt", "/renamed").await,
+            Some(SSH_FX_OK)
+        );
 
         // Delete.
         let mut deleter = session_with(root, &["file.delete"]);
-        assert_eq!(path_request(&mut deleter, SSH_FXP_REMOVE, "/renamed").await, Some(SSH_FX_OK));
-        assert_eq!(path_request(&mut deleter, SSH_FXP_RMDIR, "/made").await, Some(SSH_FX_OK));
+        assert_eq!(
+            path_request(&mut deleter, SSH_FXP_REMOVE, "/renamed").await,
+            Some(SSH_FX_OK)
+        );
+        assert_eq!(
+            path_request(&mut deleter, SSH_FXP_RMDIR, "/made").await,
+            Some(SSH_FX_OK)
+        );
 
         // Wildcard grants everything.
         let mut owner = session_with(root, &["*"]);
-        assert!(open_request(&mut owner, "/existing.txt", CREATE_TRUNC).await.is_some());
+        assert!(
+            open_request(&mut owner, "/existing.txt", CREATE_TRUNC)
+                .await
+                .is_some()
+        );
     }
 
     #[tokio::test]
@@ -2063,7 +2326,10 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert!(SessionSlot::acquire(server_id).is_none());
-        assert!(SessionSlot::acquire(server_id + 1).is_some(), "other servers are unaffected");
+        assert!(
+            SessionSlot::acquire(server_id + 1).is_some(),
+            "other servers are unaffected"
+        );
 
         drop(slots);
         assert!(SessionSlot::acquire(server_id).is_some());
@@ -2099,24 +2365,70 @@ mod tests {
         session.denylist = Denylist::new(&["server.properties".to_string(), "*.jar".to_string()]);
         let denied = Some(SSH_FX_PERMISSION_DENIED);
 
-        assert!(open_request(&mut session, "/server.properties", 0x01).await.is_none());
-        assert!(open_request(&mut session, "/server.properties", 0x02 | 0x10).await.is_none());
-        assert!(open_request(&mut session, "/config/server.properties", 0x01).await.is_none());
-        assert!(open_request(&mut session, "/new.jar", 0x02 | 0x08).await.is_none());
-        assert_eq!(path_request(&mut session, SSH_FXP_REMOVE, "/server.properties").await, denied);
-        assert_eq!(path_request(&mut session, SSH_FXP_MKDIR, "/x.jar").await, denied);
-        assert_eq!(rename_request(&mut session, "/server.properties", "/free").await, denied);
-        assert_eq!(rename_request(&mut session, "/notes.txt", "/notes.jar").await, denied);
-        assert_eq!(rename_request(&mut session, "/config", "/moved").await, denied);
-        assert_eq!(setstat_request(&mut session, "/server.properties").await, denied);
+        assert!(
+            open_request(&mut session, "/server.properties", 0x01)
+                .await
+                .is_none()
+        );
+        assert!(
+            open_request(&mut session, "/server.properties", 0x02 | 0x10)
+                .await
+                .is_none()
+        );
+        assert!(
+            open_request(&mut session, "/config/server.properties", 0x01)
+                .await
+                .is_none()
+        );
+        assert!(
+            open_request(&mut session, "/new.jar", 0x02 | 0x08)
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            path_request(&mut session, SSH_FXP_REMOVE, "/server.properties").await,
+            denied
+        );
+        assert_eq!(
+            path_request(&mut session, SSH_FXP_MKDIR, "/x.jar").await,
+            denied
+        );
+        assert_eq!(
+            rename_request(&mut session, "/server.properties", "/free").await,
+            denied
+        );
+        assert_eq!(
+            rename_request(&mut session, "/notes.txt", "/notes.jar").await,
+            denied
+        );
+        assert_eq!(
+            rename_request(&mut session, "/config", "/moved").await,
+            denied
+        );
+        assert_eq!(
+            setstat_request(&mut session, "/server.properties").await,
+            denied
+        );
 
         // Unrelated files remain accessible; listing is not affected.
-        assert!(open_request(&mut session, "/notes.txt", 0x01).await.is_some());
+        assert!(
+            open_request(&mut session, "/notes.txt", 0x01)
+                .await
+                .is_some()
+        );
         assert_eq!(
-            request(&mut session, SSH_FXP_STAT, |p| write_string(p, b"/server.properties")).await.0,
+            request(&mut session, SSH_FXP_STAT, |p| write_string(
+                p,
+                b"/server.properties"
+            ))
+            .await
+            .0,
             SSH_FXP_ATTRS
         );
-        assert_eq!(fs::read_to_string(root.join("server.properties")).unwrap(), "secret");
+        assert_eq!(
+            fs::read_to_string(root.join("server.properties")).unwrap(),
+            "secret"
+        );
         assert!(root.join("config").is_dir());
         assert!(!root.join("new.jar").exists());
     }
@@ -2142,9 +2454,15 @@ mod tests {
             }
         };
 
-        assert_eq!(request(&mut session, SSH_FXP_WRITE, write(0, 60)).await.1, Some(SSH_FX_OK));
+        assert_eq!(
+            request(&mut session, SSH_FXP_WRITE, write(0, 60)).await.1,
+            Some(SSH_FX_OK)
+        );
         // Rewriting existing bytes does not grow the file.
-        assert_eq!(request(&mut session, SSH_FXP_WRITE, write(0, 60)).await.1, Some(SSH_FX_OK));
+        assert_eq!(
+            request(&mut session, SSH_FXP_WRITE, write(0, 60)).await.1,
+            Some(SSH_FX_OK)
+        );
         assert_eq!(
             request(&mut session, SSH_FXP_WRITE, write(60, 60)).await.1,
             Some(SSH_FX_FAILURE)

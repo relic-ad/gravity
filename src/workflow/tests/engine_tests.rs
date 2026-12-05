@@ -61,7 +61,10 @@ fn server_with_status(id: u64, status: &str) -> ManagedServerRecord {
 fn running_container(id: u64) -> FakeDocker {
     let docker = fake_docker(id);
     docker
-        .on("inspect", r#"if [ -f "$dir/stopped" ]; then echo false; else echo true; fi"#)
+        .on(
+            "inspect",
+            r#"if [ -f "$dir/stopped" ]; then echo false; else echo true; fi"#,
+        )
         .on("kill", r#"touch "$dir/stopped""#)
         .on("exec", r#"cat >> "$dir/stdin""#);
     docker
@@ -80,7 +83,12 @@ fn state_triggers_fire_on_the_transition_only() {
     assert!(!fires("state_change", &target, Some("running"), "running"));
     assert!(!fires("state_change", &target, Some("offline"), "starting"));
     assert!(!fires("state_change", &[], Some("offline"), "running"));
-    assert!(!fires("state_change", &[("target_state", "")], Some("offline"), ""));
+    assert!(!fires(
+        "state_change",
+        &[("target_state", "")],
+        Some("offline"),
+        ""
+    ));
 
     assert!(fires("startup", &[], Some("starting"), "running"));
     assert!(fires("startup", &[], None, "running"));
@@ -149,7 +157,13 @@ fn status_conditions_follow_the_server_status() {
 
 #[test]
 fn conditions_without_data_or_configuration_pass() {
-    for kind in ["cpu_above", "cpu_below", "memory_above", "memory_below", "unknown"] {
+    for kind in [
+        "cpu_above",
+        "cpu_below",
+        "memory_above",
+        "memory_below",
+        "unknown",
+    ] {
         assert!(holds(kind, &[], "offline"), "{kind}");
     }
     assert!(holds("time_between", &[], "offline"));
@@ -212,7 +226,9 @@ fn clock_helpers_format_utc_time() {
     assert_eq!(chrono_now_hhmm(at(400, 7, 5) + 59), "07:05");
     assert_eq!(chrono_now_hhmm(at(1, 23, 59)), "23:59");
 
-    let names: Vec<String> = (0..7).map(|day| chrono_today_abbrev(at(day, 1, 0))).collect();
+    let names: Vec<String> = (0..7)
+        .map(|day| chrono_today_abbrev(at(day, 1, 0)))
+        .collect();
     assert_eq!(names, ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]);
     assert_eq!(chrono_today_abbrev(at(7, 23, 59)), "Thu");
 }
@@ -220,7 +236,10 @@ fn clock_helpers_format_utc_time() {
 #[test]
 fn now_secs_tracks_the_system_clock() {
     let now = WorkflowState::now_secs();
-    let expected = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let expected = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     assert!(now.abs_diff(expected) <= 1, "{now} vs {expected}");
 }
 
@@ -314,7 +333,10 @@ async fn an_untriggered_workflow_does_not_run() {
     let server = server_with_status(300_004, "running");
     registry.upsert_server(&server).unwrap();
     let mut state = state(Some("running"));
-    let workflow = workflow(4, vec![trigger("startup", &[]), action("create_backup", &[])]);
+    let workflow = workflow(
+        4,
+        vec![trigger("startup", &[]), action("create_backup", &[])],
+    );
 
     evaluate(&registry, &server, &workflow, &mut state).await;
 
@@ -371,14 +393,23 @@ async fn command_actions_reach_the_server_console() {
     let server = server_with_status(300_010, "running");
     let docker = running_container(server.id);
 
-    run(&action("run_command", &[("command", "time set day")]), &server)
-        .await
-        .unwrap();
-    run(&action("broadcast", &[("message", "Restarting soon")]), &server)
-        .await
-        .unwrap();
     run(
-        &action("run_multiple_commands", &[("commands", "save-all\n\n  list  \n")]),
+        &action("run_command", &[("command", "time set day")]),
+        &server,
+    )
+    .await
+    .unwrap();
+    run(
+        &action("broadcast", &[("message", "Restarting soon")]),
+        &server,
+    )
+    .await
+    .unwrap();
+    run(
+        &action(
+            "run_multiple_commands",
+            &[("commands", "save-all\n\n  list  \n")],
+        ),
         &server,
     )
     .await
@@ -415,9 +446,12 @@ async fn multiple_commands_continue_past_failures() {
     let server = server_with_status(300_012, "offline");
     fake_docker(server.id).on("inspect", "echo false");
 
-    run(&action("run_multiple_commands", &[("commands", "a\nb")]), &server)
-        .await
-        .unwrap();
+    run(
+        &action("run_multiple_commands", &[("commands", "a\nb")]),
+        &server,
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -435,7 +469,9 @@ async fn power_actions_change_the_runtime_state() {
         .await
         .unwrap();
     assert_eq!(status(), "starting");
-    registry.set_server_runtime(server.id, "offline", None, None).unwrap();
+    registry
+        .set_server_runtime(server.id, "offline", None, None)
+        .unwrap();
     execute_action(&action("power_restart", &[]), &config, &registry, &server)
         .await
         .unwrap();
@@ -448,13 +484,21 @@ async fn power_actions_change_the_runtime_state() {
     assert_eq!(status(), "offline");
 
     // A running container is killed.
-    docker.on("inspect", "echo true").on("kill", "exit 0").on("rm", "exit 0");
-    registry.set_server_runtime(server.id, "running", None, None).unwrap();
+    docker
+        .on("inspect", "echo true")
+        .on("kill", "exit 0")
+        .on("rm", "exit 0");
+    registry
+        .set_server_runtime(server.id, "running", None, None)
+        .unwrap();
     execute_action(&action("power_kill", &[]), &config, &registry, &server)
         .await
         .unwrap();
     assert_eq!(status(), "offline");
-    assert_eq!(docker.calls_starting("kill"), vec!["kill skyport-server-300013"]);
+    assert_eq!(
+        docker.calls_starting("kill"),
+        vec!["kill skyport-server-300013"]
+    );
 }
 
 #[tokio::test]
@@ -466,20 +510,30 @@ async fn power_actions_follow_the_same_rules_as_the_panel() {
     let config = support::config("http://127.0.0.1:9");
 
     // A workflow can't start a server that is still installing...
-    registry.set_server_runtime(server.id, "installing", None, None).unwrap();
+    registry
+        .set_server_runtime(server.id, "installing", None, None)
+        .unwrap();
     let error = execute_action(&action("power_start", &[]), &config, &registry, &server)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("installing"), "{error}");
-    assert_eq!(registry.get_server_status(server.id).unwrap().as_deref(), Some("installing"));
+    assert_eq!(
+        registry.get_server_status(server.id).unwrap().as_deref(),
+        Some("installing")
+    );
 
     // ...nor overwrite a transfer.
-    registry.set_server_runtime(server.id, "transferring", None, None).unwrap();
+    registry
+        .set_server_runtime(server.id, "transferring", None, None)
+        .unwrap();
     let error = execute_action(&action("power_restart", &[]), &config, &registry, &server)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("transfer"), "{error}");
-    assert_eq!(registry.get_server_status(server.id).unwrap().as_deref(), Some("transferring"));
+    assert_eq!(
+        registry.get_server_status(server.id).unwrap().as_deref(),
+        Some("transferring")
+    );
 }
 
 #[tokio::test]
@@ -510,13 +564,17 @@ async fn delay_actions_wait_within_bounds() {
     let server = support::server(300_016);
 
     let started = std::time::Instant::now();
-    run(&action("delay", &[("seconds", "1")]), &server).await.unwrap();
+    run(&action("delay", &[("seconds", "1")]), &server)
+        .await
+        .unwrap();
     assert!(started.elapsed() >= Duration::from_secs(1));
 
     // Zero, out of range and malformed delays are skipped.
     let started = std::time::Instant::now();
     for seconds in ["0", "301", "soon"] {
-        run(&action("delay", &[("seconds", seconds)]), &server).await.unwrap();
+        run(&action("delay", &[("seconds", seconds)]), &server)
+            .await
+            .unwrap();
     }
     run(&action("delay", &[]), &server).await.unwrap();
     assert!(started.elapsed() < Duration::from_secs(1));
@@ -528,7 +586,9 @@ async fn delays_cap_at_five_minutes() {
     let server = support::server(300_017);
 
     let started = tokio::time::Instant::now();
-    run(&action("delay", &[("seconds", "300")]), &server).await.unwrap();
+    run(&action("delay", &[("seconds", "300")]), &server)
+        .await
+        .unwrap();
     assert_eq!(started.elapsed().as_secs(), 300);
 }
 
@@ -578,7 +638,10 @@ async fn webhooks_can_use_get() {
         run_with(
             &action(
                 "webhook",
-                &[("url", &format!("{}/hooks/b", panel.url)), ("method", method)],
+                &[
+                    ("url", &format!("{}/hooks/b", panel.url)),
+                    ("method", method),
+                ],
             ),
             &server,
             true,
@@ -589,7 +652,10 @@ async fn webhooks_can_use_get() {
     run_with(
         &action(
             "webhook",
-            &[("url", &format!("{}/hooks/b", panel.url)), ("method", "put")],
+            &[
+                ("url", &format!("{}/hooks/b", panel.url)),
+                ("method", "put"),
+            ],
         ),
         &server,
         true,
@@ -673,12 +739,15 @@ async fn unreachable_webhooks_fail_the_action() {
 fn service(
     registry: &ServerRegistry,
     config: DaemonConfig,
-) -> (CancellationToken, watch::Sender<DaemonConfig>, tokio::task::JoinHandle<Result<()>>) {
+) -> (
+    CancellationToken,
+    watch::Sender<DaemonConfig>,
+    tokio::task::JoinHandle<Result<()>>,
+) {
     let (config_tx, config_rx) = watch::channel(config);
     let cancellation = CancellationToken::new();
-    let handle = tokio::spawn(
-        WorkflowService::new(config_rx, registry.clone(), cancellation.clone()).run(),
-    );
+    let handle =
+        tokio::spawn(WorkflowService::new(config_rx, registry.clone(), cancellation.clone()).run());
     (cancellation, config_tx, handle)
 }
 
@@ -731,7 +800,10 @@ async fn the_engine_idles_until_the_daemon_is_enrolled() {
     let mut server = server_with_status(300_032, "running");
     server.workflows = vec![workflow(
         32,
-        vec![trigger("state_change", &[("target_state", "running")]), action("create_backup", &[])],
+        vec![
+            trigger("state_change", &[("target_state", "running")]),
+            action("create_backup", &[]),
+        ],
     )];
     registry.upsert_server(&server).unwrap();
     registry
@@ -817,19 +889,52 @@ fn cooldowns_count_from_the_last_run_of_that_workflow() {
 fn addresses_next_to_reserved_ranges_are_public() {
     // Each address shares a prefix with a refused range but lies outside it.
     for ip in [
-        "1.0.0.1", "11.0.0.1", "100.63.255.255", "126.255.255.255", "128.0.0.1",
-        "169.253.0.1", "169.255.0.1", "172.15.255.255", "192.0.1.1", "192.0.3.1",
-        "192.1.0.1", "192.88.98.1", "192.88.100.1", "192.89.99.1", "192.167.0.1",
-        "192.169.0.1", "198.17.0.1", "198.20.0.1", "198.51.99.1", "198.51.101.1",
-        "198.52.100.1", "203.0.112.1", "203.0.114.1", "203.1.113.1", "223.255.255.255",
+        "1.0.0.1",
+        "11.0.0.1",
+        "100.63.255.255",
+        "126.255.255.255",
+        "128.0.0.1",
+        "169.253.0.1",
+        "169.255.0.1",
+        "172.15.255.255",
+        "192.0.1.1",
+        "192.0.3.1",
+        "192.1.0.1",
+        "192.88.98.1",
+        "192.88.100.1",
+        "192.89.99.1",
+        "192.167.0.1",
+        "192.169.0.1",
+        "198.17.0.1",
+        "198.20.0.1",
+        "198.51.99.1",
+        "198.51.101.1",
+        "198.52.100.1",
+        "203.0.112.1",
+        "203.0.114.1",
+        "203.1.113.1",
+        "223.255.255.255",
     ] {
         assert!(is_public_ip(ip.parse().unwrap()), "{ip} was refused");
     }
     for ip in [
-        "0.1.2.3", "10.1.2.3", "100.64.0.1", "127.1.2.3", "169.254.169.254",
-        "172.16.0.1", "172.31.255.255", "192.0.0.9", "192.0.2.1", "192.88.99.1",
-        "192.168.1.1", "198.18.0.1", "198.19.255.255", "198.51.100.1", "203.0.113.1",
-        "224.0.0.1", "255.255.255.255",
+        "0.1.2.3",
+        "10.1.2.3",
+        "100.64.0.1",
+        "127.1.2.3",
+        "169.254.169.254",
+        "172.16.0.1",
+        "172.31.255.255",
+        "192.0.0.9",
+        "192.0.2.1",
+        "192.88.99.1",
+        "192.168.1.1",
+        "198.18.0.1",
+        "198.19.255.255",
+        "198.51.100.1",
+        "203.0.113.1",
+        "224.0.0.1",
+        "255.255.255.255",
     ] {
         assert!(!is_public_ip(ip.parse().unwrap()), "{ip} was allowed");
     }

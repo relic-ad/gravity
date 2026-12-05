@@ -66,12 +66,19 @@ pub fn record(server_id: u64, actor: Actor, event: &str, metadata: Value) {
 /// What is queued for `server_id`, for tests elsewhere in the daemon.
 #[cfg(test)]
 pub fn queued_for(server_id: u64) -> Vec<ActivityEvent> {
-    QUEUE.lock().iter().filter(|event| event.server_id == server_id).cloned().collect()
+    QUEUE
+        .lock()
+        .iter()
+        .filter(|event| event.server_id == server_id)
+        .cloned()
+        .collect()
 }
 
 impl ActivityQueue {
     fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<ActivityEvent>> {
-        self.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn push(&self, event: ActivityEvent) {
@@ -162,7 +169,10 @@ pub struct ActivityService {
 
 impl ActivityService {
     pub fn new(config_rx: watch::Receiver<DaemonConfig>, cancellation: CancellationToken) -> Self {
-        Self { config_rx, cancellation }
+        Self {
+            config_rx,
+            cancellation,
+        }
     }
 
     pub async fn run(self) -> Result<()> {
@@ -193,7 +203,11 @@ impl ActivityService {
 /// The address of the client behind `peer`. `X-Forwarded-For` is only
 /// believed when `peer` is one of `trusted_proxies`; the address taken is the
 /// last one in the chain that is not itself a trusted proxy.
-pub fn client_ip(peer: Option<IpAddr>, headers: &http::HeaderMap, trusted_proxies: &[String]) -> Option<IpAddr> {
+pub fn client_ip(
+    peer: Option<IpAddr>,
+    headers: &http::HeaderMap,
+    trusted_proxies: &[String],
+) -> Option<IpAddr> {
     let peer = peer?.to_canonical();
     if !is_trusted(peer, trusted_proxies) {
         return Some(peer);
@@ -219,7 +233,9 @@ pub fn client_ip(peer: Option<IpAddr>, headers: &http::HeaderMap, trusted_proxie
 }
 
 fn is_trusted(ip: IpAddr, trusted_proxies: &[String]) -> bool {
-    trusted_proxies.iter().any(|entry| cidr_contains(entry.trim(), ip))
+    trusted_proxies
+        .iter()
+        .any(|entry| cidr_contains(entry.trim(), ip))
 }
 
 /// Whether `ip` is `entry` (an address) or inside it (a CIDR).
@@ -238,7 +254,8 @@ fn cidr_contains(entry: &str, ip: IpAddr) -> bool {
     match (network.to_canonical(), ip) {
         (IpAddr::V4(network), IpAddr::V4(ip)) => {
             let prefix = prefix.unwrap_or(32);
-            prefix <= 32 && mask_matches(u32::from(network).into(), u32::from(ip).into(), prefix, 32)
+            prefix <= 32
+                && mask_matches(u32::from(network).into(), u32::from(ip).into(), prefix, 32)
         }
         (IpAddr::V6(network), IpAddr::V6(ip)) => {
             let prefix = prefix.unwrap_or(128);
@@ -300,7 +317,13 @@ mod tests {
         assert_eq!(queue.len(), MAX_QUEUED);
 
         let batch = queue.take(2);
-        assert_eq!(batch.iter().map(|event| event.server_id).collect::<Vec<_>>(), vec![3, 4]);
+        assert_eq!(
+            batch
+                .iter()
+                .map(|event| event.server_id)
+                .collect::<Vec<_>>(),
+            vec![3, 4]
+        );
         queue.restore(batch);
         assert_eq!(queue.take(1)[0].server_id, 3);
     }
@@ -324,7 +347,9 @@ mod tests {
                 }
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
         let address = listener.local_addr().expect("address");
         tokio::spawn(async move { axum::serve(listener, app).await });
 
@@ -345,7 +370,10 @@ mod tests {
 
         let bodies = received.lock().unwrap().clone();
         assert_eq!(bodies.len(), 3);
-        assert_eq!(bodies[1]["events"].as_array().expect("events").len(), BATCH_SIZE);
+        assert_eq!(
+            bodies[1]["events"].as_array().expect("events").len(),
+            BATCH_SIZE
+        );
         assert_eq!(bodies[2]["events"][0]["server_id"], BATCH_SIZE as u64);
         assert_eq!(bodies[2]["events"][0]["metadata"]["command"], "say hi");
         assert_eq!(bodies[2]["uuid"], config.daemon.uuid);
@@ -372,11 +400,17 @@ mod tests {
             Some("10.0.0.5".parse().unwrap())
         );
         headers.insert("x-forwarded-for", "nonsense".parse().unwrap());
-        assert_eq!(client_ip(Some(peer), &headers, &["10.0.0.0/8".to_string()]), Some(peer));
+        assert_eq!(
+            client_ip(Some(peer), &headers, &["10.0.0.0/8".to_string()]),
+            Some(peer)
+        );
         assert_eq!(client_ip(None, &headers, &[]), None);
 
         let mapped: IpAddr = "::ffff:10.1.2.3".parse().unwrap();
-        assert_eq!(client_ip(Some(mapped), &http::HeaderMap::new(), &[]), Some("10.1.2.3".parse().unwrap()));
+        assert_eq!(
+            client_ip(Some(mapped), &http::HeaderMap::new(), &[]),
+            Some("10.1.2.3".parse().unwrap())
+        );
     }
 
     #[test]
@@ -396,11 +430,35 @@ mod tests {
     fn websocket_origins_must_be_the_panel_or_allowed() {
         let panel = "https://panel.example.com/";
         assert!(origin_allowed(None, panel, &[]));
-        assert!(origin_allowed(Some("https://panel.example.com"), panel, &[]));
-        assert!(!origin_allowed(Some("https://evil.example.com"), panel, &[]));
-        assert!(!origin_allowed(Some("http://panel.example.com"), panel, &[]));
-        assert!(origin_allowed(Some("http://localhost:5173"), panel, &["http://localhost:5173/".to_string()]));
-        assert!(origin_allowed(Some("https://evil.example.com"), panel, &["*".to_string()]));
-        assert!(origin_allowed(Some("http://127.0.0.1:8000"), "http://127.0.0.1:8000", &[]));
+        assert!(origin_allowed(
+            Some("https://panel.example.com"),
+            panel,
+            &[]
+        ));
+        assert!(!origin_allowed(
+            Some("https://evil.example.com"),
+            panel,
+            &[]
+        ));
+        assert!(!origin_allowed(
+            Some("http://panel.example.com"),
+            panel,
+            &[]
+        ));
+        assert!(origin_allowed(
+            Some("http://localhost:5173"),
+            panel,
+            &["http://localhost:5173/".to_string()]
+        ));
+        assert!(origin_allowed(
+            Some("https://evil.example.com"),
+            panel,
+            &["*".to_string()]
+        ));
+        assert!(origin_allowed(
+            Some("http://127.0.0.1:8000"),
+            "http://127.0.0.1:8000",
+            &[]
+        ));
     }
 }

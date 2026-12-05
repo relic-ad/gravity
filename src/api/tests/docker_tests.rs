@@ -25,10 +25,9 @@ async fn stats_use_one_persistent_docker_process_per_server() {
 
     // Twenty clients ask at once and several times in a row.
     for _ in 0..3 {
-        let results = futures_util::future::join_all(
-            (0..20).map(|_| current_resource_snapshot(&server)),
-        )
-        .await;
+        let results =
+            futures_util::future::join_all((0..20).map(|_| current_resource_snapshot(&server)))
+                .await;
 
         for result in &results {
             let payload = result.as_ref().unwrap();
@@ -50,7 +49,10 @@ async fn stats_use_one_persistent_docker_process_per_server() {
         .lines()
         .filter(|line| line.contains("docker stats") && line.contains(&name))
         .count();
-    assert_eq!(count, 1, "expected a single persistent docker stats process");
+    assert_eq!(
+        count, 1,
+        "expected a single persistent docker stats process"
+    );
 
     // Reading is instant once the collector is warm.
     let begin = Instant::now();
@@ -280,34 +282,54 @@ async fn depot_image_scenario(
 
     // 1. Boot from pending.
     let cancellation = CancellationToken::new();
-    let service = ServerLifecycleService::new(config_rx.clone(), registry.clone(), cancellation.clone());
+    let service =
+        ServerLifecycleService::new(config_rx.clone(), registry.clone(), cancellation.clone());
     let handle = tokio::spawn(service.run());
 
     let running = wait_until(Duration::from_secs(240), || {
         registry.get_server_status(server_id).unwrap().as_deref() == Some("running")
     })
     .await;
-    assert!(running, "{image_id}: never became running\n{}", console_text(&registry, server_id));
+    assert!(
+        running,
+        "{image_id}: never became running\n{}",
+        console_text(&registry, server_id)
+    );
 
     let console = console_text(&registry, server_id);
     assert!(
         console.contains(&format!("ready-marker port={port} mem=512 ip=")),
         "{image_id}: {{{{VAR}}}} substitution or env is wrong\n{console}"
     );
-    assert!(console.contains("user=container"), "{image_id}: not running as the container user\n{console}");
-    assert!(console.contains("cwd=/home/container"), "{image_id}: wrong working directory\n{console}");
+    assert!(
+        console.contains("user=container"),
+        "{image_id}: not running as the container user\n{console}"
+    );
+    assert!(
+        console.contains("cwd=/home/container"),
+        "{image_id}: wrong working directory\n{console}"
+    );
     let ip = console
         .split("ip=")
         .nth(1)
         .and_then(|rest| rest.split_whitespace().next())
         .unwrap_or_default();
-    assert!(!ip.is_empty() && ip != "user=container", "{image_id}: INTERNAL_IP is empty\n{console}");
+    assert!(
+        !ip.is_empty() && ip != "user=container",
+        "{image_id}: INTERNAL_IP is empty\n{console}"
+    );
 
     // 2. Console input reaches the program.
     let server = registry.get_server(server_id).unwrap().unwrap();
-    send_command_to_server(&registry, &server, "ping").await.unwrap();
+    send_command_to_server(&registry, &server, "ping")
+        .await
+        .unwrap();
     assert!(
-        wait_until(Duration::from_secs(10), || console_text(&registry, server_id).contains("got:ping")).await,
+        wait_until(Duration::from_secs(10), || console_text(
+            &registry, server_id
+        )
+        .contains("got:ping"))
+        .await,
         "{image_id}: console command was not delivered\n{}",
         console_text(&registry, server_id)
     );
@@ -319,7 +341,8 @@ async fn depot_image_scenario(
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     let cancellation = CancellationToken::new();
-    let service = ServerLifecycleService::new(config_rx.clone(), registry.clone(), cancellation.clone());
+    let service =
+        ServerLifecycleService::new(config_rx.clone(), registry.clone(), cancellation.clone());
     let handle = tokio::spawn(service.run());
     tokio::time::sleep(Duration::from_secs(8)).await;
 
@@ -328,33 +351,59 @@ async fn depot_image_scenario(
         format!("{container_id} true"),
         "{image_id}: container was recreated by a daemon restart"
     );
-    send_command_to_server(&registry, &server, "after-restart").await.unwrap();
+    send_command_to_server(&registry, &server, "after-restart")
+        .await
+        .unwrap();
     assert!(
-        wait_until(Duration::from_secs(10), || console_text(&registry, server_id).contains("got:after-restart")).await,
+        wait_until(Duration::from_secs(10), || console_text(
+            &registry, server_id
+        )
+        .contains("got:after-restart"))
+        .await,
         "{image_id}: console is dead after a daemon restart"
     );
 
     // 4. Power restart through the websocket code path.
     let server = registry.get_server(server_id).unwrap().unwrap();
-    apply_power_signal(&registry, &server, PowerSignal::Restart).await.unwrap();
+    apply_power_signal(&registry, &server, PowerSignal::Restart)
+        .await
+        .unwrap();
     let restarted = wait_until(Duration::from_secs(240), || {
         registry.get_server_status(server_id).unwrap().as_deref() == Some("running")
-            && console_text(&registry, server_id).matches("ready-marker").count() >= 2
+            && console_text(&registry, server_id)
+                .matches("ready-marker")
+                .count()
+                >= 2
     })
     .await;
-    assert!(restarted, "{image_id}: restart did not come back\n{}", console_text(&registry, server_id));
+    assert!(
+        restarted,
+        "{image_id}: restart did not come back\n{}",
+        console_text(&registry, server_id)
+    );
 
     // 5. Graceful stop: the "stop" command ends the program.
     let server = registry.get_server(server_id).unwrap().unwrap();
-    apply_power_signal(&registry, &server, PowerSignal::Stop).await.unwrap();
+    apply_power_signal(&registry, &server, PowerSignal::Stop)
+        .await
+        .unwrap();
     let stopped = wait_until(Duration::from_secs(60), || {
         registry.get_server_status(server_id).unwrap().as_deref() == Some("offline")
     })
     .await;
-    assert!(stopped, "{image_id}: stop did not complete\n{}", console_text(&registry, server_id));
-    assert!(console_text(&registry, server_id).contains("got:stop"), "{image_id}: graceful stop command was not delivered");
     assert!(
-        docker_text(&["ps", "-aq", "--filter", &format!("name=^{name}$")]).await.is_empty(),
+        stopped,
+        "{image_id}: stop did not complete\n{}",
+        console_text(&registry, server_id)
+    );
+    assert!(
+        console_text(&registry, server_id).contains("got:stop"),
+        "{image_id}: graceful stop command was not delivered"
+    );
+    assert!(
+        docker_text(&["ps", "-aq", "--filter", &format!("name=^{name}$")])
+            .await
+            .is_empty(),
         "{image_id}: container still exists after stop"
     );
 
@@ -395,7 +444,8 @@ async fn depot_minecraft_paper_installs_boots_and_stops_under_skyportd() {
     }
 
     let install_script = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../depot/tests/e2e/minecraft-paper.install.sh"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../depot/tests/e2e/minecraft-paper.install.sh"),
     )
     .expect("the depot e2e install script");
 
@@ -471,7 +521,9 @@ async fn depot_minecraft_paper_installs_boots_and_stops_under_skyportd() {
 
     // Console command round trip against the real server.
     let server = registry.get_server(server_id).unwrap().unwrap();
-    send_command_to_server(&registry, &server, "list").await.unwrap();
+    send_command_to_server(&registry, &server, "list")
+        .await
+        .unwrap();
     assert!(
         wait_until(Duration::from_secs(30), || {
             console_text(&registry, server_id).contains("players online")
@@ -483,7 +535,9 @@ async fn depot_minecraft_paper_installs_boots_and_stops_under_skyportd() {
     );
 
     // Graceful stop through the configured stop command.
-    apply_power_signal(&registry, &server, PowerSignal::Stop).await.unwrap();
+    apply_power_signal(&registry, &server, PowerSignal::Stop)
+        .await
+        .unwrap();
     assert!(
         wait_until(Duration::from_secs(120), || {
             registry.get_server_status(server_id).unwrap().as_deref() == Some("offline")
@@ -503,35 +557,75 @@ async fn depot_minecraft_paper_installs_boots_and_stops_under_skyportd() {
 #[ignore = "requires docker and depot images"]
 async fn depot_os_alpine_runs_under_skyportd() {
     crate::test_support::use_real_docker();
-    depot_image_scenario("os-alpine", 0, "run.sh", SH_PROGRAM, "sh run.sh {{SERVER_PORT}}", None).await;
+    depot_image_scenario(
+        "os-alpine",
+        0,
+        "run.sh",
+        SH_PROGRAM,
+        "sh run.sh {{SERVER_PORT}}",
+        None,
+    )
+    .await;
 }
 
 #[tokio::test]
 #[ignore = "requires docker and depot images"]
 async fn depot_os_debian_runs_under_skyportd() {
     crate::test_support::use_real_docker();
-    depot_image_scenario("os-debian", 1, "run.sh", SH_PROGRAM, "bash run.sh {{SERVER_PORT}}", None).await;
+    depot_image_scenario(
+        "os-debian",
+        1,
+        "run.sh",
+        SH_PROGRAM,
+        "bash run.sh {{SERVER_PORT}}",
+        None,
+    )
+    .await;
 }
 
 #[tokio::test]
 #[ignore = "requires docker and depot images"]
 async fn depot_nodejs_runs_under_skyportd() {
     crate::test_support::use_real_docker();
-    depot_image_scenario("nodejs-22", 2, "run.js", NODE_PROGRAM, "node run.js {{SERVER_PORT}}", None).await;
+    depot_image_scenario(
+        "nodejs-22",
+        2,
+        "run.js",
+        NODE_PROGRAM,
+        "node run.js {{SERVER_PORT}}",
+        None,
+    )
+    .await;
 }
 
 #[tokio::test]
 #[ignore = "requires docker and depot images"]
 async fn depot_python_runs_under_skyportd() {
     crate::test_support::use_real_docker();
-    depot_image_scenario("python-3.12", 3, "run.py", PYTHON_PROGRAM, "python run.py {{SERVER_PORT}}", None).await;
+    depot_image_scenario(
+        "python-3.12",
+        3,
+        "run.py",
+        PYTHON_PROGRAM,
+        "python run.py {{SERVER_PORT}}",
+        None,
+    )
+    .await;
 }
 
 #[tokio::test]
 #[ignore = "requires docker and depot images"]
 async fn depot_go_runs_under_skyportd() {
     crate::test_support::use_real_docker();
-    depot_image_scenario("go-1.24", 4, "run.go", GO_PROGRAM, "go run run.go {{SERVER_PORT}}", None).await;
+    depot_image_scenario(
+        "go-1.24",
+        4,
+        "run.go",
+        GO_PROGRAM,
+        "go run run.go {{SERVER_PORT}}",
+        None,
+    )
+    .await;
 }
 
 #[tokio::test]

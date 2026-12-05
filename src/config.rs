@@ -77,7 +77,10 @@ impl DockerSection {
     pub fn memory_args(&self, memory_mib: u64) -> Vec<String> {
         vec![
             format!("--memory={memory_mib}m"),
-            format!("--memory-swap={}m", memory_mib.saturating_add(self.container_swap_mib)),
+            format!(
+                "--memory-swap={}m",
+                memory_mib.saturating_add(self.container_swap_mib)
+            ),
         ]
     }
 
@@ -117,8 +120,9 @@ impl DockerSection {
     }
     /// How long an install may run, `None` for no limit.
     pub fn install_timeout(&self) -> Option<std::time::Duration> {
-        (self.install_timeout_minutes > 0)
-            .then(|| std::time::Duration::from_secs(self.install_timeout_minutes.saturating_mul(60)))
+        (self.install_timeout_minutes > 0).then(|| {
+            std::time::Duration::from_secs(self.install_timeout_minutes.saturating_mul(60))
+        })
     }
 
     /// `docker run` flags that bound the size of a container's logs.
@@ -140,7 +144,10 @@ impl DockerSection {
             }
 
             if self.container_log_max_file > 0 {
-                args.push(format!("--log-opt=max-file={}", self.container_log_max_file));
+                args.push(format!(
+                    "--log-opt=max-file={}",
+                    self.container_log_max_file
+                ));
             }
         }
 
@@ -386,8 +393,7 @@ fn write_private_file_atomically(path: &Path, contents: &[u8]) -> Result<()> {
         file.write_all(contents)
             .and_then(|()| file.sync_all())
             .with_context(|| format!("failed to write {}", temp_path.display()))?;
-        fs::rename(&temp_path, path)
-            .with_context(|| format!("failed to write {}", path.display()))
+        fs::rename(&temp_path, path).with_context(|| format!("failed to write {}", path.display()))
     })();
 
     if result.is_err() {
@@ -591,9 +597,9 @@ pub fn project_root() -> Result<PathBuf> {
 
     #[cfg(not(test))]
     {
-        let current_dir =
-            std::env::current_dir().context("failed to resolve current directory")?;
-        let current_exe = std::env::current_exe().context("failed to resolve current executable")?;
+        let current_dir = std::env::current_dir().context("failed to resolve current directory")?;
+        let current_exe =
+            std::env::current_exe().context("failed to resolve current executable")?;
 
         Ok(locate_project_root(&current_dir, &current_exe))
     }
@@ -672,7 +678,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config/local.toml");
         let mut table = toml::Table::new();
-        table.insert("secret".to_string(), toml::Value::String("value".to_string()));
+        table.insert(
+            "secret".to_string(),
+            toml::Value::String("value".to_string()),
+        );
 
         // An existing world-readable file is replaced, not rewritten in place.
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -683,9 +692,16 @@ mod tests {
 
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
-        assert!(std::fs::read_to_string(&path).unwrap().contains("secret = \"value\""));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("secret = \"value\"")
+        );
         // No temporary file is left behind.
-        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1
+        );
     }
 
     #[cfg(unix)]
@@ -701,7 +717,10 @@ mod tests {
         std::fs::write(&path, "x").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(super::restrict_to_owner(&path).unwrap(), Some(0o644));
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
 
         // Already private: untouched.
         assert_eq!(super::restrict_to_owner(&path).unwrap(), None);
@@ -717,7 +736,10 @@ mod tests {
         let elsewhere = temp.path().join("elsewhere");
 
         // The working directory wins when it has the default config.
-        assert_eq!(locate_project_root(&with_config, &elsewhere.join("bin")), with_config);
+        assert_eq!(
+            locate_project_root(&with_config, &elsewhere.join("bin")),
+            with_config
+        );
         // Otherwise the closest ancestor of the executable that has it.
         assert_eq!(locate_project_root(&elsewhere, &exe), with_config);
         // Otherwise the working directory, without a trailing `src`.
@@ -729,7 +751,10 @@ mod tests {
             locate_project_root(&elsewhere, &elsewhere.join("bin/skyportd")),
             elsewhere
         );
-        assert_eq!(normalize_root(Path::new("/srv/skyportd/src")), Path::new("/srv/skyportd"));
+        assert_eq!(
+            normalize_root(Path::new("/srv/skyportd/src")),
+            Path::new("/srv/skyportd")
+        );
         assert_eq!(normalize_root(Path::new("/")), Path::new("/"));
     }
 
@@ -772,22 +797,39 @@ mod tests {
             .unwrap();
         let loaded = DaemonConfig::load().unwrap();
         assert_eq!(loaded.panel.url, "https://panel.example.com");
-        assert_eq!(loaded.panel.configuration_token.as_deref(), Some("bootstrap-token"));
+        assert_eq!(
+            loaded.panel.configuration_token.as_deref(),
+            Some("bootstrap-token")
+        );
         assert_eq!(
             std::fs::metadata(&local_path).unwrap().permissions().mode() & 0o777,
             0o600
         );
 
         config
-            .persist_configuration(7, "secret", "callback", "11111111-2222-3333-4444-555555555555")
+            .persist_configuration(
+                7,
+                "secret",
+                "callback",
+                "11111111-2222-3333-4444-555555555555",
+            )
             .unwrap();
         config.persist_node_configuration(&sample_node()).unwrap();
-        config.persist_node_tls_paths("/tls/cert.pem", "/tls/key.pem").unwrap();
+        config
+            .persist_node_tls_paths("/tls/cert.pem", "/tls/key.pem")
+            .unwrap();
         let loaded = DaemonConfig::load().unwrap();
         assert_eq!(loaded.panel.node_id, Some(7));
         assert_eq!(loaded.panel.daemon_secret.as_deref(), Some("secret"));
-        assert_eq!(loaded.panel.daemon_callback_token.as_deref(), Some("callback"));
-        assert_eq!(loaded.panel.configuration_token.as_deref(), Some(""), "the default applies again");
+        assert_eq!(
+            loaded.panel.daemon_callback_token.as_deref(),
+            Some("callback")
+        );
+        assert_eq!(
+            loaded.panel.configuration_token.as_deref(),
+            Some(""),
+            "the default applies again"
+        );
         assert_eq!(loaded.daemon.uuid, "11111111-2222-3333-4444-555555555555");
         let node = loaded.node.unwrap();
         assert_eq!(node.fqdn, "node.example.com");
@@ -804,7 +846,10 @@ mod tests {
         assert_eq!(loaded.panel.node_id, None);
         assert_eq!(loaded.panel.daemon_secret, None);
         assert_eq!(loaded.panel.daemon_callback_token, None);
-        assert_eq!(loaded.panel.url, "https://panel.example.com", "other settings are kept");
+        assert_eq!(
+            loaded.panel.url, "https://panel.example.com",
+            "other settings are kept"
+        );
         assert!(loaded.node.is_some());
 
         // A world-readable config left by an older version is tightened.
@@ -825,7 +870,10 @@ mod tests {
         let local_path = local_config_path().unwrap();
         std::fs::write(&local_path, "this is [not toml").unwrap();
         let config = DaemonConfig::load().unwrap_err();
-        assert!(format!("{config:#}").contains("failed to build config"), "{config:#}");
+        assert!(
+            format!("{config:#}").contains("failed to build config"),
+            "{config:#}"
+        );
 
         let error = load_local_table(&local_path).unwrap_err().to_string();
         assert!(error.contains("failed to parse"), "{error}");
@@ -843,7 +891,10 @@ mod tests {
         // Missing values make the config unusable.
         std::fs::write(&local_path, "[logging]\nformat = \"xml\"\n").unwrap();
         let error = DaemonConfig::load().unwrap_err();
-        assert!(format!("{error:#}").contains("failed to deserialize"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("failed to deserialize"),
+            "{error:#}"
+        );
         std::fs::remove_file(&local_path).unwrap();
     }
 
@@ -892,14 +943,23 @@ mod tests {
     fn safe_join_relative_rejects_empty_paths_and_skips_dots() {
         let base = Path::new("/tmp/skyportd-test");
         assert!(safe_join_relative(base, "  ").is_err());
-        assert_eq!(safe_join_relative(base, "./a/./b").unwrap(), base.join("a/b"));
+        assert_eq!(
+            safe_join_relative(base, "./a/./b").unwrap(),
+            base.join("a/b")
+        );
     }
 
     #[test]
     fn container_limits_come_from_the_docker_section() {
         let docker = DockerSection::default();
-        assert_eq!(docker.memory_args(1024), vec!["--memory=1024m", "--memory-swap=1024m"]);
-        assert_eq!(docker.tmpfs_args(), vec!["--tmpfs", "/tmp:rw,exec,nosuid,size=100m"]);
+        assert_eq!(
+            docker.memory_args(1024),
+            vec!["--memory=1024m", "--memory-swap=1024m"]
+        );
+        assert_eq!(
+            docker.tmpfs_args(),
+            vec!["--tmpfs", "/tmp:rw,exec,nosuid,size=100m"]
+        );
         assert_eq!(docker.pids_limit_arg(), "--pids-limit=4096");
 
         let tuned = DockerSection {
@@ -936,7 +996,10 @@ mod tests {
             install_timeout_minutes: 0,
             ..DockerSection::default()
         };
-        assert_eq!(local.container_log_args(), vec!["--log-driver=local".to_string()]);
+        assert_eq!(
+            local.container_log_args(),
+            vec!["--log-driver=local".to_string()]
+        );
 
         let sized = DockerSection {
             container_log_max_file: 1,
@@ -1013,7 +1076,10 @@ mod tests {
             container_log_driver: "journald".to_string(),
             ..DockerSection::default()
         };
-        assert_eq!(journald.container_log_args(), vec!["--log-driver=journald".to_string()]);
+        assert_eq!(
+            journald.container_log_args(),
+            vec!["--log-driver=journald".to_string()]
+        );
 
         let docker_default = DockerSection {
             container_log_driver: String::new(),

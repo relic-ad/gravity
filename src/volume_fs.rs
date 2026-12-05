@@ -161,7 +161,11 @@ impl Dir {
             if create {
                 directory.mkdir_c(name, 0o755, true)?;
             }
-            directory = Dir(open_at(&directory.0, name, libc::O_RDONLY | libc::O_DIRECTORY)?);
+            directory = Dir(open_at(
+                &directory.0,
+                name,
+                libc::O_RDONLY | libc::O_DIRECTORY,
+            )?);
         }
 
         Ok(directory)
@@ -194,7 +198,11 @@ impl Dir {
     /// Opens the child directory `name`, refusing a symlink.
     pub fn open_dir(&self, name: &OsStr) -> io::Result<Dir> {
         let name = entry_name(name)?;
-        Ok(Dir(open_at(&self.0, &name, libc::O_RDONLY | libc::O_DIRECTORY)?))
+        Ok(Dir(open_at(
+            &self.0,
+            &name,
+            libc::O_RDONLY | libc::O_DIRECTORY,
+        )?))
     }
 
     /// `lstat` of the child `name`.
@@ -337,7 +345,11 @@ impl Dir {
                     target.as_ptr(),
                 )
             };
-            return if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) };
+            return if rc == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            };
         }
 
         rename_noreplace(&self.0, &from, &to.0, &target)
@@ -427,12 +439,7 @@ impl Dir {
 
     /// Moves `name` to `to_name` inside `to`, falling back to a symlink-safe
     /// recursive copy + remove when `rename` returns `EXDEV` (cross-device move).
-    pub fn move_entry_exdev_safe(
-        &self,
-        name: &OsStr,
-        to: &Dir,
-        to_name: &OsStr,
-    ) -> io::Result<()> {
+    pub fn move_entry_exdev_safe(&self, name: &OsStr, to: &Dir, to_name: &OsStr) -> io::Result<()> {
         match self.rename(name, to, to_name, false) {
             Ok(()) => Ok(()),
             Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
@@ -814,7 +821,12 @@ pub fn set_fd_mode(fd: &impl AsRawFd, mode: u32) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn rename_noreplace(from_dir: &OwnedFd, from: &CStr, to_dir: &OwnedFd, to: &CStr) -> io::Result<()> {
+fn rename_noreplace(
+    from_dir: &OwnedFd,
+    from: &CStr,
+    to_dir: &OwnedFd,
+    to: &CStr,
+) -> io::Result<()> {
     // SAFETY: both descriptors are open and both names are NUL terminated.
     let rc = unsafe {
         libc::syscall(
@@ -841,7 +853,12 @@ fn rename_noreplace(from_dir: &OwnedFd, from: &CStr, to_dir: &OwnedFd, to: &CStr
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-fn rename_noreplace(from_dir: &OwnedFd, from: &CStr, to_dir: &OwnedFd, to: &CStr) -> io::Result<()> {
+fn rename_noreplace(
+    from_dir: &OwnedFd,
+    from: &CStr,
+    to_dir: &OwnedFd,
+    to: &CStr,
+) -> io::Result<()> {
     // SAFETY: both descriptors are open and both names are NUL terminated.
     let rc = unsafe {
         libc::renameatx_np(
@@ -860,7 +877,12 @@ fn rename_noreplace(from_dir: &OwnedFd, from: &CStr, to_dir: &OwnedFd, to: &CStr
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
-fn rename_noreplace(from_dir: &OwnedFd, from: &CStr, to_dir: &OwnedFd, to: &CStr) -> io::Result<()> {
+fn rename_noreplace(
+    from_dir: &OwnedFd,
+    from: &CStr,
+    to_dir: &OwnedFd,
+    to: &CStr,
+) -> io::Result<()> {
     rename_noreplace_fallback(from_dir, from, to_dir, to)
 }
 
@@ -876,14 +898,24 @@ fn rename_noreplace_fallback(
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: the descriptor is open, `to` is NUL terminated, and `stat` is valid.
     let exists = unsafe {
-        libc::fstatat(to_dir.as_raw_fd(), to.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW)
+        libc::fstatat(
+            to_dir.as_raw_fd(),
+            to.as_ptr(),
+            &mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
     } == 0;
     if exists {
         return Err(io::Error::from(io::ErrorKind::AlreadyExists));
     }
     // SAFETY: both descriptors are open and both names are NUL terminated.
     let rc = unsafe {
-        libc::renameat(from_dir.as_raw_fd(), from.as_ptr(), to_dir.as_raw_fd(), to.as_ptr())
+        libc::renameat(
+            from_dir.as_raw_fd(),
+            from.as_ptr(),
+            to_dir.as_raw_fd(),
+            to.as_ptr(),
+        )
     };
     if rc == 0 {
         Ok(())
@@ -1133,13 +1165,24 @@ fn adopt_parent_owner(parent: &impl AsRawFd, name: &CStr) {
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `parent` is open, `name` is NUL terminated and `stat` is valid.
     let found = unsafe {
-        libc::fstatat(parent.as_raw_fd(), name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW)
+        libc::fstatat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            &mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
     } == 0;
     // SAFETY: geteuid has no preconditions.
     if found && stat.st_uid == unsafe { libc::geteuid() } {
         // SAFETY: as above; the link itself is changed, never its target.
         unsafe {
-            libc::fchownat(parent.as_raw_fd(), name.as_ptr(), uid, gid, libc::AT_SYMLINK_NOFOLLOW);
+            libc::fchownat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                uid,
+                gid,
+                libc::AT_SYMLINK_NOFOLLOW,
+            );
         }
     }
 }
@@ -1421,7 +1464,11 @@ mod tests {
 
         symlink(&target, volume.path().join("direct_link")).unwrap();
         symlink(outside.path(), volume.path().join("dir_link")).unwrap();
-        symlink(outside.path().join("missing"), volume.path().join("dangling_link")).unwrap();
+        symlink(
+            outside.path().join("missing"),
+            volume.path().join("dangling_link"),
+        )
+        .unwrap();
 
         let attrs = AttributeUpdates {
             permissions: Some(0o777),
@@ -1457,10 +1504,26 @@ mod tests {
 
         std::fs::create_dir_all(src_dir.path().join("sub")).unwrap();
         std::fs::write(src_dir.path().join("sub/file.txt"), "hello").unwrap();
-        symlink(outside.path().join("secret"), src_dir.path().join("sub/ext_link")).unwrap();
-        symlink(outside.path().join("nested_dir"), src_dir.path().join("sub/dir_link")).unwrap();
-        symlink(Path::new("../dangling"), src_dir.path().join("sub/dangling_link")).unwrap();
-        symlink(Path::new("../../outside/secret"), src_dir.path().join("sub/rel_link")).unwrap();
+        symlink(
+            outside.path().join("secret"),
+            src_dir.path().join("sub/ext_link"),
+        )
+        .unwrap();
+        symlink(
+            outside.path().join("nested_dir"),
+            src_dir.path().join("sub/dir_link"),
+        )
+        .unwrap();
+        symlink(
+            Path::new("../dangling"),
+            src_dir.path().join("sub/dangling_link"),
+        )
+        .unwrap();
+        symlink(
+            Path::new("../../outside/secret"),
+            src_dir.path().join("sub/rel_link"),
+        )
+        .unwrap();
 
         let src_root = Dir::open(src_dir.path()).unwrap();
         let src_sub = src_root.open_dir(OsStr::new("sub")).unwrap();
@@ -1537,26 +1600,45 @@ mod tests {
         // traversal links, as a container could plant them.
         symlink(outside.path().join("secret"), volume.join("secret-link")).unwrap();
         symlink(outside.path().join("plugins"), volume.join("plugins")).unwrap();
-        symlink(Path::new("../nonexistent-target"), volume.join("dangling-link")).unwrap();
+        symlink(
+            Path::new("../nonexistent-target"),
+            volume.join("dangling-link"),
+        )
+        .unwrap();
         symlink(Path::new("../../etc"), volume.join("world/etc-link")).unwrap();
         symlink(Path::new("../../.."), volume.join("world/region/up-link")).unwrap();
 
-        let trashed = trash_volume(&volume).unwrap().expect("volume should be trashed");
+        let trashed = trash_volume(&volume)
+            .unwrap()
+            .expect("volume should be trashed");
         assert!(!volume.exists(), "the volume path must be free immediately");
         assert_eq!(
-            std::fs::read_dir(volumes.join(TRASH_DIR_NAME)).unwrap().count(),
+            std::fs::read_dir(volumes.join(TRASH_DIR_NAME))
+                .unwrap()
+                .count(),
             1
         );
 
         trashed.purge().unwrap();
 
-        assert_eq!(std::fs::read_dir(volumes.join(TRASH_DIR_NAME)).unwrap().count(), 0);
-        assert_eq!(std::fs::read_to_string(outside.path().join("secret")).unwrap(), "host-data");
+        assert_eq!(
+            std::fs::read_dir(volumes.join(TRASH_DIR_NAME))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("secret")).unwrap(),
+            "host-data"
+        );
         assert_eq!(
             std::fs::read_to_string(outside.path().join("plugins/host.jar")).unwrap(),
             "jar"
         );
-        assert_eq!(std::fs::read_to_string(root.path().join("etc/passwd")).unwrap(), "root:x");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("etc/passwd")).unwrap(),
+            "root:x"
+        );
     }
 
     #[test]
@@ -1569,10 +1651,17 @@ mod tests {
         std::fs::create_dir_all(&volumes).unwrap();
         symlink(outside.path(), volumes.join("8")).unwrap();
 
-        trash_volume(&volumes.join("8")).unwrap().unwrap().purge().unwrap();
+        trash_volume(&volumes.join("8"))
+            .unwrap()
+            .unwrap()
+            .purge()
+            .unwrap();
 
         assert!(std::fs::symlink_metadata(volumes.join("8")).is_err());
-        assert_eq!(std::fs::read_to_string(outside.path().join("keep")).unwrap(), "keep");
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("keep")).unwrap(),
+            "keep"
+        );
     }
 
     #[test]
@@ -1585,10 +1674,20 @@ mod tests {
         std::fs::write(volumes.join("9/logs/latest.log"), "log").unwrap();
         // Simulate a crash between the rename and the purge.
         drop(trash_volume(&volumes.join("9")).unwrap().unwrap());
-        assert_eq!(std::fs::read_dir(volumes.join(TRASH_DIR_NAME)).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read_dir(volumes.join(TRASH_DIR_NAME))
+                .unwrap()
+                .count(),
+            1
+        );
 
         empty_private_daemon_dir(&volumes, TRASH_DIR_NAME).unwrap();
-        assert_eq!(std::fs::read_dir(volumes.join(TRASH_DIR_NAME)).unwrap().count(), 0);
+        assert_eq!(
+            std::fs::read_dir(volumes.join(TRASH_DIR_NAME))
+                .unwrap()
+                .count(),
+            0
+        );
     }
 
     #[test]
@@ -1600,7 +1699,10 @@ mod tests {
         symlink(outside.path(), volumes.join(TRASH_DIR_NAME)).unwrap();
 
         assert!(trash_volume(&volumes.join("10")).is_err());
-        assert!(volumes.join("10").is_dir(), "nothing is moved when the trash is unsafe");
+        assert!(
+            volumes.join("10").is_dir(),
+            "nothing is moved when the trash is unsafe"
+        );
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 
@@ -1617,15 +1719,26 @@ mod tests {
         let name = retire_volume(&volumes.join("1")).unwrap().unwrap();
         assert!(!volumes.join("1").exists());
         let retired = volumes.join(RETIRED_DIR_NAME).join(&name);
-        assert_eq!(std::fs::read_to_string(retired.join("world/level.dat")).unwrap(), "old");
+        assert_eq!(
+            std::fs::read_to_string(retired.join("world/level.dat")).unwrap(),
+            "old"
+        );
 
         // A planted symlink is moved itself; its target is left alone.
         symlink(outside.path(), volumes.join("2")).unwrap();
         let name = retire_volume(&volumes.join("2")).unwrap().unwrap();
         assert!(std::fs::symlink_metadata(volumes.join("2")).is_err());
         let moved = volumes.join(RETIRED_DIR_NAME).join(&name);
-        assert!(std::fs::symlink_metadata(&moved).unwrap().file_type().is_symlink());
-        assert_eq!(std::fs::read_to_string(outside.path().join("keep")).unwrap(), "keep");
+        assert!(
+            std::fs::symlink_metadata(&moved)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("keep")).unwrap(),
+            "keep"
+        );
 
         // A symlinked retired directory is refused and nothing moves.
         let other = tempdir().unwrap();
@@ -1658,7 +1771,11 @@ mod tests {
         )
         .unwrap();
         symlink(Path::new("../outside"), src_base.join("payload/rel_link")).unwrap();
-        symlink(Path::new("no_such_target"), src_base.join("payload/dangling_link")).unwrap();
+        symlink(
+            Path::new("no_such_target"),
+            src_base.join("payload/dangling_link"),
+        )
+        .unwrap();
         symlink(outside.path(), src_base.join("payload/ext_dir_link")).unwrap();
 
         // Single file and symlink moves as well as nested directory move.
@@ -1679,7 +1796,12 @@ mod tests {
             .unwrap();
 
         assert!(src_dir.try_stat(OsStr::new("payload")).unwrap().is_none());
-        assert!(src_dir.try_stat(OsStr::new("single.txt")).unwrap().is_none());
+        assert!(
+            src_dir
+                .try_stat(OsStr::new("single.txt"))
+                .unwrap()
+                .is_none()
+        );
         assert!(src_dir.try_stat(OsStr::new("solo_link")).unwrap().is_none());
 
         assert_eq!(
@@ -1696,7 +1818,9 @@ mod tests {
         );
         assert!(dst_base.join("moved/empty_dir").is_dir());
         assert_eq!(
-            std::fs::read_dir(dst_base.join("moved/empty_dir")).unwrap().count(),
+            std::fs::read_dir(dst_base.join("moved/empty_dir"))
+                .unwrap()
+                .count(),
             0
         );
         assert_eq!(
@@ -1719,7 +1843,10 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
-        assert_eq!(std::fs::read_to_string(dst_base.join("single.txt")).unwrap(), "solo");
+        assert_eq!(
+            std::fs::read_to_string(dst_base.join("single.txt")).unwrap(),
+            "solo"
+        );
         assert_eq!(
             std::fs::read_link(dst_base.join("solo_link")).unwrap(),
             Path::new("target-a")
@@ -1756,8 +1883,11 @@ mod tests {
         symlink(Path::new("../nowhere"), tree.join("nested/dangling")).unwrap();
         symlink(Path::new("secret.key"), tree.join("nested/rel")).unwrap();
 
-        std::fs::set_permissions(tree.join("nested/exec.sh"), std::fs::Permissions::from_mode(0o755))
-            .unwrap();
+        std::fs::set_permissions(
+            tree.join("nested/exec.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
         std::fs::set_permissions(
             tree.join("nested/secret.key"),
             std::fs::Permissions::from_mode(0o600),
@@ -1780,7 +1910,11 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            std::fs::metadata(dst_dir.path().join("tree")).unwrap().permissions().mode() & 0o777,
+            std::fs::metadata(dst_dir.path().join("tree"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o710
         );
         assert_eq!(
@@ -1848,7 +1982,12 @@ mod tests {
             cursor = cursor.open_dir(OsStr::new("d")).unwrap();
         }
         let err = deep_src_root
-            .copy_tree_preserving_symlinks(OsStr::new("deep"), &deep_dst_root, OsStr::new("deep"), 0)
+            .copy_tree_preserving_symlinks(
+                OsStr::new("deep"),
+                &deep_dst_root,
+                OsStr::new("deep"),
+                0,
+            )
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("too deep"));

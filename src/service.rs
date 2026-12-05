@@ -244,11 +244,12 @@ impl HeartbeatService {
                 continue;
             }
 
-            info!(server_id, "server exists on panel but not locally, fetching");
-
-            let url = format!(
-                "{base_url}/api/daemon/servers/{server_id}/sync"
+            info!(
+                server_id,
+                "server exists on panel but not locally, fetching"
             );
+
+            let url = format!("{base_url}/api/daemon/servers/{server_id}/sync");
 
             let protocol_version = PROTOCOL_VERSION.to_string();
             let result = client
@@ -266,9 +267,11 @@ impl HeartbeatService {
             match result {
                 Ok(response) if response.status().is_success() => {
                     let stored = match response.json::<serde_json::Value>().await {
-                        Ok(payload) => {
-                            crate::api::adopt_server_from_panel(&self.server_registry, node_id, payload)
-                        }
+                        Ok(payload) => crate::api::adopt_server_from_panel(
+                            &self.server_registry,
+                            node_id,
+                            payload,
+                        ),
                         Err(error) => Err(error.into()),
                     };
                     match stored {

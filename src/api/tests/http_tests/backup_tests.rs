@@ -57,7 +57,11 @@ async fn backups_round_trip_through_create_download_restore_and_delete() {
     let archive = backup_file(server.id, uuid);
     let size = std::fs::metadata(&archive).unwrap().len();
     assert!(size > 0);
-    assert!(console_contains(&api.registry, server.id, "Creating backup 'nightly'..."));
+    assert!(console_contains(
+        &api.registry,
+        server.id,
+        "Creating backup 'nightly'..."
+    ));
     assert!(console_contains(
         &api.registry,
         server.id,
@@ -109,7 +113,11 @@ async fn backups_round_trip_through_create_download_restore_and_delete() {
         "level"
     );
     assert!(!volume.join("intruder.txt").exists());
-    assert!(console_contains(&api.registry, server.id, "Restoring backup 'nightly'..."));
+    assert!(console_contains(
+        &api.registry,
+        server.id,
+        "Restoring backup 'nightly'..."
+    ));
     assert!(console_contains(
         &api.registry,
         server.id,
@@ -124,7 +132,10 @@ async fn backups_round_trip_through_create_download_restore_and_delete() {
     assert_eq!(deleted, (HttpStatus::OK, json!({"ok": true})));
     assert!(!archive.exists());
     // Deleting again is not an error.
-    assert_eq!(backup(&api, server.id, "delete", uuid).await.0, HttpStatus::OK);
+    assert_eq!(
+        backup(&api, server.id, "delete", uuid).await.0,
+        HttpStatus::OK
+    );
 
     let missing = api.get(&download_path(server.id, uuid), "").await;
     assert_message(&missing, HttpStatus::NOT_FOUND, "Backup file not found.");
@@ -135,16 +146,37 @@ async fn backup_requests_are_validated() {
     let api = Api::start().await;
     let (server, _volume) = api.add_server(100_202);
 
-    for uuid in ["../../etc/passwd", "6f1c1f0e-0000-4000-8000-00000000020", "not-a-uuid"] {
+    for uuid in [
+        "../../etc/passwd",
+        "6f1c1f0e-0000-4000-8000-00000000020",
+        "not-a-uuid",
+    ] {
         let result = backup(&api, server.id, "restore", uuid).await;
-        assert_message(&result, HttpStatus::UNPROCESSABLE_ENTITY, "not a valid UUID");
+        assert_message(
+            &result,
+            HttpStatus::UNPROCESSABLE_ENTITY,
+            "not a valid UUID",
+        );
     }
-    let result = api.get(&download_path(server.id, "zzzzzzzz-0000-4000-8000-000000000202"), "").await;
-    assert_message(&result, HttpStatus::UNPROCESSABLE_ENTITY, "not a valid UUID");
+    let result = api
+        .get(
+            &download_path(server.id, "zzzzzzzz-0000-4000-8000-000000000202"),
+            "",
+        )
+        .await;
+    assert_message(
+        &result,
+        HttpStatus::UNPROCESSABLE_ENTITY,
+        "not a valid UUID",
+    );
 
     let uuid = "6f1c1f0e-0000-4000-8000-000000000202";
     let unknown = backup(&api, server.id, "explode", uuid).await;
-    assert_message(&unknown, HttpStatus::UNPROCESSABLE_ENTITY, "Unknown backup action: explode");
+    assert_message(
+        &unknown,
+        HttpStatus::UNPROCESSABLE_ENTITY,
+        "Unknown backup action: explode",
+    );
 
     let missing_server = backup(&api, 100_299, "create", uuid).await;
     assert_message(&missing_server, HttpStatus::NOT_FOUND, "Server not found.");
@@ -156,7 +188,11 @@ async fn backup_requests_are_validated() {
     );
 
     let missing_backup = backup(&api, server.id, "restore", uuid).await;
-    assert_message(&missing_backup, HttpStatus::NOT_FOUND, "Backup file not found on this node.");
+    assert_message(
+        &missing_backup,
+        HttpStatus::NOT_FOUND,
+        "Backup file not found on this node.",
+    );
 
     let unauthorized = respond(
         api.client
@@ -183,7 +219,11 @@ async fn backups_of_a_missing_volume_fail_and_are_reported() {
 
     let result = backup(&api, server.id, "create", uuid).await;
 
-    assert_message(&result, HttpStatus::INTERNAL_SERVER_ERROR, "Backup creation failed: ");
+    assert_message(
+        &result,
+        HttpStatus::INTERNAL_SERVER_ERROR,
+        "Backup creation failed: ",
+    );
     let reports = runtime_reports(&api, server.id);
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0]["backup_status"], "failed");
@@ -203,8 +243,15 @@ async fn corrupt_backups_fail_to_restore_without_touching_the_volume() {
 
     let result = backup(&api, server.id, "restore", uuid).await;
 
-    assert_message(&result, HttpStatus::INTERNAL_SERVER_ERROR, "Restore failed: ");
-    assert_eq!(std::fs::read_to_string(volume.join("keep.txt")).unwrap(), "keep");
+    assert_message(
+        &result,
+        HttpStatus::INTERNAL_SERVER_ERROR,
+        "Restore failed: ",
+    );
+    assert_eq!(
+        std::fs::read_to_string(volume.join("keep.txt")).unwrap(),
+        "keep"
+    );
     let reports = runtime_reports(&api, server.id);
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0]["backup_status"], "failed");
@@ -224,7 +271,10 @@ async fn backups_larger_than_the_disk_limit_are_not_restored() {
     let (server, volume) = api.add(server);
     std::fs::write(volume.join("big.bin"), vec![0_u8; 2 * 1024 * 1024]).unwrap();
     let uuid = "6f1c1f0e-0000-4000-8000-000000000205";
-    assert_eq!(backup(&api, server.id, "create", uuid).await.0, HttpStatus::OK);
+    assert_eq!(
+        backup(&api, server.id, "create", uuid).await.0,
+        HttpStatus::OK
+    );
     std::fs::remove_file(volume.join("big.bin")).unwrap();
     std::fs::write(volume.join("small.txt"), "small").unwrap();
 
@@ -251,22 +301,37 @@ async fn legacy_unscoped_backups_are_still_found() {
     let (server, volume) = api.add_server(100_206);
     std::fs::write(volume.join("legacy.txt"), "legacy").unwrap();
     let uuid = "6f1c1f0e-0000-4000-8000-000000000206";
-    assert_eq!(backup(&api, server.id, "create", uuid).await.0, HttpStatus::OK);
+    assert_eq!(
+        backup(&api, server.id, "create", uuid).await.0,
+        HttpStatus::OK
+    );
     let legacy = support::root().join(BACKUPS).join(format!("{uuid}.tar.gz"));
     std::fs::rename(backup_file(server.id, uuid), &legacy).unwrap();
     std::fs::remove_file(volume.join("legacy.txt")).unwrap();
 
     let download = api
-        .request(Method::GET, &Api::with_query(&download_path(server.id, uuid), ""))
+        .request(
+            Method::GET,
+            &Api::with_query(&download_path(server.id, uuid), ""),
+        )
         .send()
         .await
         .unwrap();
     assert_eq!(download.status(), HttpStatus::OK);
 
-    assert_eq!(backup(&api, server.id, "restore", uuid).await.0, HttpStatus::OK);
-    assert_eq!(std::fs::read_to_string(volume.join("legacy.txt")).unwrap(), "legacy");
+    assert_eq!(
+        backup(&api, server.id, "restore", uuid).await.0,
+        HttpStatus::OK
+    );
+    assert_eq!(
+        std::fs::read_to_string(volume.join("legacy.txt")).unwrap(),
+        "legacy"
+    );
 
-    assert_eq!(backup(&api, server.id, "delete", uuid).await.0, HttpStatus::OK);
+    assert_eq!(
+        backup(&api, server.id, "delete", uuid).await.0,
+        HttpStatus::OK
+    );
     assert!(!legacy.exists());
 }
 

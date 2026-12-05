@@ -78,7 +78,9 @@ impl ConsoleBuffer {
 
     /// Token bucket: returns whether one more line may be accepted at `now`.
     fn admit(&mut self, now: Instant) -> bool {
-        let elapsed = now.saturating_duration_since(self.refilled_at).as_secs_f64();
+        let elapsed = now
+            .saturating_duration_since(self.refilled_at)
+            .as_secs_f64();
 
         self.refilled_at = now;
         self.tokens =
@@ -206,7 +208,11 @@ fn format_utc_timestamp(time: SystemTime) -> String {
     let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
     let month_index = (5 * day_of_year + 2) / 153;
     let day = day_of_year - (153 * month_index + 2) / 5 + 1;
-    let month = if month_index < 10 { month_index + 3 } else { month_index - 9 };
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
     let year = year_of_era + era * 400 + i64::from(month <= 2);
 
     format!(
@@ -775,8 +781,8 @@ impl ServerRegistry {
     /// cargo definition of each one.
     pub fn list_server_statuses_for_node(&self, node_id: u64) -> Result<Vec<(u64, String)>> {
         let connection = self.open()?;
-        let mut statement =
-            connection.prepare("SELECT id, status FROM servers WHERE node_id = ?1 ORDER BY id ASC")?;
+        let mut statement = connection
+            .prepare("SELECT id, status FROM servers WHERE node_id = ?1 ORDER BY id ASC")?;
         let rows = statement.query_map(params![node_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
         let mut servers = Vec::new();
 
@@ -865,7 +871,10 @@ impl ServerRegistry {
             ("mounts_json", "TEXT NOT NULL DEFAULT '[]'"),
         ] {
             if !existing_columns.iter().any(|existing| existing == column) {
-                connection.execute(&format!("ALTER TABLE servers ADD COLUMN {column} {definition}"), [])?;
+                connection.execute(
+                    &format!("ALTER TABLE servers ADD COLUMN {column} {definition}"),
+                    [],
+                )?;
             }
         }
 
@@ -971,7 +980,11 @@ impl ServerRegistry {
             .query_row(
                 "SELECT status FROM servers WHERE id = ?1",
                 params![server_id],
-                |row| Ok(ServerRuntime { status: row.get(0)? }),
+                |row| {
+                    Ok(ServerRuntime {
+                        status: row.get(0)?,
+                    })
+                },
             )
             .optional()
             .context("failed to load server runtime state")
@@ -1180,8 +1193,18 @@ mod tests {
             ["line 7", "line 8", "line 9", "line 10"]
         );
         assert_eq!(registry.console_messages_since(7, 6, 2).unwrap().len(), 2);
-        assert!(registry.console_messages_since(7, 10, 100).unwrap().is_empty());
-        assert!(registry.console_messages_since(999, 0, 100).unwrap().is_empty());
+        assert!(
+            registry
+                .console_messages_since(7, 10, 100)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            registry
+                .console_messages_since(999, 0, 100)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1192,7 +1215,10 @@ mod tests {
         registry.append_console_message(2, "stdout", "two").unwrap();
 
         assert_eq!(registry.recent_console_messages(1, 10).unwrap().len(), 1);
-        assert_eq!(registry.recent_console_messages(2, 10).unwrap()[0].message, "two");
+        assert_eq!(
+            registry.recent_console_messages(2, 10).unwrap()[0].message,
+            "two"
+        );
     }
 
     #[test]
@@ -1213,7 +1239,9 @@ mod tests {
         let (_directory, registry) = test_registry();
         let mut receiver = registry.subscribe_console(3);
 
-        registry.append_console_message(3, "stdout", "hello").unwrap();
+        registry
+            .append_console_message(3, "stdout", "hello")
+            .unwrap();
 
         let message = receiver.recv().await.unwrap();
 
@@ -1265,7 +1293,11 @@ mod tests {
 
         let recent = registry.recent_console_messages(1, 2).unwrap();
 
-        assert!(recent[0].message.starts_with("500 console lines were dropped"));
+        assert!(
+            recent[0]
+                .message
+                .starts_with("500 console lines were dropped")
+        );
         assert_eq!(recent[0].source, "system");
         assert_eq!(recent[1].message, "after flood");
     }

@@ -92,7 +92,10 @@ impl RotatingFile {
     fn create(path: std::path::PathBuf, max_bytes: u64, keep: u32) -> Result<Self> {
         use anyhow::Context;
 
-        if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
@@ -144,7 +147,10 @@ impl RotatingState {
 
 impl std::io::Write for RotatingFile {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        let mut state = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.size > 0 && state.size + buffer.len() as u64 > state.max_bytes {
             // A failed rotation keeps appending rather than losing the line.
             let _ = state.rotate();
@@ -381,11 +387,7 @@ mod tests {
 
         assert_eq!(lines.len(), 1);
         let line = &lines[0];
-        let (time, rest) = line
-            .strip_prefix(GRAY)
-            .unwrap()
-            .split_once(RESET)
-            .unwrap();
+        let (time, rest) = line.strip_prefix(GRAY).unwrap().split_once(RESET).unwrap();
         assert!(time.ends_with('Z') && time.contains('T'), "{time}");
         assert_eq!(
             rest,
@@ -446,8 +448,16 @@ mod tests {
             tracing::info!("{text} message");
             tracing::info!(message = "explicit");
         });
-        assert!(lines[0].ends_with(&format!("{DEFAULT}formatted message{RESET}")), "{:?}", lines[0]);
-        assert!(lines[1].ends_with(&format!("{DEFAULT}explicit{RESET}")), "{:?}", lines[1]);
+        assert!(
+            lines[0].ends_with(&format!("{DEFAULT}formatted message{RESET}")),
+            "{:?}",
+            lines[0]
+        );
+        assert!(
+            lines[1].ends_with(&format!("{DEFAULT}explicit{RESET}")),
+            "{:?}",
+            lines[1]
+        );
     }
 
     #[test]
@@ -462,9 +472,14 @@ mod tests {
 
         assert!(build_env_filter(&config("info"), Some("[[[")).is_err());
         if std::env::var_os("RUST_LOG").is_none() {
-            assert_eq!(build_env_filter(&config("warn"), None).unwrap().to_string(), "warn");
             assert_eq!(
-                build_env_filter(&config("skyportd=debug"), None).unwrap().to_string(),
+                build_env_filter(&config("warn"), None).unwrap().to_string(),
+                "warn"
+            );
+            assert_eq!(
+                build_env_filter(&config("skyportd=debug"), None)
+                    .unwrap()
+                    .to_string(),
                 "skyportd=debug"
             );
             assert!(build_env_filter(&config("[[["), None).is_err());
@@ -500,7 +515,10 @@ mod tests {
         let mut single = RotatingFile::create(directory.path().join("one.log"), 4, 0).unwrap();
         single.write_all(b"abc\n").unwrap();
         single.write_all(b"xyz\n").unwrap();
-        assert_eq!(std::fs::read_to_string(directory.path().join("one.log")).unwrap(), "xyz\n");
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("one.log")).unwrap(),
+            "xyz\n"
+        );
 
         let off = LoggingSection {
             level: "info".to_string(),

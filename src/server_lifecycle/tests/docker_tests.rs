@@ -44,11 +44,22 @@ async fn adopting_a_running_container_keeps_it_alive_and_wires_the_console() {
 
     docker(&["rm", "-f", &name]).await;
     let started = docker(&[
-        "run", "-d", "-i", "--name", &name, "alpine:3.20", "sh", "-c",
+        "run",
+        "-d",
+        "-i",
+        "--name",
+        &name,
+        "alpine:3.20",
+        "sh",
+        "-c",
         "echo booted; while read l; do echo \"got:$l\"; done",
     ])
     .await;
-    assert!(started.status.success(), "{}", String::from_utf8_lossy(&started.stderr));
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
     let container_id = String::from_utf8_lossy(&started.stdout).trim().to_string();
 
     let directory = tempfile::tempdir().unwrap();
@@ -68,7 +79,10 @@ async fn adopting_a_running_container_keeps_it_alive_and_wires_the_console() {
     let cancellation = CancellationToken::new();
     super::adopt_running_server(&registry, &server, &cancellation);
 
-    assert!(wait_for_console(&registry, server_id, "booted").await, "history was not replayed");
+    assert!(
+        wait_for_console(&registry, server_id, "booted").await,
+        "history was not replayed"
+    );
     assert!(super::is_followed(server_id));
 
     // Adopting twice must not create a second follower (duplicate lines).
@@ -90,7 +104,10 @@ async fn adopting_a_running_container_keeps_it_alive_and_wires_the_console() {
 
     // The container was not restarted by adoption.
     let inspect = docker(&["inspect", "-f", "{{.Id}}", &name]).await;
-    assert_eq!(String::from_utf8_lossy(&inspect.stdout).trim(), container_id);
+    assert_eq!(
+        String::from_utf8_lossy(&inspect.stdout).trim(),
+        container_id
+    );
 
     // The follower releases its claim once the container is gone.
     docker(&["rm", "-f", &name]).await;
@@ -123,7 +140,14 @@ async fn daemon_restart_does_not_restart_running_servers() {
 
     docker(&["rm", "-f", &name]).await;
     let started = docker(&[
-        "run", "-d", "-i", "--name", &name, "alpine:3.20", "sh", "-c",
+        "run",
+        "-d",
+        "-i",
+        "--name",
+        &name,
+        "alpine:3.20",
+        "sh",
+        "-c",
         "echo survivor; while read l; do echo \"got:$l\"; done",
     ])
     .await;
@@ -182,7 +206,10 @@ async fn daemon_restart_does_not_restart_running_servers() {
         format!("{container_id} true"),
         "the running container was recreated or stopped"
     );
-    assert_eq!(registry.get_server_status(server_id).unwrap().as_deref(), Some("running"));
+    assert_eq!(
+        registry.get_server_status(server_id).unwrap().as_deref(),
+        Some("running")
+    );
     assert!(super::is_followed(server_id));
 
     let survivors = registry
@@ -288,7 +315,10 @@ async fn pending_servers_boot_and_crashed_containers_are_restarted() {
     }
 
     for id in ids {
-        assert!(wait_running(&registry, id).await, "server {id} never became running");
+        assert!(
+            wait_running(&registry, id).await,
+            "server {id} never became running"
+        );
         assert!(wait_for_console(&registry, id, "ready-marker").await);
         assert!(wait_for_console(&registry, id, "using the local copy").await);
     }

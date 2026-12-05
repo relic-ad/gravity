@@ -31,7 +31,9 @@ fn host_config() -> Arc<russh::server::Config> {
     Arc::new(russh::server::Config {
         auth_rejection_time: Duration::from_millis(10),
         auth_rejection_time_initial: Some(Duration::ZERO),
-        keys: vec![PrivateKey::random(&mut rand::thread_rng(), ssh_key::Algorithm::Ed25519).unwrap()],
+        keys: vec![
+            PrivateKey::random(&mut rand::thread_rng(), ssh_key::Algorithm::Ed25519).unwrap(),
+        ],
         ..Default::default()
     })
 }
@@ -155,7 +157,9 @@ async fn an_authenticated_user_manages_files_over_sftp() {
     assert_eq!(sftp.metadata("/existing.txt").await.unwrap().size, Some(8));
     assert!(sftp.metadata("/plugins").await.unwrap().is_dir());
 
-    sftp.rename("/existing.txt", "/plugins/moved.txt").await.unwrap();
+    sftp.rename("/existing.txt", "/plugins/moved.txt")
+        .await
+        .unwrap();
     assert!(!volume.join("existing.txt").exists());
     assert_eq!(
         std::fs::read_to_string(volume.join("plugins/moved.txt")).unwrap(),
@@ -203,19 +207,30 @@ async fn the_cargo_denylist_applies_over_sftp() {
     assert!(sftp.read("/secret.txt").await.is_err());
     assert!(sftp.remove_file("/secret.txt").await.is_err());
     assert!(sftp.rename("/secret.txt", "/public.txt").await.is_err());
-    assert_eq!(std::fs::read_to_string(volume.join("secret.txt")).unwrap(), "secret");
+    assert_eq!(
+        std::fs::read_to_string(volume.join("secret.txt")).unwrap(),
+        "secret"
+    );
 }
 
 #[tokio::test]
 async fn rejected_credentials_do_not_log_in() {
     let daemon = Daemon::start().await;
-    daemon.registry.upsert_server(&support::server(400_004)).unwrap();
+    daemon
+        .registry
+        .upsert_server(&support::server(400_004))
+        .unwrap();
     daemon
         .panel
         .respond(AUTH, 401, json!({"message": "Invalid credentials."}));
 
     let mut handle = daemon.connect().await;
-    assert!(!handle.authenticate_password("player.400004", "wrong").await.unwrap());
+    assert!(
+        !handle
+            .authenticate_password("player.400004", "wrong")
+            .await
+            .unwrap()
+    );
     assert_eq!(daemon.panel.requests_to(AUTH).len(), 1);
 }
 
@@ -229,7 +244,12 @@ async fn servers_this_daemon_does_not_manage_are_refused() {
     );
 
     let mut handle = daemon.connect().await;
-    assert!(!handle.authenticate_password("player.400099", "pw").await.unwrap());
+    assert!(
+        !handle
+            .authenticate_password("player.400099", "pw")
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -238,7 +258,12 @@ async fn malformed_panel_answers_do_not_log_in() {
     daemon.panel.respond(AUTH, 200, json!({"ok": true}));
 
     let mut handle = daemon.connect().await;
-    assert!(!handle.authenticate_password("player.1", "pw").await.unwrap());
+    assert!(
+        !handle
+            .authenticate_password("player.1", "pw")
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -251,11 +276,21 @@ async fn each_server_has_a_limited_number_of_sessions() {
         .collect();
 
     let mut handle = daemon.connect().await;
-    assert!(!handle.authenticate_password("player.400005", "pw").await.unwrap());
+    assert!(
+        !handle
+            .authenticate_password("player.400005", "pw")
+            .await
+            .unwrap()
+    );
 
     drop(held);
     let mut handle = daemon.connect().await;
-    assert!(handle.authenticate_password("player.400005", "pw").await.unwrap());
+    assert!(
+        handle
+            .authenticate_password("player.400005", "pw")
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -266,7 +301,12 @@ async fn connections_have_a_limited_number_of_channels() {
     std::fs::write(volume.join("a.txt"), "a").unwrap();
 
     let mut handle = daemon.connect().await;
-    assert!(handle.authenticate_password("player.400006", "pw").await.unwrap());
+    assert!(
+        handle
+            .authenticate_password("player.400006", "pw")
+            .await
+            .unwrap()
+    );
 
     let mut channels = Vec::new();
     for _ in 0..MAX_CHANNELS_PER_CONNECTION {
@@ -304,7 +344,9 @@ async fn only_the_sftp_subsystem_is_offered() {
     // Data on a channel without the SFTP subsystem is ignored.
     {
         use tokio::io::AsyncWriteExt;
-        let _ = stream.write_all(&[0, 0, 0, 5, SSH_FXP_INIT, 0, 0, 0, 3]).await;
+        let _ = stream
+            .write_all(&[0, 0, 0, 5, SSH_FXP_INIT, 0, 0, 0, 3])
+            .await;
     }
 
     // The SFTP channel keeps working.
@@ -400,7 +442,12 @@ async fn the_service_serves_sftp_on_the_node_port() {
     )
     .await
     .unwrap();
-    assert!(handle.authenticate_password("player.400009", "pw").await.unwrap());
+    assert!(
+        handle
+            .authenticate_password("player.400009", "pw")
+            .await
+            .unwrap()
+    );
     let sftp = open_sftp(&handle).await;
     assert_eq!(sftp.read("/a.txt").await.unwrap(), b"served");
 
@@ -422,12 +469,21 @@ async fn every_kind_of_write_open_needs_the_update_permission() {
     // WRITE, APPEND and TRUNC each modify an existing file.
     for pflags in [0x02, 0x04, 0x10, 0x01 | 0x02] {
         assert!(
-            super::open_request(&mut session, "/a.txt", pflags).await.is_none(),
+            super::open_request(&mut session, "/a.txt", pflags)
+                .await
+                .is_none(),
             "pflags {pflags:#x} opened"
         );
     }
-    assert!(super::open_request(&mut session, "/a.txt", 0x01).await.is_some());
-    assert_eq!(std::fs::read_to_string(directory.path().join("a.txt")).unwrap(), "a");
+    assert!(
+        super::open_request(&mut session, "/a.txt", 0x01)
+            .await
+            .is_some()
+    );
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("a.txt")).unwrap(),
+        "a"
+    );
 }
 
 #[tokio::test]
@@ -437,7 +493,12 @@ async fn the_daemon_closes_the_channel_once_the_client_is_done() {
     daemon.serve(&server, &["*"]);
 
     let mut handle = daemon.connect().await;
-    assert!(handle.authenticate_password("player.400090", "pw").await.unwrap());
+    assert!(
+        handle
+            .authenticate_password("player.400090", "pw")
+            .await
+            .unwrap()
+    );
     let mut channel = handle.channel_open_session().await.unwrap();
     channel.request_subsystem(true, "sftp").await.unwrap();
     // `sftp -b` and `scp` end a session like this, then wait for the server to close the channel.
@@ -447,7 +508,9 @@ async fn the_daemon_closes_the_channel_once_the_client_is_done() {
     let ended = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(message) = channel.wait().await {
             match message {
-                russh::ChannelMsg::ExitStatus { exit_status: status } => exit_status = Some(status),
+                russh::ChannelMsg::ExitStatus {
+                    exit_status: status,
+                } => exit_status = Some(status),
                 russh::ChannelMsg::Close => break,
                 _ => {}
             }

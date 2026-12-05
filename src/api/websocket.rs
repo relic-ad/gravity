@@ -11,16 +11,16 @@ use tracing::debug;
 use crate::config::DaemonConfig;
 use tokio::time::{self, MissedTickBehavior};
 
-use crate::server_registry::{ConsoleMessageRecord, ManagedServerRecord, ServerRegistry};
 use super::{
-    ApiState, PowerSignal, WsAuthorizationQuery, WsClientEvent, WsTokenPayload,
-    apply_power_signal, current_resource_snapshot, ensure_compatible_request,
-    load_managed_server, send_command_to_server,
+    ApiState, PowerSignal, WsAuthorizationQuery, WsClientEvent, WsTokenPayload, apply_power_signal,
+    current_resource_snapshot, ensure_compatible_request, load_managed_server,
+    send_command_to_server,
 };
+use crate::server_registry::{ConsoleMessageRecord, ManagedServerRecord, ServerRegistry};
+use axum::Json;
+use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
-use axum::extract::ws::WebSocketUpgrade;
-use axum::Json;
 
 /// The only error an unauthenticated client ever sees. Unknown servers,
 /// foreign servers, protocol or identity mismatches and bad tokens all look
@@ -35,16 +35,24 @@ pub(super) async fn server_ws(
     request: axum::http::request::Parts,
 ) -> Response {
     let config = state.config_rx.borrow().clone();
-    let origin = request.headers.get(axum::http::header::ORIGIN).map(|value| value.to_str().unwrap_or("\u{0}"));
+    let origin = request
+        .headers
+        .get(axum::http::header::ORIGIN)
+        .map(|value| value.to_str().unwrap_or("\u{0}"));
     if !crate::activity::origin_allowed(origin, &config.panel.url, &config.daemon.allowed_origins) {
         debug!(server_id, origin = ?origin, "websocket refused: origin not allowed");
-        return (axum::http::StatusCode::FORBIDDEN, "This origin may not open a console websocket.").into_response();
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            "This origin may not open a console websocket.",
+        )
+            .into_response();
     }
     let peer = request
         .extensions
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|info| info.0.ip());
-    let client_ip = crate::activity::client_ip(peer, &request.headers, &config.daemon.trusted_proxies);
+    let client_ip =
+        crate::activity::client_ip(peer, &request.headers, &config.daemon.trusted_proxies);
 
     // Nothing about the server or this daemon is checked before the client
     // authenticates: see `authorize_ws`.
@@ -122,7 +130,10 @@ pub(super) async fn handle_server_ws(
     client_ip: Option<std::net::IpAddr>,
 ) {
     let mut authenticated = false;
-    let mut actor = crate::activity::Actor { user_id: None, ip: client_ip };
+    let mut actor = crate::activity::Actor {
+        user_id: None,
+        ip: client_ip,
+    };
     // Like Wings: a client may send a few messages a second, and only a few
     // authentication attempts, so a broken or hostile client can't make the
     // daemon spin on HMAC checks and Docker calls.
@@ -415,7 +426,12 @@ struct TokenBucket {
 
 impl TokenBucket {
     fn new(capacity: f64, per_second: f64) -> Self {
-        Self { tokens: capacity, capacity, per_second, last: None }
+        Self {
+            tokens: capacity,
+            capacity,
+            per_second,
+            last: None,
+        }
     }
 
     /// Takes a token if one is left at `now`.
@@ -463,7 +479,11 @@ fn unix_now() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-pub(super) async fn send_ws_event(socket: &mut WebSocket, event: &str, args: Vec<Value>) -> Result<()> {
+pub(super) async fn send_ws_event(
+    socket: &mut WebSocket,
+    event: &str,
+    args: Vec<Value>,
+) -> Result<()> {
     socket
         .send(Message::Text(ws_event_payload(event, args).into()))
         .await
@@ -474,7 +494,10 @@ pub(super) async fn send_status_event(socket: &mut WebSocket, status: &str) -> R
     send_ws_event(socket, "status", vec![Value::String(status.to_string())]).await
 }
 
-pub(super) async fn send_console_event(socket: &mut WebSocket, message: &ConsoleMessageRecord) -> Result<()> {
+pub(super) async fn send_console_event(
+    socket: &mut WebSocket,
+    message: &ConsoleMessageRecord,
+) -> Result<()> {
     send_ws_event(
         socket,
         console_event_name(&message.source),
@@ -483,7 +506,10 @@ pub(super) async fn send_console_event(socket: &mut WebSocket, message: &Console
     .await
 }
 
-pub(super) async fn send_stats_event(socket: &mut WebSocket, server: &ManagedServerRecord) -> Result<()> {
+pub(super) async fn send_stats_event(
+    socket: &mut WebSocket,
+    server: &ManagedServerRecord,
+) -> Result<()> {
     let payload = match current_resource_snapshot(server).await {
         Ok(payload) => payload,
         Err(error) => json!({
@@ -560,7 +586,16 @@ pub(super) async fn handle_ws_client_event(
             crate::activity::record(
                 server_id,
                 actor,
-                &format!("server:power.{}", event.args.first().map(String::as_str).unwrap_or_default().trim().to_ascii_lowercase()),
+                &format!(
+                    "server:power.{}",
+                    event
+                        .args
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_ascii_lowercase()
+                ),
                 Value::Object(Default::default()),
             );
         }
@@ -577,7 +612,12 @@ pub(super) async fn handle_ws_client_event(
                 .context("The send command event requires a command string.")?;
 
             send_command_to_server(registry, &server, command).await?;
-            crate::activity::record(server_id, actor, "server:console.command", serde_json::json!({ "command": command }));
+            crate::activity::record(
+                server_id,
+                actor,
+                "server:console.command",
+                serde_json::json!({ "command": command }),
+            );
         }
         _ => {
             bail!("Unsupported websocket event: {}", event.event);
@@ -737,10 +777,12 @@ pub(super) fn hex_decode(value: &str) -> Result<Vec<u8>> {
 pub fn hex_encode(value: &[u8]) -> String {
     use std::fmt::Write as _;
 
-    value.iter().fold(String::with_capacity(value.len() * 2), |mut hex, byte| {
-        let _ = write!(hex, "{byte:02x}");
-        hex
-    })
+    value
+        .iter()
+        .fold(String::with_capacity(value.len() * 2), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
 }
 
 pub fn ws_event_payload(event: &str, args: Vec<Value>) -> String {
@@ -758,7 +800,6 @@ pub fn console_event_name(source: &str) -> &'static str {
         _ => "console output",
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -810,14 +851,35 @@ mod tests {
             .to_string()
             .as_bytes(),
         );
-        let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, b"secret"), payload_hex.as_bytes());
+        let tag = hmac::sign(
+            &hmac::Key::new(hmac::HMAC_SHA256, b"secret"),
+            payload_hex.as_bytes(),
+        );
         let signature = hex_encode(tag.as_ref());
 
         let valid = format!("{payload_hex}.{signature}");
-        assert!(authenticate_ws_event(Some("secret"), &event(&valid), 7, "daemon", crate::configuration::PROTOCOL_VERSION).is_ok());
+        assert!(
+            authenticate_ws_event(
+                Some("secret"),
+                &event(&valid),
+                7,
+                "daemon",
+                crate::configuration::PROTOCOL_VERSION
+            )
+            .is_ok()
+        );
         // Upper-case hex encodes the same signature bytes.
         let upper = format!("{payload_hex}.{}", signature.to_uppercase());
-        assert!(authenticate_ws_event(Some("secret"), &event(&upper), 7, "daemon", crate::configuration::PROTOCOL_VERSION).is_ok());
+        assert!(
+            authenticate_ws_event(
+                Some("secret"),
+                &event(&upper),
+                7,
+                "daemon",
+                crate::configuration::PROTOCOL_VERSION
+            )
+            .is_ok()
+        );
 
         let mut tampered = signature.clone();
         tampered.replace_range(0..2, if &signature[0..2] == "00" { "01" } else { "00" });
@@ -827,18 +889,51 @@ mod tests {
             format!("{payload_hex}.zz"),
             format!("{payload_hex}."),
         ] {
-            assert!(authenticate_ws_event(Some("secret"), &event(&bad), 7, "daemon", crate::configuration::PROTOCOL_VERSION).is_err());
+            assert!(
+                authenticate_ws_event(
+                    Some("secret"),
+                    &event(&bad),
+                    7,
+                    "daemon",
+                    crate::configuration::PROTOCOL_VERSION
+                )
+                .is_err()
+            );
         }
-        assert!(authenticate_ws_event(Some("other"), &event(&valid), 7, "daemon", crate::configuration::PROTOCOL_VERSION).is_err());
+        assert!(
+            authenticate_ws_event(
+                Some("other"),
+                &event(&valid),
+                7,
+                "daemon",
+                crate::configuration::PROTOCOL_VERSION
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn token_expiry_warns_once_then_expires() {
-        assert_eq!(token_expiry_action(1_000, 2_000, false), TokenExpiryAction::None);
-        assert_eq!(token_expiry_action(1_940, 2_000, false), TokenExpiryAction::Expiring);
-        assert_eq!(token_expiry_action(1_950, 2_000, true), TokenExpiryAction::None);
-        assert_eq!(token_expiry_action(2_000, 2_000, true), TokenExpiryAction::Expired);
-        assert_eq!(token_expiry_action(2_500, 2_000, false), TokenExpiryAction::Expired);
+        assert_eq!(
+            token_expiry_action(1_000, 2_000, false),
+            TokenExpiryAction::None
+        );
+        assert_eq!(
+            token_expiry_action(1_940, 2_000, false),
+            TokenExpiryAction::Expiring
+        );
+        assert_eq!(
+            token_expiry_action(1_950, 2_000, true),
+            TokenExpiryAction::None
+        );
+        assert_eq!(
+            token_expiry_action(2_000, 2_000, true),
+            TokenExpiryAction::Expired
+        );
+        assert_eq!(
+            token_expiry_action(2_500, 2_000, false),
+            TokenExpiryAction::Expired
+        );
     }
 
     #[test]
@@ -861,11 +956,26 @@ mod tests {
     fn legacy_power_key_never_grants_reinstall() {
         let legacy = perms(&["power"]);
 
-        assert!(has_permission(&legacy, power_signal_permission(PowerSignal::Start)));
-        assert!(has_permission(&legacy, power_signal_permission(PowerSignal::Stop)));
-        assert!(has_permission(&legacy, power_signal_permission(PowerSignal::Restart)));
-        assert!(has_permission(&legacy, power_signal_permission(PowerSignal::Kill)));
-        assert!(!has_permission(&legacy, power_signal_permission(PowerSignal::Reinstall)));
+        assert!(has_permission(
+            &legacy,
+            power_signal_permission(PowerSignal::Start)
+        ));
+        assert!(has_permission(
+            &legacy,
+            power_signal_permission(PowerSignal::Stop)
+        ));
+        assert!(has_permission(
+            &legacy,
+            power_signal_permission(PowerSignal::Restart)
+        ));
+        assert!(has_permission(
+            &legacy,
+            power_signal_permission(PowerSignal::Kill)
+        ));
+        assert!(!has_permission(
+            &legacy,
+            power_signal_permission(PowerSignal::Reinstall)
+        ));
         assert!(!has_permission(&legacy, PERMISSION_CONTROL_CONSOLE));
     }
 
@@ -873,21 +983,48 @@ mod tests {
     fn granular_keys_only_grant_themselves() {
         let start_only = perms(&["control.start"]);
 
-        assert!(has_permission(&start_only, power_signal_permission(PowerSignal::Start)));
-        assert!(!has_permission(&start_only, power_signal_permission(PowerSignal::Stop)));
-        assert!(!has_permission(&start_only, power_signal_permission(PowerSignal::Kill)));
-        assert!(!has_permission(&start_only, power_signal_permission(PowerSignal::Reinstall)));
+        assert!(has_permission(
+            &start_only,
+            power_signal_permission(PowerSignal::Start)
+        ));
+        assert!(!has_permission(
+            &start_only,
+            power_signal_permission(PowerSignal::Stop)
+        ));
+        assert!(!has_permission(
+            &start_only,
+            power_signal_permission(PowerSignal::Kill)
+        ));
+        assert!(!has_permission(
+            &start_only,
+            power_signal_permission(PowerSignal::Reinstall)
+        ));
 
         let reinstall = perms(&["control.reinstall"]);
-        assert!(has_permission(&reinstall, power_signal_permission(PowerSignal::Reinstall)));
-        assert!(!has_permission(&reinstall, power_signal_permission(PowerSignal::Start)));
+        assert!(has_permission(
+            &reinstall,
+            power_signal_permission(PowerSignal::Reinstall)
+        ));
+        assert!(!has_permission(
+            &reinstall,
+            power_signal_permission(PowerSignal::Start)
+        ));
     }
 
     #[test]
     fn console_commands_need_control_console() {
-        assert!(has_permission(&perms(&["control.console"]), PERMISSION_CONTROL_CONSOLE));
-        assert!(has_permission(&perms(&["console"]), PERMISSION_CONTROL_CONSOLE));
-        assert!(!has_permission(&perms(&["control.start"]), PERMISSION_CONTROL_CONSOLE));
+        assert!(has_permission(
+            &perms(&["control.console"]),
+            PERMISSION_CONTROL_CONSOLE
+        ));
+        assert!(has_permission(
+            &perms(&["console"]),
+            PERMISSION_CONTROL_CONSOLE
+        ));
+        assert!(!has_permission(
+            &perms(&["control.start"]),
+            PERMISSION_CONTROL_CONSOLE
+        ));
         assert!(!has_permission(&[], PERMISSION_CONTROL_CONSOLE));
     }
 
@@ -1005,7 +1142,10 @@ mod tests {
         format!("{payload_hex}.{}", hex_encode(signature.as_ref()))
     }
 
-    async fn spawn_ws_router(registry: &ServerRegistry, config: &DaemonConfig) -> std::net::SocketAddr {
+    async fn spawn_ws_router(
+        registry: &ServerRegistry,
+        config: &DaemonConfig,
+    ) -> std::net::SocketAddr {
         let (config_tx, config_rx) = watch::channel(config.clone());
         let state = ApiState {
             config_rx,
@@ -1014,7 +1154,10 @@ mod tests {
             transfers: super::super::transfers::TransferManager::new(),
         };
         let router = axum::Router::new()
-            .route("/api/daemon/servers/{server_id}/ws", axum::routing::get(server_ws))
+            .route(
+                "/api/daemon/servers/{server_id}/ws",
+                axum::routing::get(server_ws),
+            )
             .with_state(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1034,7 +1177,10 @@ mod tests {
         use futures_util::StreamExt;
 
         loop {
-            let message = tokio::time::timeout(wait, stream.next()).await.ok()??.ok()?;
+            let message = tokio::time::timeout(wait, stream.next())
+                .await
+                .ok()??
+                .ok()?;
             if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
                 let value: Value = serde_json::from_str(text.as_str()).unwrap();
                 return Some((
@@ -1096,11 +1242,17 @@ mod tests {
             send_client_event(&mut socket, "auth", vec![Value::String(token)]).await;
 
             assert_eq!(
-                read_ws_event(&mut socket, Duration::from_secs(2)).await.unwrap().0,
+                read_ws_event(&mut socket, Duration::from_secs(2))
+                    .await
+                    .unwrap()
+                    .0,
                 "auth success"
             );
             assert_eq!(
-                read_ws_event(&mut socket, Duration::from_secs(2)).await.unwrap().0,
+                read_ws_event(&mut socket, Duration::from_secs(2))
+                    .await
+                    .unwrap()
+                    .0,
                 "status"
             );
 
@@ -1132,7 +1284,9 @@ mod tests {
             if *allowed {
                 assert_eq!(logs_event, "console output", "permissions={permissions:?}");
                 assert_eq!(logs_args[0], "backlog line");
-                while let Some((event, _)) = read_ws_event(&mut socket, Duration::from_millis(100)).await {
+                while let Some((event, _)) =
+                    read_ws_event(&mut socket, Duration::from_millis(100)).await
+                {
                     assert_ne!(event, "daemon error");
                 }
             } else {
@@ -1174,11 +1328,29 @@ mod tests {
 
         let admin_token = signed_ws_token(&config, server.id, &["*"]);
         send_client_event(&mut socket, "auth", vec![Value::String(admin_token)]).await;
-        assert_eq!(read_ws_event(&mut socket, Duration::from_secs(2)).await.unwrap().0, "auth success");
-        assert_eq!(read_ws_event(&mut socket, Duration::from_secs(2)).await.unwrap().0, "status");
+        assert_eq!(
+            read_ws_event(&mut socket, Duration::from_secs(2))
+                .await
+                .unwrap()
+                .0,
+            "auth success"
+        );
+        assert_eq!(
+            read_ws_event(&mut socket, Duration::from_secs(2))
+                .await
+                .unwrap()
+                .0,
+            "status"
+        );
 
         send_client_event(&mut socket, "send stats", Vec::new()).await;
-        assert_eq!(read_ws_event(&mut socket, Duration::from_secs(2)).await.unwrap().0, "stats");
+        assert_eq!(
+            read_ws_event(&mut socket, Duration::from_secs(2))
+                .await
+                .unwrap()
+                .0,
+            "stats"
+        );
 
         // Re-authenticate with a power-only token on the same connection.
         let power_token = signed_ws_token(&config, server.id, &["control.start"]);
@@ -1193,19 +1365,40 @@ mod tests {
             }
             assert_eq!(event, "stats");
         }
-        assert_eq!(read_ws_event(&mut socket, Duration::from_secs(2)).await.unwrap().0, "status");
+        assert_eq!(
+            read_ws_event(&mut socket, Duration::from_secs(2))
+                .await
+                .unwrap()
+                .0,
+            "status"
+        );
 
         registry
             .append_console_message(server.id, "stdout", "after downgrade")
             .unwrap();
         let unexpected = read_ws_event(&mut socket, Duration::from_millis(150)).await;
-        assert!(unexpected.is_none(), "downgraded socket received live event: {unexpected:?}");
+        assert!(
+            unexpected.is_none(),
+            "downgraded socket received live event: {unexpected:?}"
+        );
 
         send_client_event(&mut socket, "send logs", Vec::new()).await;
-        assert_eq!(read_ws_event(&mut socket, Duration::from_secs(2)).await.unwrap().0, "daemon error");
+        assert_eq!(
+            read_ws_event(&mut socket, Duration::from_secs(2))
+                .await
+                .unwrap()
+                .0,
+            "daemon error"
+        );
 
         send_client_event(&mut socket, "send stats", Vec::new()).await;
-        assert_eq!(read_ws_event(&mut socket, Duration::from_secs(2)).await.unwrap().0, "daemon error");
+        assert_eq!(
+            read_ws_event(&mut socket, Duration::from_secs(2))
+                .await
+                .unwrap()
+                .0,
+            "daemon error"
+        );
 
         let _ = socket.close(None).await;
     }

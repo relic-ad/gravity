@@ -945,7 +945,16 @@ mod tests {
                 .expect("valid v6 any-port allow rule");
         assert_eq!(
             build_rule_append_args("SKYPORT-SRV-42", &any_port_v6),
-            vec!["-A", "SKYPORT-SRV-42", "-s", "::1", "-p", "udp", "-j", "RETURN"]
+            vec![
+                "-A",
+                "SKYPORT-SRV-42",
+                "-s",
+                "::1",
+                "-p",
+                "udp",
+                "-j",
+                "RETURN"
+            ]
         );
 
         let icmp_v4 = validate_firewall_rule(&sample_rule(
@@ -954,7 +963,16 @@ mod tests {
         .expect("valid v4 icmp deny rule");
         assert_eq!(
             build_rule_append_args("SKYPORT-SRV-42", &icmp_v4),
-            vec!["-A", "SKYPORT-SRV-42", "-s", "1.2.3.4", "-p", "icmp", "-j", "DROP"]
+            vec![
+                "-A",
+                "SKYPORT-SRV-42",
+                "-s",
+                "1.2.3.4",
+                "-p",
+                "icmp",
+                "-j",
+                "DROP"
+            ]
         );
 
         let icmp_v6 = validate_firewall_rule(&sample_rule(
@@ -1015,8 +1033,10 @@ mod tests {
 
         // Invalid protocol, icmp with ports, action, direction
         assert!(
-            validate_firewall_rule(&sample_rule("inbound", "deny", "sctp", "1.2.3.4", None, None))
-                .is_err()
+            validate_firewall_rule(&sample_rule(
+                "inbound", "deny", "sctp", "1.2.3.4", None, None
+            ))
+            .is_err()
         );
         assert!(
             validate_firewall_rule(&sample_rule(
@@ -1229,10 +1249,7 @@ mod tests {
         assert_eq!(
             ips,
             ContainerIps {
-                ipv4: vec![
-                    Ipv4Addr::new(172, 17, 0, 4),
-                    Ipv4Addr::new(172, 19, 0, 2)
-                ],
+                ipv4: vec![Ipv4Addr::new(172, 17, 0, 4), Ipv4Addr::new(172, 19, 0, 2)],
                 ipv6: vec!["fd00:12::2".parse().unwrap()],
             }
         );

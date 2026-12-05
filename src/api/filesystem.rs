@@ -5,10 +5,10 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path as StdPath, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 
 use super::{
-    resolve_volume_path, DirectoryListingPayload, FileContentsPayload, FilesystemEntryPayload,
+    DirectoryListingPayload, FileContentsPayload, FilesystemEntryPayload, resolve_volume_path,
 };
 use crate::denylist::Denylist;
 use crate::quota::{self, Allowance, DiskQuota, QUOTA_EXCEEDED_MESSAGE};
@@ -55,13 +55,16 @@ impl Volume {
     pub(super) fn for_server(server: &ManagedServerRecord) -> Result<Volume> {
         let mut volume = Volume::open(&ensure_server_volume(server)?)?;
         volume.denylist = Denylist::new(&server.cargo.file_denylist);
-        volume.quota = Some(DiskQuota::new(server.id, server.limits.disk_mib, &volume.path));
+        volume.quota = Some(DiskQuota::new(
+            server.id,
+            server.limits.disk_mib,
+            &volume.path,
+        ));
         Ok(volume)
     }
 
     pub(super) fn open(path: &StdPath) -> Result<Volume> {
-        let root =
-            Dir::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+        let root = Dir::open(path).with_context(|| format!("failed to open {}", path.display()))?;
 
         Ok(Volume {
             path: path.to_path_buf(),
@@ -189,7 +192,10 @@ pub(super) fn read_text_file(
     read_text_file_in(&Volume::for_server(server)?, requested_path)
 }
 
-pub(super) fn read_text_file_in(volume: &Volume, requested_path: &str) -> Result<FileContentsPayload> {
+pub(super) fn read_text_file_in(
+    volume: &Volume,
+    requested_path: &str,
+) -> Result<FileContentsPayload> {
     let normalized_path = normalize_relative_path(requested_path)?;
 
     if normalized_path.is_empty() {
@@ -239,7 +245,11 @@ pub(super) fn write_text_file(
     write_text_file_in(&Volume::for_server(server)?, requested_path, contents)
 }
 
-pub(super) fn write_text_file_in(volume: &Volume, requested_path: &str, contents: &str) -> Result<()> {
+pub(super) fn write_text_file_in(
+    volume: &Volume,
+    requested_path: &str,
+    contents: &str,
+) -> Result<()> {
     if contents.len() > 2 * 1024 * 1024 {
         bail!("This file is too large to save through the editor.");
     }
@@ -410,15 +420,18 @@ pub(super) fn move_files_in(volume: &Volume, paths: &[String], destination: &str
     let (destination, transfers) = transfer_targets(volume, paths, destination)?;
 
     for transfer in transfers {
-        move_entry(&transfer.parent, &transfer.name, &destination, &transfer.name).map_err(
-            |error| match error.kind() {
-                std::io::ErrorKind::AlreadyExists => anyhow::anyhow!(
-                    "A file or directory with that name already exists in the destination."
-                ),
-                _ => anyhow::Error::new(error)
-                    .context(format!("failed to move {}", transfer.relative)),
-            },
-        )?;
+        move_entry(
+            &transfer.parent,
+            &transfer.name,
+            &destination,
+            &transfer.name,
+        )
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::AlreadyExists => anyhow::anyhow!(
+                "A file or directory with that name already exists in the destination."
+            ),
+            _ => anyhow::Error::new(error).context(format!("failed to move {}", transfer.relative)),
+        })?;
     }
 
     Ok(())
@@ -446,12 +459,12 @@ pub(super) fn copy_files_in(volume: &Volume, paths: &[String], destination: &str
 
     for transfer in transfers {
         let written_before = allowance.written;
-        let result = transfer.parent.copy_tree(
-            &transfer.name,
-            &destination,
-            &transfer.name,
-            &mut |bytes| allowance.consume(bytes),
-        );
+        let result =
+            transfer
+                .parent
+                .copy_tree(&transfer.name, &destination, &transfer.name, &mut |bytes| {
+                    allowance.consume(bytes)
+                });
         volume.charge(allowance.written - written_before);
 
         if let Err(error) = result {
@@ -563,7 +576,12 @@ pub(super) fn create_archive_in(
     };
 
     let limit = volume.allowance()?.remaining();
-    let result = write_zip_archive(root, &sources, LimitedFile::new(file, limit), &volume.denylist);
+    let result = write_zip_archive(
+        root,
+        &sources,
+        LimitedFile::new(file, limit),
+        &volume.denylist,
+    );
 
     match result {
         Ok(size) => {
@@ -692,7 +710,10 @@ fn add_archive_entry(
     };
 
     // Denied entries (and everything below a denied directory) are left out.
-    if walk.denylist.is_denied(archive_path, stat.kind == EntryKind::Dir) {
+    if walk
+        .denylist
+        .is_denied(archive_path, stat.kind == EntryKind::Dir)
+    {
         return Ok(());
     }
 
@@ -741,8 +762,9 @@ fn add_archive_entry(
                     options.large_file(file_stat.size >= u64::from(u32::MAX)),
                 )
                 .map_err(|error| zip_quota_aware(error, "failed to write the archive"))?;
-            std::io::copy(&mut file, walk.writer)
-                .map_err(|error| quota_aware(error, || format!("failed to archive {archive_path}")))?;
+            std::io::copy(&mut file, walk.writer).map_err(|error| {
+                quota_aware(error, || format!("failed to archive {archive_path}"))
+            })?;
         }
         // Symlinks, FIFOs, sockets and devices are never archived.
         EntryKind::Symlink | EntryKind::Other => {}
@@ -816,7 +838,12 @@ pub(super) fn extract_archive_in(
             );
         }
         ArchiveFormat::Tar => {
-            return extract_tar_in(volume, tar::Archive::new(file), &destination_path, &destination);
+            return extract_tar_in(
+                volume,
+                tar::Archive::new(file),
+                &destination_path,
+                &destination,
+            );
         }
     }
 
@@ -853,21 +880,25 @@ pub(super) fn extract_archive_in(
         bail!(QUOTA_EXCEEDED_MESSAGE);
     }
 
-    let staging = StagingDir::new(&volume.path)
-        .context("failed to create a staging directory")?;
+    let staging = StagingDir::new(&volume.path).context("failed to create a staging directory")?;
 
     for member in &members {
         extract_archive_member(&mut archive, member, staging.dir(), &mut allowance)?;
     }
 
     for entry in &top_level {
-        move_entry(staging.dir(), OsStr::new(entry), &destination, OsStr::new(entry))
-            .map_err(|error| match error.kind() {
-                std::io::ErrorKind::AlreadyExists => {
-                    anyhow::anyhow!("{entry} already exists in the destination.")
-                }
-                _ => anyhow::Error::new(error).context(format!("failed to move {entry}")),
-            })?;
+        move_entry(
+            staging.dir(),
+            OsStr::new(entry),
+            &destination,
+            OsStr::new(entry),
+        )
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::AlreadyExists => {
+                anyhow::anyhow!("{entry} already exists in the destination.")
+            }
+            _ => anyhow::Error::new(error).context(format!("failed to move {entry}")),
+        })?;
     }
 
     volume.charge(allowance.written);
@@ -890,7 +921,10 @@ fn sniff_archive<R: Read + Seek>(reader: &mut R) -> Result<ArchiveFormat> {
     let mut filled = 0;
 
     while filled < header.len() {
-        match reader.read(&mut header[filled..]).context("The archive could not be read.")? {
+        match reader
+            .read(&mut header[filled..])
+            .context("The archive could not be read.")?
+        {
             0 => break,
             read => filled += read,
         }
@@ -923,8 +957,7 @@ fn extract_tar_in<R: Read>(
     destination: &Dir,
 ) -> Result<()> {
     let mut allowance = volume.allowance()?;
-    let staging = StagingDir::new(&volume.path)
-        .context("failed to create a staging directory")?;
+    let staging = StagingDir::new(&volume.path).context("failed to create a staging directory")?;
     let mut top_level = BTreeSet::new();
 
     for entry in archive
@@ -944,14 +977,16 @@ fn extract_tar_in<R: Read>(
             continue;
         }
 
-        let name = String::from_utf8(entry.path_bytes().into_owned())
-            .map_err(|_| anyhow::anyhow!("The archive contains a file name that isn't valid UTF-8."))?;
+        let name = String::from_utf8(entry.path_bytes().into_owned()).map_err(|_| {
+            anyhow::anyhow!("The archive contains a file name that isn't valid UTF-8.")
+        })?;
         let components = archive_entry_components(&name)?;
 
         if components.is_empty()
-            || volume
-                .denylist
-                .is_denied(&join_relative(destination_path, &components.join("/")), is_dir)
+            || volume.denylist.is_denied(
+                &join_relative(destination_path, &components.join("/")),
+                is_dir,
+            )
         {
             continue;
         }
@@ -975,13 +1010,18 @@ fn extract_tar_in<R: Read>(
     }
 
     for entry in &top_level {
-        move_entry(staging.dir(), OsStr::new(entry), destination, OsStr::new(entry))
-            .map_err(|error| match error.kind() {
-                std::io::ErrorKind::AlreadyExists => {
-                    anyhow::anyhow!("{entry} already exists in the destination.")
-                }
-                _ => anyhow::Error::new(error).context(format!("failed to move {entry}")),
-            })?;
+        move_entry(
+            staging.dir(),
+            OsStr::new(entry),
+            destination,
+            OsStr::new(entry),
+        )
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::AlreadyExists => {
+                anyhow::anyhow!("{entry} already exists in the destination.")
+            }
+            _ => anyhow::Error::new(error).context(format!("failed to move {entry}")),
+        })?;
     }
 
     volume.charge(allowance.written);
@@ -1188,7 +1228,12 @@ pub(super) fn begin_upload(
     name: &str,
     overwrite: bool,
 ) -> Result<(PendingUpload, fs::File)> {
-    begin_upload_in(&Volume::for_server(server)?, requested_path, name, overwrite)
+    begin_upload_in(
+        &Volume::for_server(server)?,
+        requested_path,
+        name,
+        overwrite,
+    )
 }
 
 pub(super) fn begin_upload_in(
@@ -1260,10 +1305,9 @@ impl PendingUpload {
         let needed = written.saturating_sub(self.replaced_size);
         if needed > self.reserved {
             let delta = needed - self.reserved;
-            quota
-                .try_reserve_async(delta)
-                .await
-                .map_err(|error| quota_aware(error, || "failed to measure disk usage".to_string()))?;
+            quota.try_reserve_async(delta).await.map_err(|error| {
+                quota_aware(error, || "failed to measure disk usage".to_string())
+            })?;
             self.reserved = needed;
         }
         Ok(())
@@ -1282,11 +1326,9 @@ impl PendingUpload {
         let needed = size.saturating_sub(actual_replaced_size);
         if needed > self.reserved {
             if let Some(quota) = &self.quota {
-                quota
-                    .try_reserve(needed - self.reserved)
-                    .map_err(|error| {
-                        quota_aware(error, || "failed to measure disk usage".to_string())
-                    })?;
+                quota.try_reserve(needed - self.reserved).map_err(|error| {
+                    quota_aware(error, || "failed to measure disk usage".to_string())
+                })?;
             }
             self.reserved = needed;
         }
@@ -1599,7 +1641,8 @@ mod tests {
         symlink("../../outside/shadow", volume.join("d/relative")).unwrap();
         symlink(&outside, volume.join("linked-dir")).unwrap();
 
-        create_archive_in(&Volume::open(&volume).unwrap(),
+        create_archive_in(
+            &Volume::open(&volume).unwrap(),
             &["d".to_string(), "linked-dir".to_string()],
             "",
             "out.zip",
@@ -1607,7 +1650,10 @@ mod tests {
         .unwrap();
 
         let contents = archive_contents(&volume.join("out.zip"));
-        let names = contents.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>();
+        let names = contents
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>();
 
         assert!(names.contains(&"d/sub/keep.txt"), "{names:?}");
         assert!(
@@ -1629,12 +1675,23 @@ mod tests {
         fs::write(volume.join("taken.zip"), "x").unwrap();
         symlink(&outside, volume.join("out")).unwrap();
 
-        create_archive_in(&Volume::open(&volume).unwrap(), &["a.txt".to_string()], "out", "x.zip").unwrap_err();
+        create_archive_in(
+            &Volume::open(&volume).unwrap(),
+            &["a.txt".to_string()],
+            "out",
+            "x.zip",
+        )
+        .unwrap_err();
         assert!(!outside.join("x.zip").exists());
 
-        let error = create_archive_in(&Volume::open(&volume).unwrap(), &["a.txt".to_string()], "", "taken.zip")
-            .unwrap_err()
-            .to_string();
+        let error = create_archive_in(
+            &Volume::open(&volume).unwrap(),
+            &["a.txt".to_string()],
+            "",
+            "taken.zip",
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("already exists"));
         assert_eq!(fs::read_to_string(volume.join("taken.zip")).unwrap(), "x");
     }
@@ -1664,8 +1721,14 @@ mod tests {
 
         extract_archive_in(&Volume::open(&volume).unwrap(), "a.zip", "dest").unwrap();
 
-        assert_eq!(fs::read_to_string(volume.join("dest/plugins/a/b.txt")).unwrap(), "hello");
-        assert_eq!(fs::read_to_string(volume.join("dest/top.txt")).unwrap(), "top");
+        assert_eq!(
+            fs::read_to_string(volume.join("dest/plugins/a/b.txt")).unwrap(),
+            "hello"
+        );
+        assert_eq!(
+            fs::read_to_string(volume.join("dest/top.txt")).unwrap(),
+            "top"
+        );
         // Nothing is staged inside the tenant-writable volume ...
         for entry in fs::read_dir(&volume).unwrap() {
             let name = entry.unwrap().file_name();
@@ -1679,7 +1742,9 @@ mod tests {
             0o700
         );
 
-        let error = extract_archive_in(&Volume::open(&volume).unwrap(), "a.zip", "dest").unwrap_err().to_string();
+        let error = extract_archive_in(&Volume::open(&volume).unwrap(), "a.zip", "dest")
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("already exists"), "{error}");
     }
 
@@ -1734,8 +1799,14 @@ mod tests {
         assert!(!volume.join("host.txt").exists());
     }
 
-    fn write_tar_gz(path: &StdPath, build: impl FnOnce(&mut tar::Builder<flate2::write::GzEncoder<fs::File>>)) {
-        let encoder = flate2::write::GzEncoder::new(fs::File::create(path).unwrap(), flate2::Compression::fast());
+    fn write_tar_gz(
+        path: &StdPath,
+        build: impl FnOnce(&mut tar::Builder<flate2::write::GzEncoder<fs::File>>),
+    ) {
+        let encoder = flate2::write::GzEncoder::new(
+            fs::File::create(path).unwrap(),
+            flate2::Compression::fast(),
+        );
         let mut builder = tar::Builder::new(encoder);
         build(&mut builder);
         builder.into_inner().unwrap().finish().unwrap();
@@ -1769,7 +1840,9 @@ mod tests {
             directory.set_entry_type(tar::EntryType::Directory);
             directory.set_mode(0o755);
             directory.set_size(0);
-            builder.append_data(&mut directory, "mods/", std::io::empty()).unwrap();
+            builder
+                .append_data(&mut directory, "mods/", std::io::empty())
+                .unwrap();
             tar_file(builder, "mods/a/b.jar", b"jar");
             tar_file(builder, "readme.txt", b"hi");
         });
@@ -1780,13 +1853,26 @@ mod tests {
         extract_archive_in(&Volume::open(&volume).unwrap(), "pack.tar.gz", "dest").unwrap();
         extract_archive_in(&Volume::open(&volume).unwrap(), "plain.tar", "").unwrap();
 
-        assert_eq!(fs::read_to_string(volume.join("dest/mods/a/b.jar")).unwrap(), "jar");
-        assert_eq!(fs::read_to_string(volume.join("dest/readme.txt")).unwrap(), "hi");
         assert_eq!(
-            fs::metadata(volume.join("dest/readme.txt")).unwrap().permissions().mode() & 0o777,
+            fs::read_to_string(volume.join("dest/mods/a/b.jar")).unwrap(),
+            "jar"
+        );
+        assert_eq!(
+            fs::read_to_string(volume.join("dest/readme.txt")).unwrap(),
+            "hi"
+        );
+        assert_eq!(
+            fs::metadata(volume.join("dest/readme.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o640
         );
-        assert_eq!(fs::read_to_string(volume.join("world/level.dat")).unwrap(), "level");
+        assert_eq!(
+            fs::read_to_string(volume.join("world/level.dat")).unwrap(),
+            "level"
+        );
 
         let error = extract_archive_in(&Volume::open(&volume).unwrap(), "pack.tar.gz", "dest")
             .unwrap_err()
@@ -1817,7 +1903,9 @@ mod tests {
             let mut header = tar::Header::new_gnu();
             header.set_entry_type(tar::EntryType::Symlink);
             header.set_size(0);
-            builder.append_link(&mut header, "etc", temp.path()).unwrap();
+            builder
+                .append_link(&mut header, "etc", temp.path())
+                .unwrap();
         });
 
         for archive in ["slip.tgz", "link.tgz"] {
@@ -1845,7 +1933,10 @@ mod tests {
     }
 
     fn assert_outside_untouched(outside: &StdPath) {
-        assert_eq!(fs::read_to_string(outside.join("secret.txt")).unwrap(), "secret");
+        assert_eq!(
+            fs::read_to_string(outside.join("secret.txt")).unwrap(),
+            "secret"
+        );
         assert!(outside.join("inner").is_dir());
         assert!(!outside.join("missing").exists());
         let mut names = fs::read_dir(outside)
@@ -1859,8 +1950,11 @@ mod tests {
     #[test]
     fn file_operations_never_follow_symlinks() {
         let (_temp, volume_path, outside) = hostile_volume();
-        fs::set_permissions(outside.join("secret.txt"), fs::Permissions::from_mode(0o600))
-            .unwrap();
+        fs::set_permissions(
+            outside.join("secret.txt"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
         let volume = Volume::open(&volume_path).unwrap();
 
         for parent in ["link", "relative"] {
@@ -1898,7 +1992,11 @@ mod tests {
 
         assert_outside_untouched(&outside);
         assert_eq!(
-            fs::metadata(outside.join("secret.txt")).unwrap().permissions().mode() & 0o777,
+            fs::metadata(outside.join("secret.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o600
         );
     }
@@ -1911,11 +2009,20 @@ mod tests {
         create_directory_in(&volume, "dir", "sub").unwrap();
         create_file_in(&volume, "dir/sub", "new.txt").unwrap();
         write_text_file_in(&volume, "dir/sub/new.txt", "hello").unwrap();
-        assert_eq!(read_text_file_in(&volume, "dir/sub/new.txt").unwrap().contents, "hello");
+        assert_eq!(
+            read_text_file_in(&volume, "dir/sub/new.txt")
+                .unwrap()
+                .contents,
+            "hello"
+        );
         create_file_in(&volume, "dir/sub", "new.txt").unwrap_err();
 
         let listing = list_directory_in(&volume, "").unwrap();
-        let names = listing.entries.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>();
+        let names = listing
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>();
         assert_eq!(names, ["dir"], "symlinks are hidden");
 
         rename_filesystem_entry_in(&volume, "dir/sub/new.txt", "renamed.txt").unwrap();
@@ -1925,7 +2032,10 @@ mod tests {
 
         fs::create_dir(volume_path.join("dest")).unwrap();
         copy_files_in(&volume, &["dir".to_string()], "dest").unwrap();
-        assert_eq!(fs::read_to_string(volume_path.join("dest/dir/sub/a.txt")).unwrap(), "hello");
+        assert_eq!(
+            fs::read_to_string(volume_path.join("dest/dir/sub/a.txt")).unwrap(),
+            "hello"
+        );
         copy_files_in(&volume, &["dir".to_string()], "dir/sub").unwrap_err();
         move_files_in(&volume, &["dest/dir".to_string()], "dir/sub").unwrap();
         assert!(volume_path.join("dir/sub/dir/a.txt").exists());
@@ -1933,7 +2043,11 @@ mod tests {
 
         update_file_permissions_in(&volume, &["dir/a.txt".to_string()], "600").unwrap();
         assert_eq!(
-            fs::metadata(volume_path.join("dir/a.txt")).unwrap().permissions().mode() & 0o777,
+            fs::metadata(volume_path.join("dir/a.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o600
         );
 
@@ -1941,7 +2055,10 @@ mod tests {
         file.write_all(b"uploaded").unwrap();
         drop(file);
         upload.finish(8).unwrap();
-        assert_eq!(fs::read_to_string(volume_path.join("dir/a.txt")).unwrap(), "uploaded");
+        assert_eq!(
+            fs::read_to_string(volume_path.join("dir/a.txt")).unwrap(),
+            "uploaded"
+        );
 
         delete_files_in(&volume, &["dir".to_string()]).unwrap();
         assert!(!volume_path.join("dir").exists());
@@ -1969,7 +2086,9 @@ mod tests {
         ]);
         #[track_caller]
         fn denied(result: Result<()>) {
-            let error = result.expect_err("denylisted path must be refused").to_string();
+            let error = result
+                .expect_err("denylisted path must be refused")
+                .to_string();
             assert!(error.contains("denylist"), "{error}");
         }
 
@@ -1981,36 +2100,77 @@ mod tests {
         denied(create_directory_in(&volume, "", "server.properties"));
         denied(delete_files_in(&volume, &["server.properties".to_string()]));
         denied(delete_files_in(&volume, &["config".to_string()]));
-        denied(rename_filesystem_entry_in(&volume, "server.properties", "free.txt"));
-        denied(rename_filesystem_entry_in(&volume, "notes.txt", "notes.jar"));
+        denied(rename_filesystem_entry_in(
+            &volume,
+            "server.properties",
+            "free.txt",
+        ));
+        denied(rename_filesystem_entry_in(
+            &volume,
+            "notes.txt",
+            "notes.jar",
+        ));
         denied(rename_filesystem_entry_in(&volume, "config", "moved"));
         denied(move_files_in(&volume, &["plugins/a.jar".to_string()], ""));
         denied(copy_files_in(&volume, &["config".to_string()], "plugins"));
-        denied(update_file_permissions_in(&volume, &["server.properties".to_string()], "777"));
+        denied(update_file_permissions_in(
+            &volume,
+            &["server.properties".to_string()],
+            "777",
+        ));
         denied(begin_upload_in(&volume, "", "server.properties", true).map(|_| ()));
-        denied(create_archive_in(&volume, &["notes.txt".to_string()], "", "blocked"));
+        denied(create_archive_in(
+            &volume,
+            &["notes.txt".to_string()],
+            "",
+            "blocked",
+        ));
 
         // Allowed paths still work, including a negated pattern.
-        assert_eq!(read_text_file_in(&volume, "plugins/server.jar").unwrap().contents, "allowed");
-        assert_eq!(read_text_file_in(&volume, "config/ok.yml").unwrap().contents, "ok");
+        assert_eq!(
+            read_text_file_in(&volume, "plugins/server.jar")
+                .unwrap()
+                .contents,
+            "allowed"
+        );
+        assert_eq!(
+            read_text_file_in(&volume, "config/ok.yml")
+                .unwrap()
+                .contents,
+            "ok"
+        );
         copy_files_in(&volume, &["notes.txt".to_string()], "config").unwrap();
 
         // Archives silently leave denied files out.
-        create_archive_in(&volume, &["config".to_string(), "plugins".to_string()], "", "all.zip")
-            .unwrap();
+        create_archive_in(
+            &volume,
+            &["config".to_string(), "plugins".to_string()],
+            "",
+            "all.zip",
+        )
+        .unwrap();
         let names = archive_contents(&volume_path.join("all.zip"))
             .into_iter()
             .map(|(name, _)| name)
             .collect::<Vec<_>>();
         assert!(names.contains(&"config/ok.yml".to_string()), "{names:?}");
-        assert!(names.contains(&"plugins/server.jar".to_string()), "{names:?}");
-        assert!(!names.iter().any(|name| name.ends_with("server.properties") || name.ends_with("a.jar")));
+        assert!(
+            names.contains(&"plugins/server.jar".to_string()),
+            "{names:?}"
+        );
+        assert!(
+            !names
+                .iter()
+                .any(|name| name.ends_with("server.properties") || name.ends_with("a.jar"))
+        );
 
         // Extraction skips members that would land on denied paths.
         fs::create_dir(volume_path.join("out")).unwrap();
         extract_archive_in(&volume, "all.zip", "out").unwrap();
         write_zip(&volume_path.join("evil.zip"), |writer| {
-            writer.start_file("server.properties", zip_options()).unwrap();
+            writer
+                .start_file("server.properties", zip_options())
+                .unwrap();
             writer.write_all(b"overwritten").unwrap();
             writer.start_file("x/evil.jar", zip_options()).unwrap();
             writer.write_all(b"x").unwrap();
@@ -2022,7 +2182,10 @@ mod tests {
         assert!(!volume_path.join("out/x/evil.jar").exists());
         assert!(volume_path.join("out/x/fine.txt").exists());
 
-        assert_eq!(fs::read_to_string(volume_path.join("server.properties")).unwrap(), "secret=1");
+        assert_eq!(
+            fs::read_to_string(volume_path.join("server.properties")).unwrap(),
+            "secret=1"
+        );
         assert!(volume_path.join("plugins/a.jar").exists());
     }
 
@@ -2047,7 +2210,9 @@ mod tests {
         assert!(!volume_path.join("copy/dir").exists());
 
         // Random data does not compress, so the archive cannot fit.
-        let noise = (0..600 * 1024).map(|_| rand::random::<u8>()).collect::<Vec<_>>();
+        let noise = (0..600 * 1024)
+            .map(|_| rand::random::<u8>())
+            .collect::<Vec<_>>();
         fs::write(volume_path.join("dir/big.bin"), &noise).unwrap();
         quota.invalidate();
         over_quota(create_archive_in(&volume, &["dir".to_string()], "", "all"));
@@ -2057,7 +2222,10 @@ mod tests {
         let bomb = temp.path().join("bomb.zip");
         write_zip(&bomb, |writer| {
             writer
-                .start_file("zeros.bin", zip_options().compression_method(zip::CompressionMethod::Deflated))
+                .start_file(
+                    "zeros.bin",
+                    zip_options().compression_method(zip::CompressionMethod::Deflated),
+                )
                 .unwrap();
             writer.write_all(&vec![0u8; 2 * 1024 * 1024]).unwrap();
         });
@@ -2068,13 +2236,19 @@ mod tests {
 
         // The same for a gzipped tar, whose sizes are only known while reading.
         let tar_bomb = temp.path().join("bomb.tar.gz");
-        write_tar_gz(&tar_bomb, |builder| tar_file(builder, "zeros.bin", &vec![0u8; 2 * 1024 * 1024]));
+        write_tar_gz(&tar_bomb, |builder| {
+            tar_file(builder, "zeros.bin", &vec![0u8; 2 * 1024 * 1024])
+        });
         fs::copy(&tar_bomb, volume_path.join("bomb.tar.gz")).unwrap();
         quota.invalidate();
         over_quota(extract_archive_in(&volume, "bomb.tar.gz", ""));
         assert!(!volume_path.join("zeros.bin").exists());
 
-        over_quota(write_text_file_in(&volume, "dir/text.txt", &"x".repeat(600 * 1024)));
+        over_quota(write_text_file_in(
+            &volume,
+            "dir/text.txt",
+            &"x".repeat(600 * 1024),
+        ));
 
         // Uploads get an allowance of the free space (plus a replaced file).
         let (upload, _) = begin_upload_in(&volume, "dir", "new.bin", true).unwrap();
@@ -2103,7 +2277,9 @@ mod tests {
         };
 
         assert!(is_conflict(
-            begin_upload_in(&volume, "", "config.yml", false).err().unwrap()
+            begin_upload_in(&volume, "", "config.yml", false)
+                .err()
+                .unwrap()
         ));
 
         // A file appearing while the body streams is not replaced either.
@@ -2111,23 +2287,35 @@ mod tests {
         file.write_all(b"new").unwrap();
         fs::write(volume_path.join("race.yml"), "theirs").unwrap();
         assert!(is_conflict(upload.finish(3).unwrap_err()));
-        assert_eq!(fs::read_to_string(volume_path.join("race.yml")).unwrap(), "theirs");
+        assert_eq!(
+            fs::read_to_string(volume_path.join("race.yml")).unwrap(),
+            "theirs"
+        );
 
         // New names work without overwrite; overwrite replaces regular files
         // but never directories or symlinks.
         let (upload, mut file) = begin_upload_in(&volume, "", "fresh.yml", false).unwrap();
         file.write_all(b"fresh").unwrap();
         upload.finish(5).unwrap();
-        assert_eq!(fs::read_to_string(volume_path.join("fresh.yml")).unwrap(), "fresh");
+        assert_eq!(
+            fs::read_to_string(volume_path.join("fresh.yml")).unwrap(),
+            "fresh"
+        );
 
         let (upload, mut file) = begin_upload_in(&volume, "", "config.yml", true).unwrap();
         file.write_all(b"replaced").unwrap();
         upload.finish(8).unwrap();
-        assert_eq!(fs::read_to_string(volume_path.join("config.yml")).unwrap(), "replaced");
+        assert_eq!(
+            fs::read_to_string(volume_path.join("config.yml")).unwrap(),
+            "replaced"
+        );
 
         symlink(volume_path.join("config.yml"), volume_path.join("link.yml")).unwrap();
         for (name, expected) in [("plugins", "directory"), ("link.yml", "symlink")] {
-            let error = begin_upload_in(&volume, "", name, true).err().unwrap().to_string();
+            let error = begin_upload_in(&volume, "", name, true)
+                .err()
+                .unwrap()
+                .to_string();
             assert!(error.contains(expected), "{error}");
         }
     }

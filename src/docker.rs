@@ -47,7 +47,9 @@ pub fn image_registry(image: &str) -> &str {
 
 fn is_docker_hub(registry: &str) -> bool {
     matches!(
-        registry.trim_end_matches('/').trim_start_matches("https://"),
+        registry
+            .trim_end_matches('/')
+            .trim_start_matches("https://"),
         "docker.io" | "index.docker.io" | "registry-1.docker.io" | "index.docker.io/v1"
     )
 }
@@ -85,8 +87,11 @@ pub fn apply_registry_auth(
         .tempdir()
         .context("failed to create a registry login directory")?;
     let config = serde_json::json!({ "auths": { key: { "auth": auth } } });
-    write_private(&directory.path().join("config.json"), config.to_string().as_bytes())
-        .context("failed to write the registry login")?;
+    write_private(
+        &directory.path().join("config.json"),
+        config.to_string().as_bytes(),
+    )
+    .context("failed to write the registry login")?;
     command.env("DOCKER_CONFIG", directory.path());
 
     Ok(Some(RegistryAuth(directory)))
@@ -205,7 +210,10 @@ mod tests {
     #[test]
     fn images_are_matched_to_their_registry() {
         assert_eq!(image_registry("ghcr.io/skyport/java:21"), "ghcr.io");
-        assert_eq!(image_registry("registry.local:5000/app"), "registry.local:5000");
+        assert_eq!(
+            image_registry("registry.local:5000/app"),
+            "registry.local:5000"
+        );
         assert_eq!(image_registry("localhost/app"), "localhost");
         assert_eq!(image_registry("eclipse-temurin:21"), "docker.io");
         assert_eq!(image_registry("library/ubuntu"), "docker.io");
@@ -217,16 +225,26 @@ mod tests {
         let registries = std::collections::BTreeMap::from([
             (
                 "ghcr.io".to_string(),
-                RegistryCredentials { username: "bot".into(), password: "s3cret".into() },
+                RegistryCredentials {
+                    username: "bot".into(),
+                    password: "s3cret".into(),
+                },
             ),
             (
                 "docker.io".to_string(),
-                RegistryCredentials { username: "hub".into(), password: "pw".into() },
+                RegistryCredentials {
+                    username: "hub".into(),
+                    password: "pw".into(),
+                },
             ),
         ]);
 
         let mut command = Command::new("docker");
-        assert!(apply_registry_auth(&mut command, &registries, "quay.io/x/y").unwrap().is_none());
+        assert!(
+            apply_registry_auth(&mut command, &registries, "quay.io/x/y")
+                .unwrap()
+                .is_none()
+        );
         assert!(command.as_std().get_envs().next().is_none());
 
         let guard = apply_registry_auth(&mut command, &registries, "ghcr.io/skyport/java:21")
@@ -247,16 +265,26 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
         assert!(!format!("{:?}", registries["ghcr.io"]).contains("s3cret"));
         drop(guard);
         assert!(!directory.exists());
 
         let mut hub = Command::new("docker");
-        let _guard = apply_registry_auth(&mut hub, &registries, "eclipse-temurin:21").unwrap().unwrap();
-        let directory = hub.as_std().get_envs().find_map(|(_, value)| value).unwrap();
-        let config = std::fs::read_to_string(std::path::Path::new(directory).join("config.json")).unwrap();
+        let _guard = apply_registry_auth(&mut hub, &registries, "eclipse-temurin:21")
+            .unwrap()
+            .unwrap();
+        let directory = hub
+            .as_std()
+            .get_envs()
+            .find_map(|(_, value)| value)
+            .unwrap();
+        let config =
+            std::fs::read_to_string(std::path::Path::new(directory).join("config.json")).unwrap();
         assert!(config.contains(DOCKER_HUB_AUTH_KEY));
     }
 }

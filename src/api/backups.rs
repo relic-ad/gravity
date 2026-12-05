@@ -9,14 +9,13 @@ use std::path::{Component, Path as StdPath, PathBuf};
 
 use anyhow::bail;
 
-use crate::config::{project_root, managed_server_volume_path, DaemonConfig};
+use super::{
+    ApiErrorResponse, ApiState, ApiSuccessResponse, WsAuthorizationQuery, authorize_request,
+    ensure_compatible_request, error_response, internal_error, load_managed_server,
+};
+use crate::config::{DaemonConfig, managed_server_volume_path, project_root};
 use crate::quota::{Allowance, QUOTA_EXCEEDED_MESSAGE};
 use crate::volume_fs::{self, Dir, OpenMode, StagingDir};
-use super::{
-    ApiErrorResponse, ApiState, ApiSuccessResponse, WsAuthorizationQuery,
-    authorize_request, ensure_compatible_request, error_response, internal_error,
-    load_managed_server,
-};
 
 /// Accepts only a canonical hyphenated UUID (8-4-4-4-12 hex digits), so a
 /// backup identifier can never smuggle path separators or `..` into a path.
@@ -56,7 +55,10 @@ fn existing_backup_path(root: &StdPath, server_id: u64, backup_uuid: &str) -> Op
 
     let legacy = root.join(format!("{backup_uuid}.tar.gz"));
     if legacy.is_file() {
-        warn!(server_id, backup_uuid, "using an unscoped legacy backup file");
+        warn!(
+            server_id,
+            backup_uuid, "using an unscoped legacy backup file"
+        );
         return Some(legacy);
     }
 
@@ -96,21 +98,15 @@ pub(super) async fn handle_backup(
         .server_registry
         .get_server(server_id)
         .map_err(internal_error)?
-        .ok_or_else(|| {
-            error_response(
-                StatusCode::NOT_FOUND,
-                "Server not found.".to_string(),
-            )
-        })?;
+        .ok_or_else(|| error_response(StatusCode::NOT_FOUND, "Server not found.".to_string()))?;
 
     let volume_path = managed_server_volume_path(server.id).map_err(internal_error)?;
     let backup_uuid = validate_backup_uuid(&payload.backup_uuid)
         .map_err(|error| error_response(StatusCode::UNPROCESSABLE_ENTITY, error.to_string()))?;
     let backups_dir = backups_root().map_err(internal_error)?;
     let server_backups_dir = backups_dir.join(server.id.to_string());
-    std::fs::create_dir_all(&server_backups_dir).map_err(|e| {
-        internal_error(anyhow::anyhow!("failed to create backups directory: {e}"))
-    })?;
+    std::fs::create_dir_all(&server_backups_dir)
+        .map_err(|e| internal_error(anyhow::anyhow!("failed to create backups directory: {e}")))?;
 
     match payload.action.as_str() {
         "create" => {
@@ -170,16 +166,31 @@ pub(super) async fn handle_backup(
                 let _ = state.server_registry.append_console_message(
                     server.id,
                     "system",
-                    &format!("Uploading backup '{}' ({})...", payload.backup_name, format_backup_size(size)),
+                    &format!(
+                        "Uploading backup '{}' ({})...",
+                        payload.backup_name,
+                        format_backup_size(size)
+                    ),
                 );
-                let uploaded = upload_backup_to_s3(&config, server.id, &backup_uuid, &backup_path, size).await;
+                let uploaded =
+                    upload_backup_to_s3(&config, server.id, &backup_uuid, &backup_path, size).await;
                 let _ = std::fs::remove_file(&backup_path);
 
                 if let Err(error) = uploaded {
                     let message = format!("Uploading the backup failed: {error:#}");
                     warn!(server_id = server.id, %message, "backup upload failed");
-                    let _ = state.server_registry.append_console_message(server.id, "system", &message);
-                    let _ = notify_backup_status(&config, server.id, payload.backup_id, "failed", 0, Some(&message)).await;
+                    let _ = state
+                        .server_registry
+                        .append_console_message(server.id, "system", &message);
+                    let _ = notify_backup_status(
+                        &config,
+                        server.id,
+                        payload.backup_id,
+                        "failed",
+                        0,
+                        Some(&message),
+                    )
+                    .await;
 
                     return Err(error_response(StatusCode::BAD_GATEWAY, message));
                 }
@@ -195,9 +206,22 @@ pub(super) async fn handle_backup(
                 ),
             );
 
-            let _ = notify_backup_status(&config, server.id, payload.backup_id, "completed", size, None).await;
+            let _ = notify_backup_status(
+                &config,
+                server.id,
+                payload.backup_id,
+                "completed",
+                size,
+                None,
+            )
+            .await;
 
-            info!(server_id = server.id, backup_id = payload.backup_id, size, "backup created");
+            info!(
+                server_id = server.id,
+                backup_id = payload.backup_id,
+                size,
+                "backup created"
+            );
         }
         "restore" => {
             info!(
@@ -226,13 +250,22 @@ pub(super) async fn handle_backup(
                 if let Err(error) = download_backup_archive(url, &destination).await {
                     let _ = std::fs::remove_file(&destination);
                     let message = format!("Downloading the backup failed: {error:#}");
-                    let _ = notify_backup_status(&config, server.id, payload.backup_id, "failed", 0, Some(&message)).await;
+                    let _ = notify_backup_status(
+                        &config,
+                        server.id,
+                        payload.backup_id,
+                        "failed",
+                        0,
+                        Some(&message),
+                    )
+                    .await;
                     return Err(error_response(StatusCode::BAD_GATEWAY, message));
                 }
                 downloaded = Some(RemoveOnDrop(destination.clone()));
                 destination
             } else {
-                let Some(backup_path) = existing_backup_path(&backups_dir, server.id, &backup_uuid) else {
+                let Some(backup_path) = existing_backup_path(&backups_dir, server.id, &backup_uuid)
+                else {
                     return Err(error_response(
                         StatusCode::NOT_FOUND,
                         "Backup file not found on this node.".to_string(),
@@ -254,7 +287,9 @@ pub(super) async fn handle_backup(
                     restore_backup_archive(&backup_path, &volume_path, disk_limit)
                 })
                 .await
-                .map_err(|e| internal_error(anyhow::anyhow!("backup restore was interrupted: {e}")))?
+                .map_err(|e| {
+                    internal_error(anyhow::anyhow!("backup restore was interrupted: {e}"))
+                })?
             };
 
             if let Err(error) = restore_result {
@@ -296,15 +331,9 @@ pub(super) async fn handle_backup(
                 .invalidate();
             drop(downloaded);
 
-            let _ = notify_backup_status(
-                &config,
-                server.id,
-                payload.backup_id,
-                "completed",
-                0,
-                None,
-            )
-            .await;
+            let _ =
+                notify_backup_status(&config, server.id, payload.backup_id, "completed", 0, None)
+                    .await;
 
             let _ = state.server_registry.append_console_message(
                 server.id,
@@ -312,13 +341,21 @@ pub(super) async fn handle_backup(
                 &format!("Backup '{}' restored successfully.", payload.backup_name),
             );
 
-            info!(server_id = server.id, backup_id = payload.backup_id, "backup restored");
+            info!(
+                server_id = server.id,
+                backup_id = payload.backup_id,
+                "backup restored"
+            );
         }
         "delete" => {
             if let Some(backup_path) = existing_backup_path(&backups_dir, server.id, &backup_uuid) {
                 let _ = std::fs::remove_file(&backup_path);
             }
-            info!(server_id = server.id, backup_id = payload.backup_id, "backup deleted");
+            info!(
+                server_id = server.id,
+                backup_id = payload.backup_id,
+                "backup deleted"
+            );
         }
         _ => {
             return Err(error_response(
@@ -369,9 +406,15 @@ async fn upload_backup_to_s3(
     size: u64,
 ) -> Result<()> {
     let panel_url = config.panel.url.trim_end_matches('/');
-    let secret = config.panel.daemon_secret.as_deref().context("missing daemon secret")?;
+    let secret = config
+        .panel
+        .daemon_secret
+        .as_deref()
+        .context("missing daemon secret")?;
     let response = crate::http::client()
-        .post(format!("{panel_url}/api/daemon/servers/{server_id}/backups/{backup_uuid}/upload"))
+        .post(format!(
+            "{panel_url}/api/daemon/servers/{server_id}/backups/{backup_uuid}/upload"
+        ))
         .bearer_auth(secret)
         .json(&serde_json::json!({
             "uuid": config.daemon.uuid,
@@ -383,9 +426,15 @@ async fn upload_backup_to_s3(
         .await
         .context("the panel could not be reached")?;
     if !response.status().is_success() {
-        bail!("the panel refused to start the upload ({})", response.status());
+        bail!(
+            "the panel refused to start the upload ({})",
+            response.status()
+        );
     }
-    let plan: UploadPlan = response.json().await.context("the panel's upload plan is invalid")?;
+    let plan: UploadPlan = response
+        .json()
+        .await
+        .context("the panel's upload plan is invalid")?;
 
     let client = s3_client()?;
     match upload_parts(&client, archive, size, &plan).await {
@@ -397,19 +446,30 @@ async fn upload_backup_to_s3(
     }
 }
 
-async fn upload_parts(client: &reqwest::Client, archive: &StdPath, size: u64, plan: &UploadPlan) -> Result<()> {
+async fn upload_parts(
+    client: &reqwest::Client,
+    archive: &StdPath,
+    size: u64,
+    plan: &UploadPlan,
+) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
     let expected_parts = size.div_ceil(plan.part_size.max(1)).max(1);
     if plan.part_size == 0 || plan.parts.len() as u64 != expected_parts {
-        bail!("the panel planned {} parts of {} bytes for {size} bytes", plan.parts.len(), plan.part_size);
+        bail!(
+            "the panel planned {} parts of {} bytes for {size} bytes",
+            plan.parts.len(),
+            plan.part_size
+        );
     }
 
     let mut etags = Vec::with_capacity(plan.parts.len());
     for (index, url) in plan.parts.iter().enumerate() {
         let offset = index as u64 * plan.part_size;
         let length = plan.part_size.min(size - offset.min(size));
-        let mut file = tokio::fs::File::open(archive).await.context("failed to open the archive")?;
+        let mut file = tokio::fs::File::open(archive)
+            .await
+            .context("failed to open the archive")?;
         file.seek(std::io::SeekFrom::Start(offset)).await?;
         let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file.take(length)));
 
@@ -419,7 +479,13 @@ async fn upload_parts(client: &reqwest::Client, archive: &StdPath, size: u64, pl
             .body(body)
             .send()
             .await
-            .map_err(|error| anyhow::anyhow!("part {} could not be sent: {}", index + 1, super::without_url(&error)))?;
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "part {} could not be sent: {}",
+                    index + 1,
+                    super::without_url(&error)
+                )
+            })?;
         if !response.status().is_success() {
             bail!("storage refused part {} ({})", index + 1, response.status());
         }
@@ -437,7 +503,12 @@ async fn upload_parts(client: &reqwest::Client, archive: &StdPath, size: u64, pl
         .body(complete_multipart_body(&etags))
         .send()
         .await
-        .map_err(|error| anyhow::anyhow!("the upload could not be completed: {}", super::without_url(&error)))?;
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "the upload could not be completed: {}",
+                super::without_url(&error)
+            )
+        })?;
     let status = response.status();
     // S3 can answer 200 with an error document when completion fails late.
     let body = response.text().await.unwrap_or_default();
@@ -451,8 +522,14 @@ async fn upload_parts(client: &reqwest::Client, archive: &StdPath, size: u64, pl
 fn complete_multipart_body(etags: &[String]) -> String {
     let mut body = String::from("<CompleteMultipartUpload>");
     for (index, etag) in etags.iter().enumerate() {
-        let etag = etag.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-        body.push_str(&format!("<Part><PartNumber>{}</PartNumber><ETag>{etag}</ETag></Part>", index + 1));
+        let etag = etag
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        body.push_str(&format!(
+            "<Part><PartNumber>{}</PartNumber><ETag>{etag}</ETag></Part>",
+            index + 1
+        ));
     }
     body.push_str("</CompleteMultipartUpload>");
     body
@@ -469,16 +546,25 @@ async fn download_backup_archive(url: &str, destination: &StdPath) -> Result<u64
         .get(url)
         .send()
         .await
-        .map_err(|error| anyhow::anyhow!("storage could not be reached: {}", super::without_url(&error)))?;
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "storage could not be reached: {}",
+                super::without_url(&error)
+            )
+        })?;
     if !response.status().is_success() {
         bail!("storage answered {}", response.status());
     }
 
-    let mut file = tokio::fs::File::create(destination).await.context("failed to create the download file")?;
+    let mut file = tokio::fs::File::create(destination)
+        .await
+        .context("failed to create the download file")?;
     let mut written = 0u64;
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| anyhow::anyhow!("the download broke off: {}", super::without_url(&error)))?;
+        let chunk = chunk.map_err(|error| {
+            anyhow::anyhow!("the download broke off: {}", super::without_url(&error))
+        })?;
         file.write_all(&chunk).await?;
         written += chunk.len() as u64;
     }
@@ -516,11 +602,7 @@ pub(super) async fn download_backup(
         .await
         .map_err(|e| internal_error(anyhow::anyhow!("failed to open backup: {e}")))?;
 
-    let _size = file
-        .metadata()
-        .await
-        .map(|m| m.len())
-        .unwrap_or(0);
+    let _size = file.metadata().await.map(|m| m.len()).unwrap_or(0);
 
     let stream = ReaderStream::new(file);
     let body = Body::from_stream(stream);
@@ -566,13 +648,12 @@ pub(super) async fn notify_backup_status(
         .as_deref()
         .context("missing daemon secret")?;
 
-    let daemon_uuid = config
-        .daemon
-        .uuid
-        .as_str();
+    let daemon_uuid = config.daemon.uuid.as_str();
 
     crate::http::client()
-        .post(format!("{panel_url}/api/daemon/servers/{server_id}/runtime"))
+        .post(format!(
+            "{panel_url}/api/daemon/servers/{server_id}/runtime"
+        ))
         .bearer_auth(daemon_secret)
         .json(&serde_json::json!({
             "uuid": daemon_uuid,
@@ -599,7 +680,11 @@ pub(super) async fn notify_backup_status(
 /// against `limit`. Only then is the volume emptied (descriptor-based,
 /// unlinking links rather than following them) and the staged entries
 /// renamed in.
-pub(super) fn restore_backup_archive(archive: &StdPath, volume_path: &StdPath, limit: u64) -> Result<()> {
+pub(super) fn restore_backup_archive(
+    archive: &StdPath,
+    volume_path: &StdPath,
+    limit: u64,
+) -> Result<()> {
     std::fs::create_dir_all(volume_path)
         .with_context(|| format!("failed to create {}", volume_path.display()))?;
     let file = std::fs::File::open(archive)
@@ -668,7 +753,10 @@ pub(super) fn unpack_tar_gz_cancellable(
         }
 
         let mut entry = entry.context("The backup could not be read.")?;
-        let path = entry.path().context("The backup could not be read.")?.into_owned();
+        let path = entry
+            .path()
+            .context("The backup could not be read.")?
+            .into_owned();
         let components = tar_member_components(&path)?;
 
         let Some((name, parents)) = components.split_last() else {
@@ -782,7 +870,10 @@ pub(super) fn unpack_tar_gz_cancellable(
 }
 
 fn path_of(components: &[std::ffi::OsString]) -> PathBuf {
-    components.iter().map(|component| component.as_os_str()).collect()
+    components
+        .iter()
+        .map(|component| component.as_os_str())
+        .collect()
 }
 
 fn quota_or(error: std::io::Error, display: &str) -> anyhow::Error {
@@ -827,7 +918,10 @@ mod tests {
         assert_eq!(existing_backup_path(root.path(), 8, uuid), None);
     }
 
-    fn tar_gz(path: &StdPath, build: impl FnOnce(&mut tar::Builder<flate2::write::GzEncoder<std::fs::File>>)) {
+    fn tar_gz(
+        path: &StdPath,
+        build: impl FnOnce(&mut tar::Builder<flate2::write::GzEncoder<std::fs::File>>),
+    ) {
         let encoder = flate2::write::GzEncoder::new(
             std::fs::File::create(path).unwrap(),
             flate2::Compression::fast(),
@@ -879,15 +973,30 @@ mod tests {
             append_file(builder, "./world/level.dat", b"level");
             append_file(builder, "server.properties", b"motd=hi");
             raw_entry(builder, b"link", tar::EntryType::Symlink, Some("/etc"), b"");
-            raw_entry(builder, b"hard", tar::EntryType::Link, Some("server.properties"), b"");
+            raw_entry(
+                builder,
+                b"hard",
+                tar::EntryType::Link,
+                Some("server.properties"),
+                b"",
+            );
         });
 
         restore_backup_archive(&archive, &volume, 1024 * 1024).unwrap();
 
         assert!(!volume.join("old").exists());
-        assert_eq!(std::fs::read_to_string(volume.join("world/level.dat")).unwrap(), "level");
-        assert_eq!(std::fs::read_to_string(volume.join("hard")).unwrap(), "motd=hi");
-        assert_eq!(std::fs::read_link(volume.join("link")).unwrap(), StdPath::new("/etc"));
+        assert_eq!(
+            std::fs::read_to_string(volume.join("world/level.dat")).unwrap(),
+            "level"
+        );
+        assert_eq!(
+            std::fs::read_to_string(volume.join("hard")).unwrap(),
+            "motd=hi"
+        );
+        assert_eq!(
+            std::fs::read_link(volume.join("link")).unwrap(),
+            StdPath::new("/etc")
+        );
     }
 
     #[test]
@@ -902,8 +1011,20 @@ mod tests {
         let through_link = temp.path().join("link.tar.gz");
         let outside_str = outside.to_string_lossy().into_owned();
         tar_gz(&through_link, |builder| {
-            raw_entry(builder, b"cron.d", tar::EntryType::Symlink, Some(&outside_str), b"");
-            raw_entry(builder, b"cron.d/evil", tar::EntryType::Regular, None, b"pwned");
+            raw_entry(
+                builder,
+                b"cron.d",
+                tar::EntryType::Symlink,
+                Some(&outside_str),
+                b"",
+            );
+            raw_entry(
+                builder,
+                b"cron.d/evil",
+                tar::EntryType::Regular,
+                None,
+                b"pwned",
+            );
         });
         let traversal = temp.path().join("traversal.tar.gz");
         tar_gz(&traversal, |builder| {
@@ -911,18 +1032,33 @@ mod tests {
         });
         let absolute = temp.path().join("absolute.tar.gz");
         tar_gz(&absolute, |builder| {
-            raw_entry(builder, b"/tmp/evil", tar::EntryType::Regular, None, b"pwned");
+            raw_entry(
+                builder,
+                b"/tmp/evil",
+                tar::EntryType::Regular,
+                None,
+                b"pwned",
+            );
         });
         let hardlink = temp.path().join("hardlink.tar.gz");
         tar_gz(&hardlink, |builder| {
-            raw_entry(builder, b"h", tar::EntryType::Link, Some("../outside/secret"), b"");
+            raw_entry(
+                builder,
+                b"h",
+                tar::EntryType::Link,
+                Some("../outside/secret"),
+                b"",
+            );
         });
         std::fs::write(outside.join("secret"), "secret").unwrap();
 
         for archive in [&through_link, &traversal, &absolute, &hardlink] {
             restore_backup_archive(archive, &volume, 1024 * 1024).expect_err("must be refused");
             // A failed restore leaves the volume untouched.
-            assert_eq!(std::fs::read_to_string(volume.join("keep")).unwrap(), "keep");
+            assert_eq!(
+                std::fs::read_to_string(volume.join("keep")).unwrap(),
+                "keep"
+            );
         }
 
         assert!(!outside.join("evil").exists());
@@ -943,7 +1079,10 @@ mod tests {
 
         let error = restore_backup_archive(&archive, &volume, 1024 * 1024).unwrap_err();
         assert_eq!(error.to_string(), QUOTA_EXCEEDED_MESSAGE);
-        assert_eq!(std::fs::read_to_string(volume.join("keep")).unwrap(), "keep");
+        assert_eq!(
+            std::fs::read_to_string(volume.join("keep")).unwrap(),
+            "keep"
+        );
         assert!(!volume.join("zeros").exists());
     }
 
@@ -1024,7 +1163,9 @@ mod tests {
         std::fs::write(&archive, b"0123456789").unwrap();
         let uuid = "11111111-2222-3333-4444-555555555555";
 
-        upload_backup_to_s3(&config, 1, uuid, &archive, 10).await.expect("uploaded");
+        upload_backup_to_s3(&config, 1, uuid, &archive, 10)
+            .await
+            .expect("uploaded");
         {
             let storage = storage.lock().unwrap();
             assert_eq!(storage.parts[&1], b"0123");
@@ -1043,8 +1184,13 @@ mod tests {
             assert!(!storage.aborted);
         }
 
-        *storage.lock().unwrap() = Storage { fail_part: Some(2), ..Default::default() };
-        let error = upload_backup_to_s3(&config, 1, uuid, &archive, 10).await.unwrap_err();
+        *storage.lock().unwrap() = Storage {
+            fail_part: Some(2),
+            ..Default::default()
+        };
+        let error = upload_backup_to_s3(&config, 1, uuid, &archive, 10)
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("part 2"), "{error}");
         assert!(storage.lock().unwrap().aborted);
         assert!(storage.lock().unwrap().completed.is_none());
@@ -1052,13 +1198,22 @@ mod tests {
         let empty = dir.path().join("empty.tar.gz");
         std::fs::write(&empty, b"").unwrap();
         *storage.lock().unwrap() = Storage::default();
-        upload_backup_to_s3(&config, 1, uuid, &empty, 0).await.expect("an empty archive is one empty part");
+        upload_backup_to_s3(&config, 1, uuid, &empty, 0)
+            .await
+            .expect("an empty archive is one empty part");
         assert_eq!(storage.lock().unwrap().parts[&1], b"");
 
         let destination = dir.path().join("download");
-        assert_eq!(download_backup_archive(&format!("{base}/bucket/key"), &destination).await.unwrap(), 13);
+        assert_eq!(
+            download_backup_archive(&format!("{base}/bucket/key"), &destination)
+                .await
+                .unwrap(),
+            13
+        );
         assert_eq!(std::fs::read(&destination).unwrap(), b"archive-bytes");
-        let error = download_backup_archive(&format!("{base}/missing"), &destination).await.unwrap_err();
+        let error = download_backup_archive(&format!("{base}/missing"), &destination)
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("404"), "{error}");
     }
 

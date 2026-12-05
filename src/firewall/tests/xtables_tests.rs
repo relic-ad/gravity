@@ -45,7 +45,13 @@ impl Xtables {
     }
 }
 
-fn rule(id: u64, direction: &str, action: &str, source: &str, port: Option<u64>) -> ManagedServerFirewallRule {
+fn rule(
+    id: u64,
+    direction: &str,
+    action: &str,
+    source: &str,
+    port: Option<u64>,
+) -> ManagedServerFirewallRule {
     ManagedServerFirewallRule {
         id,
         direction: direction.to_string(),
@@ -77,7 +83,10 @@ async fn rules_are_applied_per_family_to_the_container_addresses() {
     let outbound = rule(2, "egress", "deny", "198.51.100.7", None);
     let inbound_v6 = rule(3, "inbound", "deny", "2001:db8::/32", None);
     server.firewall_rules = vec![inbound.clone(), outbound.clone(), inbound_v6];
-    container_networks(server.id, r#"{"bridge":{"IPAddress":"172.17.0.9","GlobalIPv6Address":""}}"#);
+    container_networks(
+        server.id,
+        r#"{"bridge":{"IPAddress":"172.17.0.9","GlobalIPv6Address":""}}"#,
+    );
     let chain_in = inbound_chain_name(server.id);
     let chain_out = outbound_chain_name(server.id);
     let xtables = Xtables::new(&format!(
@@ -94,23 +103,51 @@ esac"#
     xtables.run(sync_server_firewall(&server)).await;
 
     let append = |rule: &ManagedServerFirewallRule, chain: &str| {
-        call("iptables", &build_rule_append_args(chain, &validate_firewall_rule(rule).unwrap()))
+        call(
+            "iptables",
+            &build_rule_append_args(chain, &validate_firewall_rule(rule).unwrap()),
+        )
     };
     assert_eq!(
         xtables.calls(),
         vec![
             "iptables -w 5 -S DOCKER-USER".to_string(),
-            call("iptables", &strings(&["-D", "DOCKER-USER", "-d", "172.17.0.3/32", "-j", &chain_in])),
+            call(
+                "iptables",
+                &strings(&["-D", "DOCKER-USER", "-d", "172.17.0.3/32", "-j", &chain_in])
+            ),
             call("iptables", &strings(&["-N", &chain_in])),
             call("iptables", &strings(&["-F", &chain_in])),
             append(&inbound, &chain_in),
             call("iptables", &strings(&["-A", &chain_in, "-j", "RETURN"])),
-            call("iptables", &strings(&["-I", "DOCKER-USER", "1", "-d", "172.17.0.9", "-j", &chain_in])),
+            call(
+                "iptables",
+                &strings(&[
+                    "-I",
+                    "DOCKER-USER",
+                    "1",
+                    "-d",
+                    "172.17.0.9",
+                    "-j",
+                    &chain_in
+                ])
+            ),
             call("iptables", &strings(&["-N", &chain_out])),
             call("iptables", &strings(&["-F", &chain_out])),
             append(&outbound, &chain_out),
             call("iptables", &strings(&["-A", &chain_out, "-j", "RETURN"])),
-            call("iptables", &strings(&["-I", "DOCKER-USER", "1", "-s", "172.17.0.9", "-j", &chain_out])),
+            call(
+                "iptables",
+                &strings(&[
+                    "-I",
+                    "DOCKER-USER",
+                    "1",
+                    "-s",
+                    "172.17.0.9",
+                    "-j",
+                    &chain_out
+                ])
+            ),
             // The container has no IPv6 address: stale IPv6 chains go.
             "ip6tables -w 5 -S DOCKER-USER".to_string(),
             call("ip6tables", &strings(&["-F", &chain_in])),
@@ -119,7 +156,9 @@ esac"#
             call("ip6tables", &strings(&["-X", &chain_out])),
         ]
     );
-    assert!(append(&inbound, &chain_in).ends_with("-s 203.0.113.0/24 -p tcp --dport 25565 -j RETURN"));
+    assert!(
+        append(&inbound, &chain_in).ends_with("-s 203.0.113.0/24 -p tcp --dport 25565 -j RETURN")
+    );
 }
 
 #[tokio::test]
@@ -150,7 +189,15 @@ async fn families_without_rules_are_torn_down() {
     assert_eq!(calls[5], "ip6tables -w 5 -S DOCKER-USER");
     assert!(calls.contains(&call(
         "ip6tables",
-        &strings(&["-I", "DOCKER-USER", "1", "-d", "2001:db8::4", "-j", &chain_in])
+        &strings(&[
+            "-I",
+            "DOCKER-USER",
+            "1",
+            "-d",
+            "2001:db8::4",
+            "-j",
+            &chain_in
+        ])
     )));
     // Outbound has no IPv6 rules either: its chain is flushed and deleted.
     assert!(calls.contains(&call("ip6tables", &strings(&["-X", &chain_out]))));
@@ -177,11 +224,20 @@ esac"#
             xtables.calls(),
             vec![
                 "iptables -w 5 -S DOCKER-USER".to_string(),
-                call("iptables", &strings(&["-D", "DOCKER-USER", "-d", "172.17.0.3/32", "-j", &chain_in])),
+                call(
+                    "iptables",
+                    &strings(&["-D", "DOCKER-USER", "-d", "172.17.0.3/32", "-j", &chain_in])
+                ),
                 call("iptables", &strings(&["-F", &chain_in])),
                 call("iptables", &strings(&["-X", &chain_in])),
-                call("iptables", &strings(&["-F", &outbound_chain_name(server.id)])),
-                call("iptables", &strings(&["-X", &outbound_chain_name(server.id)])),
+                call(
+                    "iptables",
+                    &strings(&["-F", &outbound_chain_name(server.id)])
+                ),
+                call(
+                    "iptables",
+                    &strings(&["-X", &outbound_chain_name(server.id)])
+                ),
                 "ip6tables -w 5 -S DOCKER-USER".to_string(),
             ]
         );
@@ -223,10 +279,21 @@ esac"#,
     let calls = xtables.calls();
     let chain_in = inbound_chain_name(server.id);
     // Every command still ran after the tolerated and the failed one.
-    assert!(calls.iter().any(|call| call.contains("--dport 2 ")), "{calls:?}");
+    assert!(
+        calls.iter().any(|call| call.contains("--dport 2 ")),
+        "{calls:?}"
+    );
     assert!(calls.contains(&call(
         "iptables",
-        &strings(&["-I", "DOCKER-USER", "1", "-d", "172.17.0.5", "-j", &chain_in])
+        &strings(&[
+            "-I",
+            "DOCKER-USER",
+            "1",
+            "-d",
+            "172.17.0.5",
+            "-j",
+            &chain_in
+        ])
     )));
 }
 
@@ -253,9 +320,8 @@ async fn a_missing_docker_user_chain_skips_enforcement() {
     let mut server = support::server(500_007);
     server.firewall_rules = vec![rule(1, "inbound", "allow", "203.0.113.1", None)];
     container_networks(server.id, r#"{"bridge":{"IPAddress":"172.17.0.7"}}"#);
-    let xtables = Xtables::new(
-        r#"echo "iptables: No chain/target/match by that name." >&2; exit 1"#,
-    );
+    let xtables =
+        Xtables::new(r#"echo "iptables: No chain/target/match by that name." >&2; exit 1"#);
 
     xtables.run(sync_server_firewall(&server)).await;
 
@@ -297,12 +363,16 @@ fn firewall_errors_are_classified() {
     ] {
         assert!(is_missing_chain_or_rule_error(missing), "{missing}");
     }
-    assert!(!is_missing_chain_or_rule_error("Permission denied (you must be root)"));
+    assert!(!is_missing_chain_or_rule_error(
+        "Permission denied (you must be root)"
+    ));
 }
 
 #[tokio::test]
 async fn missing_iptables_is_reported_as_not_found() {
-    let error = run_xtables(IpFamily::V4, &["-S".to_string()]).await.unwrap_err();
+    let error = run_xtables(IpFamily::V4, &["-S".to_string()])
+        .await
+        .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::NotFound);
     assert_eq!(IpFamily::V6.binary(), "ip6tables");
 }
@@ -315,7 +385,14 @@ fn jump_deletes_are_parsed_from_short_and_long_rules() {
         parse_docker_user_jump_delete_args(listing, "SKYPORT-SRV-1"),
         vec![
             strings(&["-D", "DOCKER-USER", "-j", "SKYPORT-SRV-1"]),
-            strings(&["-D", "DOCKER-USER", "-d", "172.17.0.2/32", "-j", "SKYPORT-SRV-1"]),
+            strings(&[
+                "-D",
+                "DOCKER-USER",
+                "-d",
+                "172.17.0.2/32",
+                "-j",
+                "SKYPORT-SRV-1"
+            ]),
         ]
     );
     assert!(parse_docker_user_jump_delete_args(listing, "SKYPORT-SRV-2").is_empty());

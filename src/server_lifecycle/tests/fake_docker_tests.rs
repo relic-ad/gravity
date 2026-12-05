@@ -62,14 +62,22 @@ impl Fixture {
     }
 
     fn status(&self, id: u64) -> String {
-        self.registry.get_server_status(id).unwrap().unwrap_or_default()
+        self.registry
+            .get_server_status(id)
+            .unwrap()
+            .unwrap_or_default()
     }
 
     fn reported_statuses(&self, id: u64) -> Vec<String> {
         self.panel
             .requests_to(&format!("/api/daemon/servers/{id}/runtime"))
             .into_iter()
-            .map(|request| request.body["status"].as_str().unwrap_or_default().to_string())
+            .map(|request| {
+                request.body["status"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
             .collect()
     }
 }
@@ -86,16 +94,29 @@ async fn a_server_without_an_install_script_boots_until_the_startup_marker() {
         name: "lan".to_string(),
     }];
     let volume = f.add(&server);
-    std::fs::write(volume.join("config.yml"), "listeners:\n- host: 0.0.0.0:25577\n").unwrap();
+    std::fs::write(
+        volume.join("config.yml"),
+        "listeners:\n- host: 0.0.0.0:25577\n",
+    )
+    .unwrap();
     let docker = healthy_runtime(server.id, "Loading\\nDone (3.2s)!\\n");
     docker.on("network-connect", "exit 0");
 
-    reconcile_one(f.registry.clone(), server.id, f.config.clone(), CancellationToken::new()).await;
+    reconcile_one(
+        f.registry.clone(),
+        server.id,
+        f.config.clone(),
+        CancellationToken::new(),
+    )
+    .await;
 
     assert_eq!(f.status(server.id), "running");
     let record = f.registry.get_server(server.id).unwrap().unwrap();
     assert_eq!(record.container_id.as_deref(), Some("container-abc"));
-    assert_eq!(std::fs::read_to_string(volume.join("eula.txt")).unwrap(), "eula=true\n");
+    assert_eq!(
+        std::fs::read_to_string(volume.join("eula.txt")).unwrap(),
+        "eula=true\n"
+    );
     assert_eq!(
         std::fs::read_to_string(volume.join("server.properties")).unwrap(),
         format!("server-port={}\n", server.allocation.port)
@@ -114,19 +135,42 @@ async fn a_server_without_an_install_script_boots_until_the_startup_marker() {
         "Loading",
         "Startup matcher detected. Marking server running.",
     ] {
-        assert!(console_contains(&f.registry, server.id, line), "missing {line:?}: {:?}", support::console(&f.registry, server.id));
+        assert!(
+            console_contains(&f.registry, server.id, line),
+            "missing {line:?}: {:?}",
+            support::console(&f.registry, server.id)
+        );
     }
-    assert_eq!(f.reported_statuses(server.id), vec!["installing", "offline", "starting", "running"]);
+    assert_eq!(
+        f.reported_statuses(server.id),
+        vec!["installing", "offline", "starting", "running"]
+    );
     let run = docker.calls_starting("run -d").pop().unwrap();
     assert!(run.contains("--name skyport-server-200001"), "{run}");
     assert!(run.ends_with("skyport-image-200001"), "{run}");
-    assert!(docker.calls().contains(&"rm -f skyport-server-200001".to_string()));
+    assert!(
+        docker
+            .calls()
+            .contains(&"rm -f skyport-server-200001".to_string())
+    );
 
     // The log follower attaches after startup.
     assert!(
-        eventually(Duration::from_secs(5), || console_contains(&f.registry, server.id, "after start")).await
+        eventually(Duration::from_secs(5), || console_contains(
+            &f.registry,
+            server.id,
+            "after start"
+        ))
+        .await
     );
-    assert!(eventually(Duration::from_secs(5), || console_contains(&f.registry, server.id, "warn after start")).await);
+    assert!(
+        eventually(Duration::from_secs(5), || console_contains(
+            &f.registry,
+            server.id,
+            "warn after start"
+        ))
+        .await
+    );
     std::fs::write(docker.dir.join("stopped"), "").unwrap();
     assert!(eventually(Duration::from_secs(5), || !is_followed(server.id)).await);
 }
@@ -158,23 +202,46 @@ async fn install_output_is_logged_and_failures_mark_the_install_failed() {
     );
 
     // Privileged installs need the operator's consent.
-    reconcile_one(f.registry.clone(), server.id, f.config.clone(), CancellationToken::new()).await;
+    reconcile_one(
+        f.registry.clone(),
+        server.id,
+        f.config.clone(),
+        CancellationToken::new(),
+    )
+    .await;
     assert_eq!(f.status(server.id), "install_failed");
     assert!(console_contains(&f.registry, server.id, "privileged"));
     assert!(docker.calls_starting("run").is_empty());
 
     let mut config = f.config.clone();
     config.docker.allow_privileged_installs = true;
-    f.registry.set_server_runtime(server.id, "pending", None, None).unwrap();
-    reconcile_one(f.registry.clone(), server.id, config.clone(), CancellationToken::new()).await;
+    f.registry
+        .set_server_runtime(server.id, "pending", None, None)
+        .unwrap();
+    reconcile_one(
+        f.registry.clone(),
+        server.id,
+        config.clone(),
+        CancellationToken::new(),
+    )
+    .await;
     assert_eq!(f.status(server.id), "install_failed");
     let record = f.registry.get_server(server.id).unwrap().unwrap();
-    assert_eq!(record.last_error.as_deref(), Some("Installation failed with exit code 3."));
+    assert_eq!(
+        record.last_error.as_deref(),
+        Some("Installation failed with exit code 3.")
+    );
     let log = std::fs::read_to_string(volume.join("install.log")).unwrap();
-    assert!(log.contains("[system] Running install container debian:bookworm..."), "{log}");
+    assert!(
+        log.contains("[system] Running install container debian:bookworm..."),
+        "{log}"
+    );
     assert!(log.contains("[install] installing"), "{log}");
     assert!(log.contains("[install] apt warning"), "{log}");
-    assert!(log.contains("[system] Installation failed with exit code 3."), "{log}");
+    assert!(
+        log.contains("[system] Installation failed with exit code 3."),
+        "{log}"
+    );
     let install = docker.calls_starting("run --rm").pop().unwrap();
     for part in [
         "--name skyport-install-200011",
@@ -192,18 +259,44 @@ async fn install_output_is_logged_and_failures_mark_the_install_failed() {
         "run",
         r#"case "$*" in *--rm*) echo installed; exit 0;; esac; echo container-abc"#,
     );
-    f.registry.set_server_runtime(server.id, "installing", None, None).unwrap();
-    reconcile_one(f.registry.clone(), server.id, config.clone(), CancellationToken::new()).await;
+    f.registry
+        .set_server_runtime(server.id, "installing", None, None)
+        .unwrap();
+    reconcile_one(
+        f.registry.clone(),
+        server.id,
+        config.clone(),
+        CancellationToken::new(),
+    )
+    .await;
     assert_eq!(f.status(server.id), "running");
     let log = std::fs::read_to_string(volume.join("install.log")).unwrap();
-    assert!(log.starts_with("[system] Preparing volume directory..."), "the log is reset: {log}");
-    assert!(log.contains("Installation completed successfully."), "{log}");
+    assert!(
+        log.starts_with("[system] Preparing volume directory..."),
+        "the log is reset: {log}"
+    );
+    assert!(
+        log.contains("Installation completed successfully."),
+        "{log}"
+    );
 
     // A failing first boot leaves the installed server offline.
     docker.on("pull", "exit 1").on("image-inspect", "exit 1");
-    f.registry.set_server_runtime(server.id, "installing", None, None).unwrap();
-    reconcile_one(f.registry.clone(), server.id, config, CancellationToken::new()).await;
-    assert!(console_contains(&f.registry, server.id, "Initial startup failed after installation"));
+    f.registry
+        .set_server_runtime(server.id, "installing", None, None)
+        .unwrap();
+    reconcile_one(
+        f.registry.clone(),
+        server.id,
+        config,
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(console_contains(
+        &f.registry,
+        server.id,
+        "Initial startup failed after installation"
+    ));
     assert_eq!(f.status(server.id), "offline");
 }
 
@@ -220,22 +313,46 @@ async fn image_pull_failures_fall_back_to_a_local_copy() {
 
     // No local copy either: the boot fails and the server goes offline.
     docker.on("inspect", "echo 'Error: No such object' >&2; exit 1");
-    reconcile_one(f.registry.clone(), server.id, f.config.clone(), CancellationToken::new()).await;
+    reconcile_one(
+        f.registry.clone(),
+        server.id,
+        f.config.clone(),
+        CancellationToken::new(),
+    )
+    .await;
     assert_eq!(f.status(server.id), "offline");
-    assert!(console_contains(&f.registry, server.id, "Reconciliation failed: failed to pull runtime image"));
+    assert!(console_contains(
+        &f.registry,
+        server.id,
+        "Reconciliation failed: failed to pull runtime image"
+    ));
 
     // With a local copy the boot continues.
     let docker = healthy_runtime(server.id, "Done (1s)\\n");
-    docker.on("pull", "exit 1").on("image-inspect", "echo sha256:abc");
+    docker
+        .on("pull", "exit 1")
+        .on("image-inspect", "echo sha256:abc");
     // Not running yet when the reconciler looks, running once started.
     docker.on(
         "inspect",
         r#"case "$*" in *.Id*) echo container-abc;; *) if [ -f "$dir/started" ]; then echo true; else echo false; fi;; esac"#,
     );
     docker.on("run", r#"touch "$dir/started"; echo container-abc"#);
-    f.registry.set_server_runtime(server.id, "starting", None, None).unwrap();
-    reconcile_one(f.registry.clone(), server.id, f.config.clone(), CancellationToken::new()).await;
-    assert!(console_contains(&f.registry, server.id, "Could not pull the runtime image, using the local copy."));
+    f.registry
+        .set_server_runtime(server.id, "starting", None, None)
+        .unwrap();
+    reconcile_one(
+        f.registry.clone(),
+        server.id,
+        f.config.clone(),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(console_contains(
+        &f.registry,
+        server.id,
+        "Could not pull the runtime image, using the local copy."
+    ));
     assert_eq!(f.status(server.id), "running");
     std::fs::remove_file(docker.dir.join("started")).unwrap();
 }
@@ -252,7 +369,13 @@ async fn run_failures_are_reported_and_port_conflicts_are_retried() {
     docker.on("inspect", "echo false");
     docker.on("run", "echo 'invalid reference format' >&2; exit 125");
 
-    reconcile_one(f.registry.clone(), server.id, f.config.clone(), CancellationToken::new()).await;
+    reconcile_one(
+        f.registry.clone(),
+        server.id,
+        f.config.clone(),
+        CancellationToken::new(),
+    )
+    .await;
     assert_eq!(f.status(server.id), "offline");
     let record = f.registry.get_server(server.id).unwrap().unwrap();
     assert_eq!(
@@ -262,26 +385,49 @@ async fn run_failures_are_reported_and_port_conflicts_are_retried() {
 
     // Silent failure.
     docker.on("run", "exit 125");
-    f.registry.set_server_runtime(server.id, "starting", None, None).unwrap();
-    reconcile_one(f.registry.clone(), server.id, f.config.clone(), CancellationToken::new()).await;
+    f.registry
+        .set_server_runtime(server.id, "starting", None, None)
+        .unwrap();
+    reconcile_one(
+        f.registry.clone(),
+        server.id,
+        f.config.clone(),
+        CancellationToken::new(),
+    )
+    .await;
     let record = f.registry.get_server(server.id).unwrap().unwrap();
-    assert_eq!(record.last_error.as_deref(), Some("Failed to start runtime container."));
+    assert_eq!(
+        record.last_error.as_deref(),
+        Some("Failed to start runtime container.")
+    );
 
     // A port held by a stale container: cleaned up and retried once.
     let port = fake_docker(format!("port-{}", server.allocation.port));
-    port.on("ps", r#"case "$*" in *label=*) echo stale123;; *) echo stale123; echo foreign456;; esac"#);
+    port.on(
+        "ps",
+        r#"case "$*" in *label=*) echo stale123;; *) echo stale123; echo foreign456;; esac"#,
+    );
     docker.on(
         "run",
         r#"if [ -f "$dir/retried" ]; then echo container-retry; else touch "$dir/retried"; echo 'Bind for 0.0.0.0 failed: port is already allocated' >&2; exit 125; fi"#,
     );
     let mut starting = server.clone();
     starting.status = "starting".to_string();
-    let container = start_runtime_container(&f.registry, &mut starting, &f.config, &CancellationToken::new())
-        .await
-        .unwrap();
+    let container = start_runtime_container(
+        &f.registry,
+        &mut starting,
+        &f.config,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     assert_eq!(container.as_deref(), Some("container-retry"));
     assert_eq!(f.status(server.id), "starting");
-    assert!(console_contains(&f.registry, server.id, "Port conflict detected"));
+    assert!(console_contains(
+        &f.registry,
+        server.id,
+        "Port conflict detected"
+    ));
     assert!(port.calls().len() >= 4, "{:?}", port.calls());
 }
 
@@ -293,25 +439,46 @@ async fn a_server_that_exits_during_startup_goes_offline() {
     let docker = healthy_runtime(server.id, "crashing\\n");
     docker.on("inspect", "echo false");
 
-    let error = wait_for_startup(&f.registry, &server, &f.config, "abc", &CancellationToken::new())
-        .await
-        .unwrap_err();
+    let error = wait_for_startup(
+        &f.registry,
+        &server,
+        &f.config,
+        "abc",
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.to_string(), "Server exited before startup completed.");
     assert_eq!(f.status(server.id), "offline");
     assert!(console_contains(&f.registry, server.id, "crashing"));
 
     // Streams that end while the container still runs are an error too.
     docker.on("inspect", "echo true").on("logs", "exit 0");
-    let error = wait_for_startup(&f.registry, &server, &f.config, "abc", &CancellationToken::new())
-        .await
-        .unwrap_err();
-    assert_eq!(error.to_string(), "Runtime log streams ended before startup completed.");
+    let error = wait_for_startup(
+        &f.registry,
+        &server,
+        &f.config,
+        "abc",
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Runtime log streams ended before startup completed."
+    );
 
     // The marker may also appear on stderr.
     docker.on("logs", "echo 'Done (2s)' >&2; sleep 5");
-    wait_for_startup(&f.registry, &server, &f.config, "abc", &CancellationToken::new())
-        .await
-        .unwrap();
+    wait_for_startup(
+        &f.registry,
+        &server,
+        &f.config,
+        "abc",
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     assert_eq!(f.status(server.id), "running");
     fake_docker(server.id).on("inspect", "echo false");
     assert!(eventually(Duration::from_secs(5), || !is_followed(server.id)).await);
@@ -334,8 +501,18 @@ async fn reconciliation_resumes_adopts_and_finishes_stops() {
     starting.status = "starting".to_string();
     f.add(&starting);
     healthy_runtime(starting.id, "Done (1s)\\n");
-    reconcile_one(f.registry.clone(), starting.id, f.config.clone(), CancellationToken::new()).await;
-    assert!(console_contains(&f.registry, starting.id, "Resuming startup monitoring"));
+    reconcile_one(
+        f.registry.clone(),
+        starting.id,
+        f.config.clone(),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(console_contains(
+        &f.registry,
+        starting.id,
+        "Resuming startup monitoring"
+    ));
     assert_eq!(f.status(starting.id), "running");
 
     // A running container without a follower is adopted, not restarted.
@@ -343,16 +520,43 @@ async fn reconciliation_resumes_adopts_and_finishes_stops() {
     running.status = "running".to_string();
     f.add(&running);
     let docker = healthy_runtime(running.id, "");
-    reconcile_one(f.registry.clone(), running.id, f.config.clone(), CancellationToken::new()).await;
-    assert!(console_contains(&f.registry, running.id, "Reattached to the running server"));
-    assert!(eventually(Duration::from_secs(5), || console_contains(&f.registry, running.id, "after start")).await);
+    reconcile_one(
+        f.registry.clone(),
+        running.id,
+        f.config.clone(),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(console_contains(
+        &f.registry,
+        running.id,
+        "Reattached to the running server"
+    ));
+    assert!(
+        eventually(Duration::from_secs(5), || console_contains(
+            &f.registry,
+            running.id,
+            "after start"
+        ))
+        .await
+    );
     assert!(docker.calls_starting("run").is_empty());
-    assert!(docker.calls().iter().any(|call| call.starts_with("logs --follow --tail 200")));
+    assert!(
+        docker
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("logs --follow --tail 200"))
+    );
     // Already followed: nothing to do.
     if is_followed(running.id) {
-        reconcile_server(f.registry.clone(), running.clone(), f.config.clone(), CancellationToken::new())
-            .await
-            .unwrap();
+        reconcile_server(
+            f.registry.clone(),
+            running.clone(),
+            f.config.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert!(docker.calls_starting("run").is_empty());
         assert_eq!(f.status(running.id), "running");
     }
@@ -362,7 +566,13 @@ async fn reconciliation_resumes_adopts_and_finishes_stops() {
     // An adopted server whose follower died keeps its console history.
     std::fs::remove_file(docker.dir.join("stopped")).unwrap();
     adopt_running_server(&f.registry, &running, &CancellationToken::new());
-    assert!(eventually(Duration::from_secs(5), || docker.calls().iter().any(|call| call.starts_with("logs --follow --since"))).await);
+    assert!(
+        eventually(Duration::from_secs(5), || docker
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("logs --follow --since")))
+        .await
+    );
     std::fs::write(docker.dir.join("stopped"), "").unwrap();
     assert!(eventually(Duration::from_secs(5), || !is_followed(running.id)).await);
 
@@ -371,7 +581,13 @@ async fn reconciliation_resumes_adopts_and_finishes_stops() {
     stopping.status = "stopping".to_string();
     f.add(&stopping);
     fake_docker(stopping.id);
-    reconcile_one(f.registry.clone(), stopping.id, f.config.clone(), CancellationToken::new()).await;
+    reconcile_one(
+        f.registry.clone(),
+        stopping.id,
+        f.config.clone(),
+        CancellationToken::new(),
+    )
+    .await;
     assert_eq!(f.status(stopping.id), "offline");
 
     // A restarting server whose container is gone boots again.
@@ -384,7 +600,13 @@ async fn reconciliation_resumes_adopts_and_finishes_stops() {
         r#"case "$*" in *.Id*) echo id;; *) if [ -f "$dir/started" ]; then echo true; else echo false; fi;; esac"#,
     );
     docker.on("run", r#"touch "$dir/started"; echo container-abc"#);
-    reconcile_one(f.registry.clone(), restarting.id, f.config.clone(), CancellationToken::new()).await;
+    reconcile_one(
+        f.registry.clone(),
+        restarting.id,
+        f.config.clone(),
+        CancellationToken::new(),
+    )
+    .await;
     assert_eq!(f.status(restarting.id), "running");
     std::fs::remove_file(docker.dir.join("started")).unwrap();
 }
@@ -393,27 +615,54 @@ async fn reconciliation_resumes_adopts_and_finishes_stops() {
 async fn servers_that_need_no_work_are_left_alone() {
     let f = fixture().await;
 
-    for (id, status) in [(200_061, "offline"), (200_062, "install_failed"), (200_063, "transferring")] {
+    for (id, status) in [
+        (200_061, "offline"),
+        (200_062, "install_failed"),
+        (200_063, "transferring"),
+    ] {
         let mut server = support::server(id);
         server.status = status.to_string();
         f.add(&server);
         let docker = fake_docker(id);
-        reconcile_one(f.registry.clone(), id, f.config.clone(), CancellationToken::new()).await;
-        reconcile_server(f.registry.clone(), server, f.config.clone(), CancellationToken::new())
-            .await
-            .unwrap();
+        reconcile_one(
+            f.registry.clone(),
+            id,
+            f.config.clone(),
+            CancellationToken::new(),
+        )
+        .await;
+        reconcile_server(
+            f.registry.clone(),
+            server,
+            f.config.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert!(docker.calls().is_empty(), "{status}: {:?}", docker.calls());
         assert_eq!(f.status(id), status);
     }
 
     // Unknown servers and servers of another node are ignored.
-    reconcile_one(f.registry.clone(), 200_069, f.config.clone(), CancellationToken::new()).await;
+    reconcile_one(
+        f.registry.clone(),
+        200_069,
+        f.config.clone(),
+        CancellationToken::new(),
+    )
+    .await;
     let mut foreign = support::server(200_064);
     foreign.node_id = 99;
     foreign.status = "pending".to_string();
     f.add(&foreign);
     let docker = fake_docker(foreign.id);
-    reconcile_one(f.registry.clone(), foreign.id, f.config.clone(), CancellationToken::new()).await;
+    reconcile_one(
+        f.registry.clone(),
+        foreign.id,
+        f.config.clone(),
+        CancellationToken::new(),
+    )
+    .await;
     assert!(docker.calls().is_empty());
     assert_eq!(f.status(foreign.id), "pending");
 
@@ -442,15 +691,35 @@ async fn an_unreachable_docker_daemon_leaves_the_server_state_alone() {
         "echo 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock' >&2; exit 1",
     );
 
-    reconcile_one(f.registry.clone(), server.id, f.config.clone(), CancellationToken::new()).await;
+    reconcile_one(
+        f.registry.clone(),
+        server.id,
+        f.config.clone(),
+        CancellationToken::new(),
+    )
+    .await;
     assert_eq!(f.status(server.id), "running");
-    assert!(!console_contains(&f.registry, server.id, "Reconciliation failed"));
+    assert!(!console_contains(
+        &f.registry,
+        server.id,
+        "Reconciliation failed"
+    ));
 
     // Any other inspect failure is a real failure.
     docker.on("inspect", "echo 'permission denied' >&2; exit 1");
-    reconcile_one(f.registry.clone(), server.id, f.config.clone(), CancellationToken::new()).await;
+    reconcile_one(
+        f.registry.clone(),
+        server.id,
+        f.config.clone(),
+        CancellationToken::new(),
+    )
+    .await;
     assert_eq!(f.status(server.id), "offline");
-    assert!(console_contains(&f.registry, server.id, "docker inspect failed: permission denied"));
+    assert!(console_contains(
+        &f.registry,
+        server.id,
+        "docker inspect failed: permission denied"
+    ));
 }
 
 #[tokio::test]
@@ -478,7 +747,11 @@ async fn servers_over_their_disk_limit_are_stopped() {
 
     enforce_disk_limits(&f.registry, support::NODE_ID).await;
 
-    assert!(console_contains(&f.registry, server.id, "exceeds its disk limit (used 3 MiB, limit 1 MiB)"));
+    assert!(console_contains(
+        &f.registry,
+        server.id,
+        "exceeds its disk limit (used 3 MiB, limit 1 MiB)"
+    ));
     // Its container was not running, so the stop just marks it offline.
     assert_eq!(f.status(server.id), "offline");
     assert!(fine_docker.calls().is_empty());
@@ -487,7 +760,10 @@ async fn servers_over_their_disk_limit_are_stopped() {
 
     // The boot check refuses a volume over the limit.
     let error = ensure_disk_limit(&volume, 1).unwrap_err().to_string();
-    assert_eq!(error, "Server volume exceeds disk limit: used 3 MiB, limit 1 MiB.");
+    assert_eq!(
+        error,
+        "Server volume exceeds disk limit: used 3 MiB, limit 1 MiB."
+    );
     ensure_disk_limit(&volume, 3).unwrap();
 }
 
@@ -496,31 +772,53 @@ async fn panel_runtime_updates_are_best_effort() {
     let f = fixture().await;
     let server = support::server(200_091);
     f.add(&server);
-    f.panel.respond("/api/daemon/servers/200091/runtime", 500, serde_json::json!({}));
+    f.panel.respond(
+        "/api/daemon/servers/200091/runtime",
+        500,
+        serde_json::json!({}),
+    );
 
-    set_runtime_state(&f.registry, &f.config, server.id, "starting", Some("c1"), Some("boom"))
-        .await
-        .unwrap();
+    set_runtime_state(
+        &f.registry,
+        &f.config,
+        server.id,
+        "starting",
+        Some("c1"),
+        Some("boom"),
+    )
+    .await
+    .unwrap();
     let record = f.registry.get_server(server.id).unwrap().unwrap();
     assert_eq!(record.status, "starting");
     assert_eq!(record.container_id.as_deref(), Some("c1"));
     assert_eq!(record.last_error.as_deref(), Some("boom"));
     let request = &f.panel.requests_to("/api/daemon/servers/200091/runtime")[0];
-    assert_eq!(request.authorization.as_deref(), Some("Bearer daemon-secret"));
+    assert_eq!(
+        request.authorization.as_deref(),
+        Some("Bearer daemon-secret")
+    );
     assert_eq!(request.body["status"], "starting");
     assert_eq!(request.body["last_error"], "boom");
     assert_eq!(request.body["uuid"], support::DAEMON_UUID);
-    assert_eq!(request.body["protocol_version"], crate::configuration::PROTOCOL_VERSION);
+    assert_eq!(
+        request.body["protocol_version"],
+        crate::configuration::PROTOCOL_VERSION
+    );
 
     let error = notify_panel_runtime_update(&f.config, server.id, "x", None)
         .await
         .unwrap_err();
-    assert!(matches!(error, PanelNotifyError::Unreachable(_)), "{error:?}");
+    assert!(
+        matches!(error, PanelNotifyError::Unreachable(_)),
+        "{error:?}"
+    );
 
     // Without a daemon secret nothing is sent.
     let mut config = f.config.clone();
     config.panel.daemon_secret = None;
-    notify_panel_runtime_update(&config, server.id, "x", None).await.unwrap();
+    notify_panel_runtime_update(&config, server.id, "x", None)
+        .await
+        .unwrap();
     assert_eq!(f.panel.requests().len(), 2);
 }
 
@@ -532,38 +830,68 @@ async fn runtime_updates_the_panel_missed_are_sent_again() {
     let path = "/api/daemon/servers/200092/runtime";
     f.panel.respond(path, 503, serde_json::json!({}));
 
-    set_runtime_state(&f.registry, &f.config, server.id, "install_failed", None, Some("exit 1"))
-        .await
-        .unwrap();
+    set_runtime_state(
+        &f.registry,
+        &f.config,
+        server.id,
+        "install_failed",
+        None,
+        Some("exit 1"),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         f.registry.list_unreported_for_node(server.node_id).unwrap(),
-        vec![(server.id, "install_failed".to_string(), Some("exit 1".to_string()))]
+        vec![(
+            server.id,
+            "install_failed".to_string(),
+            Some("exit 1".to_string())
+        )]
     );
 
     // Still down: the sweep tries once and keeps the change.
     report_unreported_states(&f.registry, &f.config, server.node_id).await;
     assert_eq!(f.panel.requests_to(path).len(), 2);
-    assert_eq!(f.registry.list_unreported_for_node(server.node_id).unwrap().len(), 1);
+    assert_eq!(
+        f.registry
+            .list_unreported_for_node(server.node_id)
+            .unwrap()
+            .len(),
+        1
+    );
 
     // Back up: the change is delivered once and then forgotten.
-    f.panel.respond(path, 200, serde_json::json!({ "ok": true }));
+    f.panel
+        .respond(path, 200, serde_json::json!({ "ok": true }));
     report_unreported_states(&f.registry, &f.config, server.node_id).await;
     report_unreported_states(&f.registry, &f.config, server.node_id).await;
     let requests = f.panel.requests_to(path);
     assert_eq!(requests.len(), 3);
     assert_eq!(requests[2].body["status"], "install_failed");
     assert_eq!(requests[2].body["last_error"], "exit 1");
-    assert!(f.registry.list_unreported_for_node(server.node_id).unwrap().is_empty());
+    assert!(
+        f.registry
+            .list_unreported_for_node(server.node_id)
+            .unwrap()
+            .is_empty()
+    );
 
     // A change made without a callback (a power action) is picked up too, and
     // the panel hears `installing` for the daemon's own `pending`.
-    f.registry.set_server_runtime(server.id, "pending", None, None).unwrap();
+    f.registry
+        .set_server_runtime(server.id, "pending", None, None)
+        .unwrap();
     report_unreported_states(&f.registry, &f.config, server.node_id).await;
     let requests = f.panel.requests_to(path);
     assert_eq!(requests.len(), 4);
     assert_eq!(requests[3].body["status"], "installing");
     assert!(requests[3].body["last_error"].is_null());
-    assert!(f.registry.list_unreported_for_node(server.node_id).unwrap().is_empty());
+    assert!(
+        f.registry
+            .list_unreported_for_node(server.node_id)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -580,7 +908,12 @@ async fn runtime_updates_the_panel_refuses_are_not_retried() {
     report_unreported_states(&f.registry, &f.config, server.node_id).await;
 
     assert_eq!(f.panel.requests_to(path).len(), 1);
-    assert!(f.registry.list_unreported_for_node(server.node_id).unwrap().is_empty());
+    assert!(
+        f.registry
+            .list_unreported_for_node(server.node_id)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -589,8 +922,14 @@ async fn interconnect_failures_are_not_fatal() {
     let mut server = support::server(200_101);
     server.name = "My  Server!".to_string();
     server.interconnects = vec![
-        crate::server_registry::ManagedServerInterconnect { id: 1, name: "a".to_string() },
-        crate::server_registry::ManagedServerInterconnect { id: 2, name: "b".to_string() },
+        crate::server_registry::ManagedServerInterconnect {
+            id: 1,
+            name: "a".to_string(),
+        },
+        crate::server_registry::ManagedServerInterconnect {
+            id: 2,
+            name: "b".to_string(),
+        },
     ];
     let docker = fake_docker(server.id);
     docker.on(
@@ -622,12 +961,23 @@ async fn streaming_commands_report_both_streams_and_stop_on_cancel() {
 
     let mut command = docker_command();
     command.args(["run", "skyport-server-200111"]);
-    let status = run_streaming_command(command, &registry, 200_111, "install", &CancellationToken::new(), Some(&volume))
-        .await
-        .unwrap();
+    let status = run_streaming_command(
+        command,
+        &registry,
+        200_111,
+        "install",
+        &CancellationToken::new(),
+        Some(&volume),
+    )
+    .await
+    .unwrap();
     assert_eq!(status.code(), Some(4));
     assert!(console_contains(&registry, 200_111, "out"));
-    assert!(console_contains(&registry, 200_111, "[binary output skipped]"));
+    assert!(console_contains(
+        &registry,
+        200_111,
+        "[binary output skipped]"
+    ));
     let log = std::fs::read_to_string(volume.join("install.log")).unwrap();
     assert!(log.contains("[install] out"), "{log}");
 
@@ -672,10 +1022,17 @@ async fn the_lifecycle_service_reconciles_servers_on_each_tick() {
     let service = ServerLifecycleService::new(config_rx, f.registry.clone(), cancellation.clone());
     let task = tokio::spawn(service.run());
 
-    assert!(eventually(Duration::from_secs(10), || f.status(pending.id) == "running").await);
+    assert!(
+        eventually(Duration::from_secs(10), || f.status(pending.id)
+            == "running")
+        .await
+    );
 
     // Docker unavailable: ticks are skipped.
-    global.on("ps", "echo 'Cannot connect to the Docker daemon' >&2; exit 1");
+    global.on(
+        "ps",
+        "echo 'Cannot connect to the Docker daemon' >&2; exit 1",
+    );
     // Unenrolled: nothing happens.
     let mut unenrolled = f.config.clone();
     unenrolled.panel.node_id = None;
@@ -696,7 +1053,12 @@ async fn the_boot_sweep_removes_containers_of_unknown_servers_and_stale_installs
 
     // An empty registry never sweeps: it may simply not be synced yet.
     global.on("ps", "printf 'skyport-server-200141\\t200141\\n'");
-    assert_eq!(sweep_orphan_containers(&registry, support::NODE_ID).await.unwrap(), 0);
+    assert_eq!(
+        sweep_orphan_containers(&registry, support::NODE_ID)
+            .await
+            .unwrap(),
+        0
+    );
     assert!(global.calls().is_empty());
 
     registry.upsert_server(&support::server(200_140)).unwrap();
@@ -714,14 +1076,23 @@ esac"#,
     let install = fake_docker(200_143);
     install.on("rm", "echo 'busy' >&2; exit 1");
 
-    assert_eq!(sweep_orphan_containers(&registry, support::NODE_ID).await.unwrap(), 1);
+    assert_eq!(
+        sweep_orphan_containers(&registry, support::NODE_ID)
+            .await
+            .unwrap(),
+        1
+    );
     assert_eq!(orphan.calls(), vec!["rm -f skyport-server-200141"]);
     assert_eq!(install.calls(), vec!["rm -f skyport-install-200143"]);
     assert!(kept.calls().is_empty());
     assert_eq!(global.calls_starting("ps -a --filter").len(), 2);
 
     global.on("ps", "echo 'daemon down' >&2; exit 1");
-    assert!(sweep_orphan_containers(&registry, support::NODE_ID).await.is_err());
+    assert!(
+        sweep_orphan_containers(&registry, support::NODE_ID)
+            .await
+            .is_err()
+    );
     global.off("ps");
 }
 
@@ -729,7 +1100,10 @@ esac"#,
 async fn running_container_listing_uses_one_docker_ps() {
     let _global = support::global_docker_lock().await;
     let global = fake_docker("global");
-    global.on("ps", "echo skyport-server-1; echo; echo ' skyport-server-2 '");
+    global.on(
+        "ps",
+        "echo skyport-server-1; echo; echo ' skyport-server-2 '",
+    );
     let running = crate::docker::running_runtime_containers().await.unwrap();
     assert_eq!(running.len(), 2);
     assert!(running.contains("skyport-server-2"));
@@ -739,7 +1113,9 @@ async fn running_container_listing_uses_one_docker_ps() {
     );
 
     global.on("ps", "echo 'daemon down' >&2; exit 1");
-    let error = crate::docker::running_runtime_containers().await.unwrap_err();
+    let error = crate::docker::running_runtime_containers()
+        .await
+        .unwrap_err();
     assert_eq!(error.to_string(), "docker ps failed: daemon down");
     global.off("ps");
 }
@@ -759,9 +1135,16 @@ async fn stderr_written_after_stdout_closes_is_still_logged() {
 
     let mut command = docker_command();
     command.args(["run", "skyport-install-200131"]);
-    let status = run_streaming_command(command, &registry, 200_131, "install", &CancellationToken::new(), Some(&volume))
-        .await
-        .unwrap();
+    let status = run_streaming_command(
+        command,
+        &registry,
+        200_131,
+        "install",
+        &CancellationToken::new(),
+        Some(&volume),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(status.code(), Some(1));
     assert!(console_contains(&registry, 200_131, "step"));

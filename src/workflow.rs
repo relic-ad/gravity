@@ -14,7 +14,9 @@ use url::{Host, Url};
 
 use crate::api::send_command_to_server;
 use crate::config::DaemonConfig;
-use crate::server_registry::{ManagedServerRecord, ManagedServerWorkflow, ManagedServerWorkflowStep, ServerRegistry};
+use crate::server_registry::{
+    ManagedServerRecord, ManagedServerWorkflow, ManagedServerWorkflowStep, ServerRegistry,
+};
 
 /// Tracks per-workflow state between ticks.
 struct WorkflowState {
@@ -135,7 +137,9 @@ impl Drop for InFlightGuard {
 
 impl InFlight {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashSet<u64>> {
-        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Spawns `task` for `server_id` unless one is already running for that
@@ -171,7 +175,8 @@ async fn evaluate_server_workflows(
     let mut state = state.lock().await;
 
     for workflow in &server.workflows {
-        if let Err(error) = evaluate_workflow(config, registry, server, workflow, &mut state).await {
+        if let Err(error) = evaluate_workflow(config, registry, server, workflow, &mut state).await
+        {
             debug!(
                 server_id = server.id,
                 workflow_id = workflow.id,
@@ -222,7 +227,11 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     let in_prefix = |prefix: [u16; 8], bits: u32| {
         let value = u128::from(ip);
         let prefix = u128::from(Ipv6Addr::from(prefix));
-        let mask = if bits == 0 { 0 } else { u128::MAX << (128 - bits) };
+        let mask = if bits == 0 {
+            0
+        } else {
+            u128::MAX << (128 - bits)
+        };
         value & mask == prefix & mask
     };
 
@@ -257,7 +266,13 @@ pub(crate) struct WebhookTarget {
 /// the host resolves to must be public; resolution failures are refused
 /// (fail closed).
 async fn vet_webhook_url(url: &str, allow_private: bool) -> Result<WebhookTarget> {
-    vet_outbound_url(url, allow_private, "webhook", "daemon.allow_private_webhooks").await
+    vet_outbound_url(
+        url,
+        allow_private,
+        "webhook",
+        "daemon.allow_private_webhooks",
+    )
+    .await
 }
 
 /// Vets any URL the daemon is asked to contact on a tenant's behalf: http or
@@ -286,7 +301,10 @@ pub(crate) async fn vet_outbound_url(
         )
     };
 
-    let (domain, addrs) = match url.host().with_context(|| format!("{what} URL missing host"))? {
+    let (domain, addrs) = match url
+        .host()
+        .with_context(|| format!("{what} URL missing host"))?
+    {
         Host::Ipv4(ip) => (None, vec![SocketAddr::new(IpAddr::V4(ip), port)]),
         Host::Ipv6(ip) => (None, vec![SocketAddr::new(IpAddr::V6(ip), port)]),
         Host::Domain(domain) => {
@@ -344,7 +362,9 @@ pub(crate) fn outbound_client(
         builder = builder.resolve_to_addrs(domain, addrs);
     }
 
-    builder.build().context("failed to build an outbound HTTP client")
+    builder
+        .build()
+        .context("failed to build an outbound HTTP client")
 }
 
 async fn evaluate_workflow(
@@ -425,7 +445,10 @@ async fn evaluate_workflow(
             let _ = registry.append_console_message(
                 server.id,
                 "system",
-                &format!("Workflow '{}' action '{}' failed: {error}", workflow.name, action.kind),
+                &format!(
+                    "Workflow '{}' action '{}' failed: {error}",
+                    workflow.name, action.kind
+                ),
             );
             break;
         }
@@ -444,7 +467,11 @@ fn check_trigger(
     match trigger.kind.as_str() {
         "schedule" => Ok(schedule_due(trigger, workflow_id, state, now)),
         "state_change" => {
-            let target = trigger.config.get("target_state").map(|s| s.as_str()).unwrap_or("");
+            let target = trigger
+                .config
+                .get("target_state")
+                .map(|s| s.as_str())
+                .unwrap_or("");
             let prev = state.last_server_status.as_deref().unwrap_or("");
             Ok(!target.is_empty() && server.status == target && prev != target)
         }
@@ -515,8 +542,16 @@ fn check_condition(
             Ok(true)
         }
         "time_between" => {
-            let start = condition.config.get("start").map(|s| s.as_str()).unwrap_or("");
-            let end = condition.config.get("end").map(|s| s.as_str()).unwrap_or("");
+            let start = condition
+                .config
+                .get("start")
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            let end = condition
+                .config
+                .get("end")
+                .map(|s| s.as_str())
+                .unwrap_or("");
             if start.is_empty() || end.is_empty() {
                 return Ok(true);
             }
@@ -530,12 +565,18 @@ fn check_condition(
             }
         }
         "day_of_week" => {
-            let days = condition.config.get("days").map(|s| s.as_str()).unwrap_or("");
+            let days = condition
+                .config
+                .get("days")
+                .map(|s| s.as_str())
+                .unwrap_or("");
             if days.is_empty() {
                 return Ok(true);
             }
             let today = chrono_today_abbrev(now);
-            Ok(days.split(',').any(|d| d.trim().eq_ignore_ascii_case(&today)))
+            Ok(days
+                .split(',')
+                .any(|d| d.trim().eq_ignore_ascii_case(&today)))
         }
         "cooldown" => {
             let minutes: u64 = condition
@@ -600,7 +641,9 @@ async fn execute_action(
         "power_start" | "power_stop" | "power_restart" | "power_kill" => {
             let signal = action.kind.strip_prefix("power_").unwrap_or("stop");
             // The record may be stale by the time the action runs.
-            let current = registry.get_server(server.id)?.unwrap_or_else(|| server.clone());
+            let current = registry
+                .get_server(server.id)?
+                .unwrap_or_else(|| server.clone());
             crate::api::request_server_power(registry, &current, signal).await?;
         }
         "create_backup" => {
@@ -619,7 +662,11 @@ async fn execute_action(
         }
         "webhook" => {
             let url_str = action.config.get("url").context("missing URL")?;
-            let method = action.config.get("method").unwrap_or(&"POST".to_string()).to_ascii_uppercase();
+            let method = action
+                .config
+                .get("method")
+                .unwrap_or(&"POST".to_string())
+                .to_ascii_uppercase();
 
             // Block SSRF to private/internal networks unless explicitly allowed.
             let target = vet_webhook_url(url_str, config.daemon.allow_private_webhooks).await?;
@@ -704,7 +751,10 @@ mod tests {
         assert!(in_flight.spawn_exclusive(2, async move {
             let _ = done_tx.send(());
         }));
-        time::timeout(Duration::from_secs(1), done_rx).await.unwrap().unwrap();
+        time::timeout(Duration::from_secs(1), done_rx)
+            .await
+            .unwrap()
+            .unwrap();
 
         // Once server 1 finishes it can be evaluated again.
         release_tx.send(()).unwrap();
@@ -772,14 +822,22 @@ mod tests {
 
     #[test]
     fn public_addresses_are_allowed() {
-        for ip in ["1.1.1.1", "8.8.8.8", "100.128.0.1", "172.32.0.1", "2606:4700:4700::1111"] {
+        for ip in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "100.128.0.1",
+            "172.32.0.1",
+            "2606:4700:4700::1111",
+        ] {
             assert!(is_public_ip(ip.parse().unwrap()), "{ip} was refused");
         }
     }
 
     #[tokio::test]
     async fn literal_public_ips_need_no_resolution() {
-        let target = vet_webhook_url("https://1.1.1.1/hook", false).await.unwrap();
+        let target = vet_webhook_url("https://1.1.1.1/hook", false)
+            .await
+            .unwrap();
         assert!(target.pinned.is_none());
     }
 
@@ -787,7 +845,11 @@ mod tests {
     async fn resolution_failures_fail_closed() {
         // `.invalid` never resolves (RFC 6761).
         assert!(refused("http://skyport-webhook-test.invalid/").await);
-        assert!(vet_webhook_url("http://skyport-webhook-test.invalid/", true).await.is_err());
+        assert!(
+            vet_webhook_url("http://skyport-webhook-test.invalid/", true)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -803,7 +865,9 @@ mod tests {
     }
 
     /// Serves one canned HTTP response per connection and counts requests.
-    async fn canned_server(response: &'static str) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+    async fn canned_server(
+        response: &'static str,
+    ) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -830,8 +894,15 @@ mod tests {
         )
         .await;
 
-        let target = vet_webhook_url(&format!("http://{address}/hook"), true).await.unwrap();
-        let response = webhook_client(&target).unwrap().get(target.url.clone()).send().await.unwrap();
+        let target = vet_webhook_url(&format!("http://{address}/hook"), true)
+            .await
+            .unwrap();
+        let response = webhook_client(&target)
+            .unwrap()
+            .get(target.url.clone())
+            .send()
+            .await
+            .unwrap();
 
         assert_eq!(response.status(), reqwest::StatusCode::FOUND);
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -847,10 +918,19 @@ mod tests {
         // The domain does not resolve at all: the request can only succeed if
         // the client connects to the pinned (vetted) address.
         let target = WebhookTarget {
-            url: Url::parse(&format!("http://rebind.skyport-test.invalid:{}/", address.port())).unwrap(),
+            url: Url::parse(&format!(
+                "http://rebind.skyport-test.invalid:{}/",
+                address.port()
+            ))
+            .unwrap(),
             pinned: Some(("rebind.skyport-test.invalid".to_string(), vec![address])),
         };
-        let response = webhook_client(&target).unwrap().get(target.url.clone()).send().await.unwrap();
+        let response = webhook_client(&target)
+            .unwrap()
+            .get(target.url.clone())
+            .send()
+            .await
+            .unwrap();
 
         assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);

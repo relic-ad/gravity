@@ -100,7 +100,9 @@ fn set_path<T: Tree>(node: &mut T, path: &[Segment], value: &str) {
         Segment::Key(key) => {
             // Missing keys are only created when the rest of the path can be
             // created too; an index or wildcard needs data that is there.
-            let create = rest.iter().all(|segment| matches!(segment, Segment::Key(_)));
+            let create = rest
+                .iter()
+                .all(|segment| matches!(segment, Segment::Key(_)));
             if node.is_null() && create {
                 node.make_object();
             }
@@ -329,7 +331,10 @@ pub fn apply_xml(existing: &str, replacements: &BTreeMap<String, String>) -> Res
     let mut root: Option<xmltree::Element> = if existing.trim().is_empty() {
         None
     } else {
-        let config = xmltree::ParserConfig::new().trim_whitespace(true).whitespace_to_characters(true).ignore_comments(false);
+        let config = xmltree::ParserConfig::new()
+            .trim_whitespace(true)
+            .whitespace_to_characters(true)
+            .ignore_comments(false);
         Some(
             xmltree::Element::parse_with_config(existing.as_bytes(), config)
                 .context("the file is not valid XML")?,
@@ -357,21 +362,27 @@ pub fn apply_xml(existing: &str, replacements: &BTreeMap<String, String>) -> Res
         let mut element = element;
         for name in children {
             if element.get_child(*name).is_none() {
-                element.children.push(xmltree::XMLNode::Element(xmltree::Element::new(name)));
+                element
+                    .children
+                    .push(xmltree::XMLNode::Element(xmltree::Element::new(name)));
             }
             element = element.get_mut_child(*name).expect("the child exists");
         }
 
         match attribute {
             Some(attribute) if !attribute.is_empty() => {
-                element.attributes.insert(attribute.to_string(), value.clone());
+                element
+                    .attributes
+                    .insert(attribute.to_string(), value.clone());
             }
             Some(_) => {}
             None => {
+                element.children.retain(|node| {
+                    !matches!(node, xmltree::XMLNode::Text(_) | xmltree::XMLNode::CData(_))
+                });
                 element
                     .children
-                    .retain(|node| !matches!(node, xmltree::XMLNode::Text(_) | xmltree::XMLNode::CData(_)));
-                element.children.insert(0, xmltree::XMLNode::Text(value.clone()));
+                    .insert(0, xmltree::XMLNode::Text(value.clone()));
             }
         }
     }
@@ -382,7 +393,9 @@ pub fn apply_xml(existing: &str, replacements: &BTreeMap<String, String>) -> Res
     let mut output = Vec::new();
     root.write_with_config(
         &mut output,
-        xmltree::EmitterConfig::new().perform_indent(true).indent_string("  "),
+        xmltree::EmitterConfig::new()
+            .perform_indent(true)
+            .indent_string("  "),
     )
     .context("failed to write the XML document")?;
 
@@ -412,9 +425,16 @@ mod tests {
         );
         assert_eq!(
             parse_path("servers.*.address"),
-            vec![Segment::Key("servers".into()), Segment::Any, Segment::Key("address".into())]
+            vec![
+                Segment::Key("servers".into()),
+                Segment::Any,
+                Segment::Key("address".into())
+            ]
         );
-        assert_eq!(parse_path("a[*]"), vec![Segment::Key("a".into()), Segment::Any]);
+        assert_eq!(
+            parse_path("a[*]"),
+            vec![Segment::Key("a".into()), Segment::Any]
+        );
     }
 
     #[test]
@@ -468,7 +488,8 @@ mod tests {
 
     #[test]
     fn yaml_follows_bungeecord_style_paths() {
-        let existing = "listeners:\n- host: 0.0.0.0:25577\n  query_port: 25577\nonline_mode: true\n";
+        let existing =
+            "listeners:\n- host: 0.0.0.0:25577\n  query_port: 25577\nonline_mode: true\n";
         let updated = apply_yaml(
             existing,
             &rules(&[
@@ -480,8 +501,14 @@ mod tests {
         .unwrap();
         let value: serde_yaml::Value = serde_yaml::from_str(&updated).unwrap();
 
-        assert_eq!(value["listeners"][0]["host"], serde_yaml::Value::from("0.0.0.0:25565"));
-        assert_eq!(value["listeners"][0]["query_port"], serde_yaml::Value::from(25565));
+        assert_eq!(
+            value["listeners"][0]["host"],
+            serde_yaml::Value::from("0.0.0.0:25565")
+        );
+        assert_eq!(
+            value["listeners"][0]["query_port"],
+            serde_yaml::Value::from(25565)
+        );
         assert_eq!(value["online_mode"], serde_yaml::Value::Bool(false));
 
         let fresh = apply_yaml("", &rules(&[("server.port", "7777")])).unwrap();
@@ -536,20 +563,41 @@ mod tests {
         assert!(updated.contains("<!-- keep me -->"), "{updated}");
         assert!(updated.contains("<Port>25565</Port>"), "{updated}");
         assert!(updated.contains("<Name>old</Name>"), "{updated}");
-        assert!(updated.contains(r#"<Query port="27015" />"#) || updated.contains(r#"<Query port="27015"/>"#), "{updated}");
-        assert!(updated.contains("<Motd>A &amp; B &lt;3</Motd>"), "{updated}");
+        assert!(
+            updated.contains(r#"<Query port="27015" />"#)
+                || updated.contains(r#"<Query port="27015"/>"#),
+            "{updated}"
+        );
+        assert!(
+            updated.contains("<Motd>A &amp; B &lt;3</Motd>"),
+            "{updated}"
+        );
         assert!(!updated.contains("ignored"), "{updated}");
 
-        let reparsed = apply_xml(&updated, &rules(&[("Settings.Server.Port", "1")])).expect("still valid");
+        let reparsed =
+            apply_xml(&updated, &rules(&[("Settings.Server.Port", "1")])).expect("still valid");
         assert!(reparsed.contains("<Port>1</Port>"));
-        assert!(apply_xml("<Settings><Unclosed></Settings>", &rules(&[("Settings.A", "1")])).is_err());
+        assert!(
+            apply_xml(
+                "<Settings><Unclosed></Settings>",
+                &rules(&[("Settings.A", "1")])
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn xml_documents_start_from_the_first_root_named() {
-        let created = apply_xml("", &rules(&[("Config.Port", "1"), ("Config.@version", "2")])).expect("created");
+        let created = apply_xml(
+            "",
+            &rules(&[("Config.Port", "1"), ("Config.@version", "2")]),
+        )
+        .expect("created");
         assert!(created.contains(r#"<Config version="2">"#), "{created}");
         assert!(created.contains("<Port>1</Port>"), "{created}");
-        assert_eq!(apply_xml("  ", &BTreeMap::new()).expect("nothing to do"), "  ");
+        assert_eq!(
+            apply_xml("  ", &BTreeMap::new()).expect("nothing to do"),
+            "  "
+        );
     }
 }

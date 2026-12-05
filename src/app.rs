@@ -91,7 +91,10 @@ impl DaemonApp {
         });
 
         tracker.spawn({
-            let service = crate::activity::ActivityService::new(config_rx.clone(), cancellation.child_token());
+            let service = crate::activity::ActivityService::new(
+                config_rx.clone(),
+                cancellation.child_token(),
+            );
 
             async move { service.run().await.context("activity service stopped") }
         });

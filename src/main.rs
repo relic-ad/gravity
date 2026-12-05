@@ -4,22 +4,22 @@ mod app;
 mod bounded_lines;
 mod config;
 mod config_parsers;
+mod configuration;
+mod denylist;
 mod docker;
 mod firewall;
 mod http;
-mod configuration;
 mod logging;
+mod quota;
 mod server_lifecycle;
 mod server_registry;
 mod service;
 mod sftp;
-mod volume_fs;
-mod denylist;
-mod quota;
-mod workflow;
 mod shutdown;
 #[cfg(test)]
 mod test_support;
+mod volume_fs;
+mod workflow;
 
 use anyhow::Result;
 

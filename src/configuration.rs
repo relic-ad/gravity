@@ -288,7 +288,9 @@ fn ensure_compatible_panel_protocol(panel_protocol_version: u32) -> Result<()> {
 }
 
 fn incompatible_panel_message(panel_protocol_version: u32) -> String {
-    format!("This version of skyportd isn't compatible with Skyport panel protocol v{panel_protocol_version}.")
+    format!(
+        "This version of skyportd isn't compatible with Skyport panel protocol v{panel_protocol_version}."
+    )
 }
 
 fn is_compatibility_error_message(message: &str) -> bool {

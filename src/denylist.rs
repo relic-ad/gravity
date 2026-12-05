@@ -304,12 +304,20 @@ mod tests {
 
     #[test]
     fn anchored_patterns_and_globstars() {
-        let list = denylist(&["/config/secret.yml", "plugins/*.jar", "logs/**/*.gz", "data/**"]);
+        let list = denylist(&[
+            "/config/secret.yml",
+            "plugins/*.jar",
+            "logs/**/*.gz",
+            "data/**",
+        ]);
 
         assert!(list.is_denied("config/secret.yml", false));
         assert!(!list.is_denied("other/config/secret.yml", false));
         assert!(list.is_denied("plugins/a.jar", false));
-        assert!(!list.is_denied("plugins/sub/a.jar", false), "* must not cross /");
+        assert!(
+            !list.is_denied("plugins/sub/a.jar", false),
+            "* must not cross /"
+        );
         assert!(list.is_denied("logs/a.gz", false));
         assert!(list.is_denied("logs/2024/01/a.gz", false));
         assert!(list.is_denied("data/x/y", false));
@@ -324,8 +332,14 @@ mod tests {
         assert!(list.is_denied("plugins/a.jar", false));
         assert!(!list.is_denied("server.jar", false));
         assert!(list.is_denied("secrets", true));
-        assert!(!list.is_denied("secrets", false), "trailing / only matches directories");
-        assert!(list.is_denied("secrets/inner/file.txt", false), "denied parent denies children");
+        assert!(
+            !list.is_denied("secrets", false),
+            "trailing / only matches directories"
+        );
+        assert!(
+            list.is_denied("secrets/inner/file.txt", false),
+            "denied parent denies children"
+        );
 
         // A child of a denied directory cannot be re-allowed.
         let list = denylist(&["config/", "!config/allowed.yml"]);

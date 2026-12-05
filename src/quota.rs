@@ -38,7 +38,9 @@ struct ServerQuotaState {
 static USAGE: LazyLock<Mutex<HashMap<u64, ServerQuotaState>>> = LazyLock::new(Default::default);
 
 fn usage_cache() -> std::sync::MutexGuard<'static, HashMap<u64, ServerQuotaState>> {
-    USAGE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    USAGE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 pub fn quota_exceeded() -> io::Error {
@@ -157,10 +159,7 @@ impl DiskQuota {
         if let Some(state) = usage_cache().get_mut(&self.server_id) {
             state.reserved = state.reserved.saturating_sub(reserved);
             if let Some(usage) = state.usage.as_mut() {
-                usage.bytes = usage
-                    .bytes
-                    .saturating_add(charge)
-                    .saturating_sub(release);
+                usage.bytes = usage.bytes.saturating_add(charge).saturating_sub(release);
             }
         }
     }
@@ -322,7 +321,10 @@ mod tests {
         assert_eq!(quota.remaining().unwrap(), 512 * 1024);
         quota.ensure_room(512 * 1024).unwrap();
         quota.charge(512 * 1024);
-        assert_eq!(quota.ensure_room(1).unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert_eq!(
+            quota.ensure_room(1).unwrap_err().kind(),
+            io::ErrorKind::StorageFull
+        );
         quota.release(1024);
         quota.ensure_room(1024).unwrap();
 

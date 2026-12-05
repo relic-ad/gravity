@@ -102,7 +102,10 @@ impl Daemon {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
-        panic!("the daemon never printed {needle:?}; output: {:#?}", self.output);
+        panic!(
+            "the daemon never printed {needle:?}; output: {:#?}",
+            self.output
+        );
     }
 
     fn signal(&self, signal: libc::c_int) {
@@ -172,7 +175,9 @@ fn reconfiguring_needs_a_terminal() {
 #[tokio::test]
 async fn help_and_unknown_arguments_return_before_starting() {
     run(["--help".to_string()]).await.unwrap();
-    run(["-h".to_string(), "--bogus".to_string()]).await.unwrap_err();
+    run(["-h".to_string(), "--bogus".to_string()])
+        .await
+        .unwrap_err();
     let error = run(["--bogus".to_string()]).await.unwrap_err();
     assert_eq!(error.to_string(), "unknown argument: --bogus");
 }

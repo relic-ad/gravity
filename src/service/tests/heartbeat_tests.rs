@@ -5,8 +5,8 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::test_support::{
-    self as support, DAEMON_SECRET, DAEMON_UUID, NODE_ID, Panel, fake_docker,
-    global_docker_lock, local_config_lock,
+    self as support, DAEMON_SECRET, DAEMON_UUID, NODE_ID, Panel, fake_docker, global_docker_lock,
+    local_config_lock,
 };
 
 const HEARTBEAT: &str = "/api/daemon/heartbeat";
@@ -32,7 +32,8 @@ impl Running {
 fn start(config: DaemonConfig, registry: &ServerRegistry) -> Running {
     let (updates_tx, updates) = watch::channel(config.clone());
     let cancellation = CancellationToken::new();
-    let mut service = HeartbeatService::new(config, updates_tx, registry.clone(), cancellation.clone());
+    let mut service =
+        HeartbeatService::new(config, updates_tx, registry.clone(), cancellation.clone());
     // Telemetry is collected (with `docker info`) only by the tests that
     // look at it.
     service.last_system_refresh = Some(Instant::now());
@@ -96,7 +97,10 @@ async fn heartbeats_carry_the_daemon_identity_and_cached_telemetry() {
         assert_eq!(request.body["uuid"], DAEMON_UUID);
         assert_eq!(request.body["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(request.body["protocol_version"], PROTOCOL_VERSION);
-        assert_eq!(request.body["system"], json!({"os": "TestOS", "arch": "test"}));
+        assert_eq!(
+            request.body["system"],
+            json!({"os": "TestOS", "arch": "test"})
+        );
     }
 }
 
@@ -118,11 +122,18 @@ async fn telemetry_is_collected_from_the_host_and_docker() {
         CancellationToken::new(),
     );
 
-    let telemetry = service.refresh_system_telemetry_if_stale().await.cloned().unwrap();
+    let telemetry = service
+        .refresh_system_telemetry_if_stale()
+        .await
+        .cloned()
+        .unwrap();
     // Fresh telemetry is reused rather than collected again.
     service.refresh_system_telemetry_if_stale().await;
 
-    assert_eq!(docker.calls_starting("info"), vec!["info --format {{json .}}"]);
+    assert_eq!(
+        docker.calls_starting("info"),
+        vec!["info --format {{json .}}"]
+    );
     assert_eq!(telemetry.arch, std::env::consts::ARCH);
     assert!(telemetry.os.is_some());
     assert!(telemetry.cpu_threads.unwrap() >= 1);
@@ -138,7 +149,11 @@ async fn telemetry_is_collected_from_the_host_and_docker() {
     // docker fields empty.
     docker.off("info");
     service.last_system_refresh = Some(Instant::now() - SYSTEM_INFO_REFRESH_INTERVAL);
-    let telemetry = service.refresh_system_telemetry_if_stale().await.cloned().unwrap();
+    let telemetry = service
+        .refresh_system_telemetry_if_stale()
+        .await
+        .cloned()
+        .unwrap();
     assert_eq!(docker.calls_starting("info").len(), 2);
     assert_eq!(telemetry.docker_version, None);
     assert_eq!(telemetry.containers_total, None);
@@ -189,7 +204,11 @@ async fn a_newer_updated_at_alone_is_not_a_configuration_change() {
     // The panel bumps the node's `updated_at` on every heartbeat it records.
     let mut seen_again = node("Same node");
     seen_again["updated_at"] = json!("2026-06-01T12:00:00Z");
-    panel.respond(HEARTBEAT, 200, json!({"configuration": seen_again, "server_ids": []}));
+    panel.respond(
+        HEARTBEAT,
+        200,
+        json!({"configuration": seen_again, "server_ids": []}),
+    );
     let (_dir, registry) = support::registry();
     let mut config = fast_config(&panel);
     config.node = Some(serde_json::from_value(node("Same node")).unwrap());
@@ -198,7 +217,10 @@ async fn a_newer_updated_at_alone_is_not_a_configuration_change() {
     panel.wait_for(HEARTBEAT, 3).await;
     assert!(!running.updates.has_changed().unwrap());
     let updates = running.stop().await;
-    assert_eq!(updates.borrow().node.as_ref().unwrap().updated_at, "2026-01-01T00:00:00Z");
+    assert_eq!(
+        updates.borrow().node.as_ref().unwrap().updated_at,
+        "2026-01-01T00:00:00Z"
+    );
 }
 
 #[tokio::test]
@@ -222,8 +244,16 @@ async fn node_configuration_that_cannot_be_applied_is_skipped() {
 #[tokio::test]
 async fn the_server_list_is_reconciled_with_the_panel() {
     let panel = Panel::spawn().await;
-    panel.respond(HEARTBEAT, 200, json!({"server_ids": [600_002, 600_003, 600_004]}));
-    panel.respond("/api/daemon/servers/600004/sync", 500, json!({"message": "nope"}));
+    panel.respond(
+        HEARTBEAT,
+        200,
+        json!({"server_ids": [600_002, 600_003, 600_004]}),
+    );
+    panel.respond(
+        "/api/daemon/servers/600004/sync",
+        500,
+        json!({"message": "nope"}),
+    );
     panel.respond(
         "/api/daemon/servers/600003/sync",
         200,
@@ -248,14 +278,24 @@ async fn the_server_list_is_reconciled_with_the_panel() {
     // has is kept, the missing one is fetched and stored, and a server of
     // another node is not this node's business.
     assert!(registry.get_server(600_001).unwrap().is_none());
-    assert!(docker.calls().contains(&"rm -f skyport-server-600001".to_string()), "{:?}", docker.calls());
+    assert!(
+        docker
+            .calls()
+            .contains(&"rm -f skyport-server-600001".to_string()),
+        "{:?}",
+        docker.calls()
+    );
     let fetched = registry.get_server(600_003).unwrap().unwrap();
     assert_eq!(fetched.name, "Synced");
     assert_eq!(fetched.status, "offline");
     assert!(registry.get_server(600_004).unwrap().is_none());
     assert!(registry.get_server(600_002).unwrap().is_some());
     assert!(registry.get_server(600_005).unwrap().is_some());
-    assert!(panel.requests_to("/api/daemon/servers/600002/sync").is_empty());
+    assert!(
+        panel
+            .requests_to("/api/daemon/servers/600002/sync")
+            .is_empty()
+    );
     assert_eq!(syncs[0].method, "GET");
     assert_eq!(
         syncs[0].authorization.as_deref(),
@@ -277,7 +317,11 @@ async fn unenrolled_daemons_do_not_reconcile() {
     running.stop().await;
 
     assert!(registry.get_server(600_010).unwrap().is_some());
-    assert!(panel.requests_to("/api/daemon/servers/600011/sync").is_empty());
+    assert!(
+        panel
+            .requests_to("/api/daemon/servers/600011/sync")
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -339,7 +383,12 @@ async fn sync_requests_that_cannot_reach_the_panel_are_skipped() {
     };
     let config = support::config(&format!("http://{address}"));
     let (updates_tx, _updates) = watch::channel(config.clone());
-    let service = HeartbeatService::new(config, updates_tx, registry.clone(), CancellationToken::new());
+    let service = HeartbeatService::new(
+        config,
+        updates_tx,
+        registry.clone(),
+        CancellationToken::new(),
+    );
 
     tokio::time::timeout(
         Duration::from_secs(15),
@@ -359,7 +408,12 @@ async fn reconciling_without_a_secret_only_removes_orphans() {
     let mut config = support::config(&panel.url);
     config.panel.daemon_secret = None;
     let (updates_tx, _updates) = watch::channel(config.clone());
-    let service = HeartbeatService::new(config, updates_tx, registry.clone(), CancellationToken::new());
+    let service = HeartbeatService::new(
+        config,
+        updates_tx,
+        registry.clone(),
+        CancellationToken::new(),
+    );
 
     // One heartbeat without the server is not enough to remove it.
     service
@@ -381,7 +435,12 @@ async fn a_server_back_on_the_panel_list_is_not_removed() {
     let mut config = support::config("http://127.0.0.1:9");
     config.panel.daemon_secret = None;
     let (updates_tx, _updates) = watch::channel(config.clone());
-    let service = HeartbeatService::new(config, updates_tx, registry.clone(), CancellationToken::new());
+    let service = HeartbeatService::new(
+        config,
+        updates_tx,
+        registry.clone(),
+        CancellationToken::new(),
+    );
     let client = crate::http::client();
 
     service.reconcile_server_list(&[], &client).await;

@@ -295,7 +295,16 @@ impl HeartbeatService {
             configuration.tls_key_path = current.tls_key_path.clone();
         }
 
-        if self.config.node.as_ref() == Some(&configuration) {
+        // The panel's `updated_at` changes on every heartbeat (it records when the node was last
+        // seen), so it alone doesn't make a new configuration worth saving and logging.
+        let unchanged = self.config.node.as_ref().is_some_and(|current| {
+            *current
+                == NodeSection {
+                    updated_at: current.updated_at.clone(),
+                    ..configuration.clone()
+                }
+        });
+        if unchanged {
             return Ok(());
         }
 

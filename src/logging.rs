@@ -217,7 +217,7 @@ where
             .into_iter()
             .flat_map(|scope| scope.from_root())
         {
-            write!(writer, " {GRAY}{}={}{RESET}", "span", span.name())?;
+            write!(writer, " {GRAY}span={}{RESET}", span.name())?;
         }
 
         writeln!(writer)

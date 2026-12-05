@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use super::{Terminal, sample_config};
 use super::super::*;
-use crate::test_support::{self as support, Panel, local_config_lock};
+use crate::test_support::{self as support, Panel, local_config_lock, local_config_lock_blocking};
 
 const ENROLL: &str = "/api/daemon/enroll";
 
@@ -50,7 +50,7 @@ fn dead_url() -> String {
 
 #[tokio::test]
 async fn enrolled_daemons_skip_enrollment() {
-    let _lock = local_config_lock();
+    let _lock = local_config_lock().await;
     let panel = Panel::spawn().await;
     let mut config = sample_config(&panel.url, None);
     config.panel.daemon_secret = Some("secret".to_string());
@@ -64,7 +64,7 @@ async fn enrolled_daemons_skip_enrollment() {
 
 #[tokio::test]
 async fn enrollment_stores_the_issued_identity() {
-    let _lock = local_config_lock();
+    let _lock = local_config_lock().await;
     let panel = Panel::spawn().await;
     panel.respond(ENROLL, 200, enrollment(PROTOCOL_VERSION, node(false)));
 
@@ -115,7 +115,7 @@ async fn enrollment_stores_the_issued_identity() {
 
 #[tokio::test]
 async fn panels_with_another_protocol_are_refused() {
-    let _lock = local_config_lock();
+    let _lock = local_config_lock().await;
     let panel = Panel::spawn().await;
     panel.respond(ENROLL, 200, enrollment(PROTOCOL_VERSION + 1, node(false)));
 
@@ -128,7 +128,7 @@ async fn panels_with_another_protocol_are_refused() {
 }
 
 async fn failure(config: DaemonConfig) -> String {
-    let _lock = local_config_lock();
+    let _lock = local_config_lock().await;
     ensure_configured(config).await.unwrap_err().to_string()
 }
 
@@ -194,7 +194,7 @@ async fn enrollment_needs_a_terminal_without_bootstrap_values() {
 
 #[tokio::test]
 async fn compatibility_errors_are_fatal_even_interactively() {
-    let _lock = local_config_lock();
+    let _lock = local_config_lock().await;
     let panel = Panel::spawn().await;
     let message = incompatible_panel_message(PROTOCOL_VERSION + 7);
     panel.respond(ENROLL, 426, json!({ "message": message }));
@@ -210,7 +210,7 @@ async fn compatibility_errors_are_fatal_even_interactively() {
 
 #[tokio::test]
 async fn interactive_setup_prompts_until_enrollment_succeeds() {
-    let _lock = local_config_lock();
+    let _lock = local_config_lock().await;
     let panel = Panel::spawn().await;
     panel.respond(ENROLL, 200, enrollment(PROTOCOL_VERSION, node(false)));
     let dead = dead_url();
@@ -240,7 +240,7 @@ async fn interactive_setup_prompts_until_enrollment_succeeds() {
 
 #[tokio::test]
 async fn interactive_setup_offers_the_configured_panel_url() {
-    let _lock = local_config_lock();
+    let _lock = local_config_lock().await;
     let panel = Panel::spawn().await;
     panel.respond(ENROLL, 200, enrollment(PROTOCOL_VERSION, node(false)));
     let terminal = Terminal::attach(&["", "token"]);
@@ -256,7 +256,7 @@ async fn interactive_setup_offers_the_configured_panel_url() {
 
 #[tokio::test]
 async fn interactive_setup_fails_when_input_ends() {
-    let _lock = local_config_lock();
+    let _lock = local_config_lock().await;
     let _terminal = Terminal::attach(&["https://panel.skyport.test"]);
 
     let error = ensure_configured(sample_config("", None)).await.unwrap_err();
@@ -279,7 +279,7 @@ fn tls_files() -> (tempfile::TempDir, String, String) {
 
 #[tokio::test]
 async fn ssl_nodes_prompt_for_missing_certificates() {
-    let _lock = local_config_lock();
+    let _lock = local_config_lock().await;
     let panel = Panel::spawn().await;
     panel.respond(ENROLL, 200, enrollment(PROTOCOL_VERSION, node(true)));
     let (_files, cert, key) = tls_files();
@@ -308,7 +308,7 @@ fn ssl_config(cert: Option<&str>, key: Option<&str>) -> DaemonConfig {
 
 #[test]
 fn nodes_without_ssl_or_with_certificates_need_nothing() {
-    let _lock = local_config_lock();
+    let _lock = local_config_lock_blocking();
 
     let mut config = sample_config("https://panel.skyport.test", None);
     ensure_node_runtime_configuration(&mut config).unwrap();
@@ -328,7 +328,7 @@ fn nodes_without_ssl_or_with_certificates_need_nothing() {
 
 #[test]
 fn missing_certificates_need_a_terminal() {
-    let _lock = local_config_lock();
+    let _lock = local_config_lock_blocking();
     let (_files, cert, _key) = tls_files();
 
     for config in [
@@ -348,7 +348,7 @@ fn missing_certificates_need_a_terminal() {
 
 #[tokio::test]
 async fn enrolled_daemons_still_check_their_certificates() {
-    let _lock = local_config_lock();
+    let _lock = local_config_lock().await;
     let mut config = ssl_config(None, None);
     config.panel.daemon_secret = Some("secret".to_string());
 

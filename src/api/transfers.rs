@@ -7688,7 +7688,8 @@ mod tests {
 
         let post_calls = Arc::new(AtomicUsize::new(0));
         let get_calls = Arc::new(AtomicUsize::new(0));
-        let resumed_upload: Arc<AsyncMutex<Option<(u64, Vec<u8>)>>> = Arc::new(AsyncMutex::new(None));
+        type ResumedUpload = Arc<AsyncMutex<Option<(u64, Vec<u8>)>>>;
+        let resumed_upload: ResumedUpload = Arc::new(AsyncMutex::new(None));
 
         let post_counter = Arc::clone(&post_calls);
         let get_counter = Arc::clone(&get_calls);

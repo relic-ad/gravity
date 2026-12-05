@@ -735,7 +735,12 @@ pub(super) fn hex_decode(value: &str) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 pub fn hex_encode(value: &[u8]) -> String {
-    value.iter().map(|byte| format!("{byte:02x}")).collect()
+    use std::fmt::Write as _;
+
+    value.iter().fold(String::with_capacity(value.len() * 2), |mut hex, byte| {
+        let _ = write!(hex, "{byte:02x}");
+        hex
+    })
 }
 
 pub fn ws_event_payload(event: &str, args: Vec<Value>) -> String {

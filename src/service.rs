@@ -518,6 +518,9 @@ mod tests {
         assert_eq!(telemetry.containers_total, Some(7));
     }
 
+    /// The authorization header and body of the last heartbeat the fake panel received.
+    type CapturedHeartbeat = Arc<Mutex<Option<(String, serde_json::Value)>>>;
+
     #[tokio::test]
     async fn send_heartbeat_includes_system_telemetry_without_breaking_contract() {
         let captured: Arc<Mutex<Option<(String, serde_json::Value)>>> = Arc::new(Mutex::new(None));
@@ -527,7 +530,7 @@ mod tests {
             .route(
                 "/api/daemon/heartbeat",
                 post(
-                    |State(state): State<Arc<Mutex<Option<(String, serde_json::Value)>>>>,
+                    |State(state): State<CapturedHeartbeat>,
                      headers: HeaderMap,
                      Json(body): Json<serde_json::Value>| async move {
                         let auth = headers

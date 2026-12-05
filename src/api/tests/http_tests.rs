@@ -954,7 +954,7 @@ async fn configuration_sync_updates_and_persists_the_node() {
     });
 
     let synced = {
-        let _lock = support::local_config_lock();
+        let _lock = support::local_config_lock().await;
         let synced = api.call(Method::POST, "/api/daemon/configuration/sync", node.clone()).await;
         let local = std::fs::read_to_string(project_root().unwrap().join("config/local.toml")).unwrap();
         assert!(local.contains("fqdn = \"node.example.com\""), "{local}");
@@ -972,7 +972,7 @@ async fn configuration_sync_updates_and_persists_the_node() {
     ssl["use_ssl"] = json!(true);
     ssl["fqdn"] = json!("missing-cert.invalid");
     let refused = {
-        let _lock = support::local_config_lock();
+        let _lock = support::local_config_lock().await;
         api.call(Method::POST, "/api/daemon/configuration/sync", ssl).await
     };
     assert_eq!(refused.0, HttpStatus::UNPROCESSABLE_ENTITY, "{:?}", refused.1);

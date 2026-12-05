@@ -146,7 +146,7 @@ async fn telemetry_is_collected_from_the_host_and_docker() {
 
 #[tokio::test]
 async fn node_configuration_updates_are_applied_once() {
-    let _lock = local_config_lock();
+    let _lock = local_config_lock().await;
     let panel = Panel::spawn().await;
     panel.respond(
         HEARTBEAT,
@@ -184,7 +184,7 @@ async fn node_configuration_updates_are_applied_once() {
 
 #[tokio::test]
 async fn a_newer_updated_at_alone_is_not_a_configuration_change() {
-    let _lock = local_config_lock();
+    let _lock = local_config_lock().await;
     let panel = Panel::spawn().await;
     // The panel bumps the node's `updated_at` on every heartbeat it records.
     let mut seen_again = node("Same node");
@@ -203,7 +203,7 @@ async fn a_newer_updated_at_alone_is_not_a_configuration_change() {
 
 #[tokio::test]
 async fn node_configuration_that_cannot_be_applied_is_skipped() {
-    let _lock = local_config_lock();
+    let _lock = local_config_lock().await;
     let panel = Panel::spawn().await;
     let mut ssl_node = node("TLS node");
     ssl_node["use_ssl"] = json!(true);

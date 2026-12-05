@@ -180,6 +180,15 @@ fn print_startup_banner() {
 }
 
 #[cfg(test)]
+fn startup_banner_text() -> String {
+    format!(
+        "{ascii}\nskyportd {version}\nCopyright © 2026 Skyport",
+        ascii = ASCII_ART,
+        version = env!("CARGO_PKG_VERSION"),
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -191,13 +200,4 @@ mod tests {
         assert!(banner.contains(env!("CARGO_PKG_VERSION")));
         assert!(banner.contains("Copyright © 2026 Skyport"));
     }
-}
-
-#[cfg(test)]
-fn startup_banner_text() -> String {
-    format!(
-        "{ascii}\nskyportd {version}\nCopyright © 2026 Skyport",
-        ascii = ASCII_ART,
-        version = env!("CARGO_PKG_VERSION"),
-    )
 }

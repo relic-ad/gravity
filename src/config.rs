@@ -761,7 +761,7 @@ mod tests {
     fn persisted_settings_round_trip_through_load() {
         use std::os::unix::fs::PermissionsExt;
 
-        let _lock = crate::test_support::local_config_lock();
+        let _lock = crate::test_support::local_config_lock_blocking();
         let local_path = local_config_path().unwrap();
         let mut config = DaemonConfig::load().unwrap();
         assert_eq!(config.panel.url, "http://127.0.0.1:8000");
@@ -821,7 +821,7 @@ mod tests {
 
     #[test]
     fn broken_local_config_is_reported() {
-        let _lock = crate::test_support::local_config_lock();
+        let _lock = crate::test_support::local_config_lock_blocking();
         let local_path = local_config_path().unwrap();
         std::fs::write(&local_path, "this is [not toml").unwrap();
         let config = DaemonConfig::load().unwrap_err();

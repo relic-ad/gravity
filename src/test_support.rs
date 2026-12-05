@@ -446,10 +446,19 @@ pub fn console_contains(registry: &ServerRegistry, server_id: u64, needle: &str)
         .any(|line| line.contains(needle))
 }
 
-/// Serialises tests that read or write `config/local.toml` under [`root`].
-pub fn local_config_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+static LOCAL_CONFIG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Serialises tests that read or write `config/local.toml` under [`root`]. An async lock, so a
+/// test can hold it across `.await` without blocking a runtime thread.
+pub async fn local_config_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    let guard = LOCAL_CONFIG_LOCK.lock().await;
+    let _ = std::fs::remove_file(root().join("config/local.toml"));
+    guard
+}
+
+/// [`local_config_lock`] for synchronous tests, which run outside any runtime.
+pub fn local_config_lock_blocking() -> tokio::sync::MutexGuard<'static, ()> {
+    let guard = LOCAL_CONFIG_LOCK.blocking_lock();
     let _ = std::fs::remove_file(root().join("config/local.toml"));
     guard
 }

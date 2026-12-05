@@ -352,6 +352,7 @@ impl Dir {
         if unsafe { libc::symlinkat(target.as_ptr(), self.0.as_raw_fd(), name.as_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        adopt_parent_owner(&self.0, &name);
         Ok(())
     }
 
@@ -554,6 +555,8 @@ impl Dir {
             if !(allow_existing && error.kind() == io::ErrorKind::AlreadyExists) {
                 return Err(error);
             }
+        } else {
+            adopt_parent_owner(&self.0, name);
         }
         Ok(())
     }
@@ -581,6 +584,9 @@ impl Dir {
 
         if !file.metadata()?.is_file() {
             return Err(invalid_input("path is not a regular file"));
+        }
+        if flags & libc::O_CREAT != 0 {
+            adopt_parent_owner_fd(&self.0, &file);
         }
 
         // Truncating only after the type check leaves anything unexpected untouched.
@@ -907,6 +913,13 @@ impl StagingDir {
         let name = reserve_unique_name("stage", |name| parent.create_dir(name, 0o700))?;
         let dir = parent.open_dir(&name)?;
 
+        // Entries staged here take this directory's owner (see `adopt_parent_owner`), so give it
+        // the volume's owner: what lands in the volume then belongs to the server's user. The
+        // root-only parent still keeps the tenant out while the work is staged.
+        if let Ok(volume) = Dir::open(volume_path).and_then(|volume| fd_stat(&volume)) {
+            let _ = fchown(&dir, volume.uid, volume.gid);
+        }
+
         Ok(StagingDir { parent, name, dir })
     }
 
@@ -1088,6 +1101,52 @@ pub fn remove_dir_tree(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Gives the entry `name`, which the daemon just created in `parent`, the owner of `parent`.
+///
+/// The daemon runs as root, so without this every file it writes into a volume (uploads, SFTP,
+/// pulls, extracted archives) would belong to root, and the server's process, which runs as the
+/// volume's owner, could read those files but not change or delete them. Entries that belong to
+/// anyone but the daemon are left alone, and failures are ignored: ownership is a convenience
+/// here, not a security boundary.
+fn adopt_parent_owner(parent: &impl AsRawFd, name: &CStr) {
+    let Some((uid, gid)) = foreign_owner(parent) else {
+        return;
+    };
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `parent` is open, `name` is NUL terminated and `stat` is valid.
+    let found = unsafe {
+        libc::fstatat(parent.as_raw_fd(), name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW)
+    } == 0;
+    // SAFETY: geteuid has no preconditions.
+    if found && stat.st_uid == unsafe { libc::geteuid() } {
+        // SAFETY: as above; the link itself is changed, never its target.
+        unsafe {
+            libc::fchownat(parent.as_raw_fd(), name.as_ptr(), uid, gid, libc::AT_SYMLINK_NOFOLLOW);
+        }
+    }
+}
+
+/// [`adopt_parent_owner`] for a file that is already open.
+fn adopt_parent_owner_fd(parent: &impl AsRawFd, file: &impl AsRawFd) {
+    let Some((uid, gid)) = foreign_owner(parent) else {
+        return;
+    };
+    // SAFETY: geteuid has no preconditions.
+    if fd_stat(file).is_ok_and(|stat| stat.uid == unsafe { libc::geteuid() }) {
+        let _ = fchown(file, uid, gid);
+    }
+}
+
+/// The owner of `directory` when it differs from the daemon's own user and group.
+fn foreign_owner(directory: &impl AsRawFd) -> Option<(libc::uid_t, libc::gid_t)> {
+    let stat = fd_stat(directory).ok()?;
+    // SAFETY: geteuid and getegid have no preconditions.
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    #[allow(clippy::unnecessary_cast)]
+    let (uid, gid) = (stat.uid as libc::uid_t, stat.gid as libc::gid_t);
+    (uid != euid || gid != egid).then_some((uid, gid))
+}
+
 fn owner_of(fd: &impl AsRawFd) -> io::Result<u64> {
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: the descriptor is open and `stat` is valid.
@@ -1143,6 +1202,8 @@ fn walk_parent_dirs(root: &Path, parents: &[CString], create_parents: bool) -> i
                 if error.kind() != io::ErrorKind::AlreadyExists {
                     return Err(error);
                 }
+            } else {
+                adopt_parent_owner(&directory, name);
             }
         }
 

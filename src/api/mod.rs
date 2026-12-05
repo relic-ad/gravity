@@ -839,7 +839,7 @@ async fn sync_server(
     let keep_creation_time = trusted_creation_time(&payload.server).is_none();
     let mut server = build_managed_server_from_payload(payload.server);
     // A placeholder creation time must not replace the one already known.
-    if keep_creation_time && let Some(previous) = &existing {
+    if let Some(previous) = existing.as_ref().filter(|_| keep_creation_time) {
         server.created_at.clone_from(&previous.created_at);
     }
 

@@ -1258,6 +1258,24 @@ impl Handler for SftpSession {
         Ok(())
     }
 
+    /// The client has nothing more to send, which is how `sftp` and `scp` end a session. Reply
+    /// the way OpenSSH's `sftp-server` does when it exits (exit status, EOF, close); otherwise the
+    /// client waits for the channel to close and never returns.
+    async fn channel_eof(
+        &mut self,
+        channel_id: ChannelId,
+        session: &mut Session,
+    ) -> std::result::Result<(), Self::Error> {
+        if self.open_channels.contains(&channel_id) {
+            self.closed_channels.insert(channel_id);
+            self.channel_buffers.remove(&channel_id);
+            session.exit_status_request(channel_id, 0)?;
+            session.eof(channel_id)?;
+            session.close(channel_id)?;
+        }
+        Ok(())
+    }
+
     async fn channel_close(
         &mut self,
         channel_id: ChannelId,

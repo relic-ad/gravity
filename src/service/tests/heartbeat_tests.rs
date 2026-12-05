@@ -183,6 +183,25 @@ async fn node_configuration_updates_are_applied_once() {
 }
 
 #[tokio::test]
+async fn a_newer_updated_at_alone_is_not_a_configuration_change() {
+    let _lock = local_config_lock();
+    let panel = Panel::spawn().await;
+    // The panel bumps the node's `updated_at` on every heartbeat it records.
+    let mut seen_again = node("Same node");
+    seen_again["updated_at"] = json!("2026-06-01T12:00:00Z");
+    panel.respond(HEARTBEAT, 200, json!({"configuration": seen_again, "server_ids": []}));
+    let (_dir, registry) = support::registry();
+    let mut config = fast_config(&panel);
+    config.node = Some(serde_json::from_value(node("Same node")).unwrap());
+
+    let running = start(config, &registry);
+    panel.wait_for(HEARTBEAT, 3).await;
+    assert!(!running.updates.has_changed().unwrap());
+    let updates = running.stop().await;
+    assert_eq!(updates.borrow().node.as_ref().unwrap().updated_at, "2026-01-01T00:00:00Z");
+}
+
+#[tokio::test]
 async fn node_configuration_that_cannot_be_applied_is_skipped() {
     let _lock = local_config_lock();
     let panel = Panel::spawn().await;

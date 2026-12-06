@@ -1,6 +1,6 @@
 [package]
 name = "gravity"
-version = "1.0.0-alpha16"
+version = "1.0.0-relic.1"
 edition = "2024"
 rust-version = "1.85"
 

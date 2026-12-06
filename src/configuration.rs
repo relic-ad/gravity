@@ -292,7 +292,8 @@ fn incompatible_panel_message(panel_protocol_version: u32) -> String {
 }
 
 fn is_compatibility_error_message(message: &str) -> bool {
-    message.contains("isn't compatible with panel protocol")
+    // Upstream Skyport panels word it "isn't compatible with Skyport panel protocol".
+    message.contains("isn't compatible with panel protocol") || message.contains("isn't compatible with Skyport panel")
 }
 
 fn prompt_for_bootstrap_config(config: &mut DaemonConfig) -> Result<()> {
@@ -723,6 +724,9 @@ mod tests {
         assert!(is_compatibility_error_message(&format!(
             "This version of Gravity isn't compatible with panel protocol v{PROTOCOL_VERSION}."
         )));
+        assert!(is_compatibility_error_message(
+            "This version of skyportd isn't compatible with Skyport panel protocol v3."
+        ));
         assert!(!is_compatibility_error_message(
             "The enrollment token is invalid."
         ));

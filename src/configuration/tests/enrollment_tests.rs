@@ -12,7 +12,7 @@ const ENROLL: &str = "/api/daemon/enroll";
 fn node(use_ssl: bool) -> Value {
     json!({
         "name": "Node 1",
-        "fqdn": "node.skyport.test",
+        "fqdn": "node.gravity.test",
         "daemon_port": 2800,
         "sftp_port": 2022,
         "use_ssl": use_ssl,
@@ -81,7 +81,7 @@ async fn enrollment_stores_the_issued_identity() {
     assert_eq!(configured.panel.configuration_token, None);
     assert_eq!(configured.daemon.uuid, "11111111-2222-3333-4444-555555555555");
     let node = configured.node.unwrap();
-    assert_eq!(node.fqdn, "node.skyport.test");
+    assert_eq!(node.fqdn, "node.gravity.test");
     assert_eq!(node.daemon_port, 2800);
 
     let requests = panel.requests_to(ENROLL);
@@ -107,7 +107,7 @@ async fn enrollment_stores_the_issued_identity() {
         "issued-secret",
         "issued-callback",
         "11111111-2222-3333-4444-555555555555",
-        "node.skyport.test",
+        "node.gravity.test",
     ] {
         assert!(persisted.contains(expected), "{expected} missing from {persisted}");
     }
@@ -178,14 +178,14 @@ async fn unreachable_and_invalid_panels_are_reported() {
     );
 
     assert_eq!(
-        failure(sample_config("ftp://panel.skyport.test", Some("tok"))).await,
+        failure(sample_config("ftp://panel.gravity.test", Some("tok"))).await,
         "The panel URL is invalid. Enter a full http:// or https:// URL."
     );
 }
 
 #[tokio::test]
 async fn enrollment_needs_a_terminal_without_bootstrap_values() {
-    let message = failure(sample_config("https://panel.skyport.test", None)).await;
+    let message = failure(sample_config("https://panel.gravity.test", None)).await;
     assert!(
         message.starts_with("daemon requires interactive setup but no terminal is attached"),
         "{message}"
@@ -257,7 +257,7 @@ async fn interactive_setup_offers_the_configured_panel_url() {
 #[tokio::test]
 async fn interactive_setup_fails_when_input_ends() {
     let _lock = local_config_lock();
-    let _terminal = Terminal::attach(&["https://panel.skyport.test"]);
+    let _terminal = Terminal::attach(&["https://panel.gravity.test"]);
 
     let error = ensure_configured(sample_config("", None)).await.unwrap_err();
 
@@ -298,7 +298,7 @@ async fn ssl_nodes_prompt_for_missing_certificates() {
 }
 
 fn ssl_config(cert: Option<&str>, key: Option<&str>) -> DaemonConfig {
-    let mut config = sample_config("https://panel.skyport.test", None);
+    let mut config = sample_config("https://panel.gravity.test", None);
     let mut node: NodeSection = serde_json::from_value(node(true)).unwrap();
     node.tls_cert_path = cert.map(str::to_string);
     node.tls_key_path = key.map(str::to_string);
@@ -310,7 +310,7 @@ fn ssl_config(cert: Option<&str>, key: Option<&str>) -> DaemonConfig {
 fn nodes_without_ssl_or_with_certificates_need_nothing() {
     let _lock = local_config_lock();
 
-    let mut config = sample_config("https://panel.skyport.test", None);
+    let mut config = sample_config("https://panel.gravity.test", None);
     ensure_node_runtime_configuration(&mut config).unwrap();
     assert!(config.node.is_none());
 

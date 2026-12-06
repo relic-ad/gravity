@@ -425,7 +425,7 @@ mod tests {
             &rules(&[
                 ("server.port", "25565"),
                 ("server.online", "true"),
-                ("server.name", "Skyport 007"),
+                ("server.name", "Gravity 007"),
                 ("server.ratio", "1.5"),
                 ("list[1].x", "9"),
                 ("new.nested.key", "007"),
@@ -437,7 +437,7 @@ mod tests {
 
         assert_eq!(value["server"]["port"], 25565);
         assert_eq!(value["server"]["online"], true);
-        assert_eq!(value["server"]["name"], "Skyport 007");
+        assert_eq!(value["server"]["name"], "Gravity 007");
         assert_eq!(value["server"]["ratio"], 1.5);
         assert_eq!(value["list"][0]["x"], 1);
         assert_eq!(value["list"][1]["x"], 9);
@@ -495,7 +495,7 @@ mod tests {
         let updated = apply_ini(
             existing,
             &rules(&[
-                ("name", "Skyport"),
+                ("name", "Gravity"),
                 ("Server.Port", "27015"),
                 ("Server.MaxPlayers", "16"),
                 ("Fresh.Key", "yes"),
@@ -505,7 +505,7 @@ mod tests {
 
         assert_eq!(
             updated,
-            "; global\nname = Skyport\ntop=1\n\n[Server]\nPort=27015\nMaxPlayers=16\n# keep me\n\n[Other]\nPort=5\n\n[Fresh]\nKey=yes\n"
+            "; global\nname = Gravity\ntop=1\n\n[Server]\nPort=27015\nMaxPlayers=16\n# keep me\n\n[Other]\nPort=5\n\n[Fresh]\nKey=yes\n"
         );
         assert_eq!(apply_ini("", &rules(&[("S.k", "v")])), "[S]\nk=v\n");
     }

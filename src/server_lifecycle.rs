@@ -24,7 +24,7 @@ use crate::volume_fs::{self, OpenMode};
 /// `uid:gid` that owns the server volumes and runs the runtime containers.
 const CONTAINER_USER: &str = "1000:1000";
 const MIN_INSTALL_MEMORY_MIB: u64 = 2048;
-const SKYPORT_SERVER_ID_LABEL: &str = "skyport.server_id";
+const GRAVITY_SERVER_ID_LABEL: &str = "gravity.server_id";
 const INSTALL_LOG: &str = "install.log";
 /// How often running servers are checked against their disk limit.
 const DISK_USAGE_CHECK_INTERVAL: Duration = Duration::from_secs(120);
@@ -1635,7 +1635,7 @@ fn runtime_container_run_args(
         "-e".to_string(),
         "HOME=/home/container".to_string(),
         "--label".to_string(),
-        format!("{SKYPORT_SERVER_ID_LABEL}={}", server.id),
+        format!("{GRAVITY_SERVER_ID_LABEL}={}", server.id),
         "-v".to_string(),
         format!("{}:/home/container", volume_path.display()),
         "-w".to_string(),
@@ -2199,12 +2199,12 @@ async fn sweep_orphan_containers(registry: &ServerRegistry, node_id: u64) -> Res
 
     let mut orphans = Vec::new();
     for filter in [
-        format!("label={SKYPORT_SERVER_ID_LABEL}"),
-        "name=^skyport-install-".to_string(),
+        format!("label={GRAVITY_SERVER_ID_LABEL}"),
+        "name=^gravity-install-".to_string(),
     ] {
         let output = docker_command()
             .args(["ps", "-a", "--filter", &filter, "--format"])
-            .arg(format!("{{{{.Names}}}}\t{{{{.Label \"{SKYPORT_SERVER_ID_LABEL}\"}}}}"))
+            .arg(format!("{{{{.Names}}}}\t{{{{.Label \"{GRAVITY_SERVER_ID_LABEL}\"}}}}"))
             .docker_output()
             .await
             .context("failed to list containers")?;
@@ -2239,8 +2239,8 @@ fn orphan_containers(listing: &str, known: &HashSet<u64>) -> Vec<String> {
         .lines()
         .filter_map(|line| {
             let (name, label) = line.trim().split_once('\t').unwrap_or((line.trim(), ""));
-            let install = name.starts_with("skyport-install-");
-            let runtime = name.starts_with("skyport-server-")
+            let install = name.starts_with("gravity-install-");
+            let runtime = name.starts_with("gravity-server-")
                 && label.trim().parse::<u64>().is_ok_and(|id| !known.contains(&id));
             (install || runtime).then(|| name.to_string())
         })
@@ -2254,7 +2254,7 @@ fn release_port_ps_args(port: u64) -> Vec<String> {
         "--filter".to_string(),
         format!("publish={port}"),
         "--filter".to_string(),
-        format!("label={SKYPORT_SERVER_ID_LABEL}"),
+        format!("label={GRAVITY_SERVER_ID_LABEL}"),
     ]
 }
 
@@ -2278,12 +2278,12 @@ fn unmanaged_occupying_containers<'a>(
         .collect()
 }
 
-/// Find and force-remove any Skyport-managed Docker container that has bound
+/// Find and force-remove any Gravity-managed Docker container that has bound
 /// the given port. This handles stale containers from deleted servers or
 /// crashed daemons that are still holding a port, without touching unrelated
 /// containers on the host.
 async fn release_port_if_occupied(port: u64) {
-    // Scope the removal query to containers carrying `skyport.server_id` so
+    // Scope the removal query to containers carrying `gravity.server_id` so
     // unrelated host or third-party containers binding the port are untouched.
     let output = docker_command()
         .args(release_port_ps_args(port))
@@ -2329,7 +2329,7 @@ async fn release_port_if_occupied(port: u64) {
         warn!(
             port,
             container_id,
-            "port is occupied by an unmanaged container without label {SKYPORT_SERVER_ID_LABEL}; skipping removal"
+            "port is occupied by an unmanaged container without label {GRAVITY_SERVER_ID_LABEL}; skipping removal"
         );
     }
 }
@@ -2373,7 +2373,7 @@ fn slugify_server_name(name: &str) -> String {
 }
 
 fn interconnect_network_name(interconnect_id: u64) -> String {
-    format!("skyport-ic-{interconnect_id}")
+    format!("gravity-ic-{interconnect_id}")
 }
 
 async fn connect_interconnect_networks(
@@ -2439,11 +2439,11 @@ async fn connect_interconnect_networks(
 }
 
 fn runtime_container_name(server_id: u64) -> String {
-    format!("skyport-server-{server_id}")
+    format!("gravity-server-{server_id}")
 }
 
 fn install_container_name(server_id: u64) -> String {
-    format!("skyport-install-{server_id}")
+    format!("gravity-install-{server_id}")
 }
 
 async fn run_streaming_command(
@@ -2554,8 +2554,8 @@ mod tests {
 
     #[test]
     fn missing_container_errors_are_recognised_whatever_the_casing() {
-        assert!(super::is_missing_object_error("Error: No such object: skyport-server-1"));
-        assert!(super::is_missing_object_error("error: no such object: skyport-server-1"));
+        assert!(super::is_missing_object_error("Error: No such object: gravity-server-1"));
+        assert!(super::is_missing_object_error("error: no such object: gravity-server-1"));
         assert!(super::is_missing_object_error("Error response from daemon: No such container: x"));
         assert!(!super::is_missing_object_error(
             "Cannot connect to the Docker daemon at unix:///var/run/docker.sock"
@@ -2711,7 +2711,7 @@ mod tests {
     #[tokio::test]
     async fn config_file_actions_reject_paths_outside_the_server_volume() {
         let tempdir = tempdir().unwrap();
-        let registry = ServerRegistry::new(tempdir.path().join("skyportd.db"));
+        let registry = ServerRegistry::new(tempdir.path().join("gravity.db"));
         registry.initialize().unwrap();
 
         let mut server = sample_server();
@@ -2731,7 +2731,7 @@ mod tests {
     #[tokio::test]
     async fn file_parser_rewrites_matching_lines_and_keeps_their_prefix() {
         let tempdir = tempdir().unwrap();
-        let registry = ServerRegistry::new(tempdir.path().join("skyportd.db"));
+        let registry = ServerRegistry::new(tempdir.path().join("gravity.db"));
         registry.initialize().unwrap();
         let path = tempdir.path().join("config.yml");
         std::fs::write(
@@ -2757,7 +2757,7 @@ mod tests {
     #[tokio::test]
     async fn config_parser_refuses_oversized_files() {
         let tempdir = tempdir().unwrap();
-        let registry = ServerRegistry::new(tempdir.path().join("skyportd.db"));
+        let registry = ServerRegistry::new(tempdir.path().join("gravity.db"));
         registry.initialize().unwrap();
         let path = tempdir.path().join("server.properties");
         let file = std::fs::File::create(&path).unwrap();
@@ -2792,7 +2792,7 @@ mod tests {
     #[tokio::test]
     async fn file_parser_leaves_a_missing_file_to_the_server() {
         let tempdir = tempdir().unwrap();
-        let registry = ServerRegistry::new(tempdir.path().join("skyportd.db"));
+        let registry = ServerRegistry::new(tempdir.path().join("gravity.db"));
         registry.initialize().unwrap();
 
         let mut server = sample_server();
@@ -3079,7 +3079,7 @@ mod tests {
 
         let volume = tempdir().unwrap();
         let outside = tempdir().unwrap();
-        let registry = ServerRegistry::new(volume.path().join("skyportd.db"));
+        let registry = ServerRegistry::new(volume.path().join("gravity.db"));
         registry.initialize().unwrap();
 
         let outside_dir = outside.path().join("etc");
@@ -3133,7 +3133,7 @@ mod tests {
     #[tokio::test]
     async fn config_file_actions_reject_empty_whitespace_and_trailing_slash_paths() {
         let volume = tempdir().unwrap();
-        let registry = ServerRegistry::new(volume.path().join("skyportd.db"));
+        let registry = ServerRegistry::new(volume.path().join("gravity.db"));
         registry.initialize().unwrap();
 
         for bad_path in ["", "   ", "/etc/passwd", "configs/"] {
@@ -3245,7 +3245,7 @@ mod tests {
     async fn offline_servers_with_last_error_do_not_reconcile_automatically() {
         let config = DaemonConfig {
             daemon: crate::config::DaemonSection {
-                name: "skyportd".to_string(),
+                name: "gravity".to_string(),
                 uuid: "550e8400-e29b-41d4-a716-446655440000".to_string(),
                 tick_interval: Duration::from_secs(30),
                 shutdown_timeout: Duration::from_secs(30),
@@ -3362,7 +3362,7 @@ mod tests {
     }
 
     #[test]
-    fn release_port_ps_args_scopes_to_skyport_server_id_label() {
+    fn release_port_ps_args_scopes_to_gravity_server_id_label() {
         let args = super::release_port_ps_args(25565);
 
         assert_eq!(args.first().map(String::as_str), Some("ps"));
@@ -3373,7 +3373,7 @@ mod tests {
         );
         assert!(
             args.windows(2)
-                .any(|pair| pair == ["--filter", "label=skyport.server_id"])
+                .any(|pair| pair == ["--filter", "label=gravity.server_id"])
         );
 
         let server = sample_server();
@@ -3383,7 +3383,7 @@ mod tests {
             "image",
             &crate::config::DockerSection::default(),
         );
-        let expected_label = format!("skyport.server_id={}", server.id);
+        let expected_label = format!("gravity.server_id={}", server.id);
         assert!(
             run_args
                 .windows(2)
@@ -3405,7 +3405,7 @@ mod tests {
     fn test_lifecycle_config(node_id: Option<u64>) -> DaemonConfig {
         DaemonConfig {
             daemon: crate::config::DaemonSection {
-                name: "skyportd".to_string(),
+                name: "gravity".to_string(),
                 uuid: "550e8400-e29b-41d4-a716-446655440000".to_string(),
                 tick_interval: Duration::from_secs(30),
                 shutdown_timeout: Duration::from_secs(30),

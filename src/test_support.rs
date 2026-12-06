@@ -41,7 +41,7 @@ static BASE_PATH: OnceLock<PathBuf> = OnceLock::new();
 /// Scratch directory of this test process, removed when the process exits.
 static BASE: LazyLock<PathBuf> = LazyLock::new(|| {
     let base = std::env::temp_dir().join(format!(
-        "skyportd-test-{}-{:08x}",
+        "gravity-test-{}-{:08x}",
         std::process::id(),
         rand::random::<u32>()
     ));
@@ -84,14 +84,14 @@ pub fn use_real_docker() {
 }
 
 const FAKE_DOCKER_SCRIPT: &str = r#"#!/bin/sh
-# Fake docker CLI for skyportd unit tests. Every call is logged and answered
+# Fake docker CLI for gravity unit tests. Every call is logged and answered
 # by a handler script picked from the state directory of the server named in
 # the arguments (see test_support::FakeDocker).
 state='@STATE@'
 id=global
 for arg in "$@"; do
   case "$arg" in
-    skyport-server-[0-9]*|skyport-install-[0-9]*|skyport-image-[0-9]*) id="${arg##*-}" ;;
+    gravity-server-[0-9]*|gravity-install-[0-9]*|gravity-image-[0-9]*) id="${arg##*-}" ;;
     publish=[0-9]*) id="port-${arg#publish=}" ;;
   esac
 done
@@ -135,7 +135,7 @@ pub fn docker_program() -> OsString {
 }
 
 /// Behaviour of the fake `docker` for one key: a server id (any argument
-/// `skyport-server-<id>` / `skyport-install-<id>` / image `skyport-image-<id>`), `port-<n>` for
+/// `gravity-server-<id>` / `gravity-install-<id>` / image `gravity-image-<id>`), `port-<n>` for
 /// `ps --filter publish=<n>`, or `global` for everything else.
 ///
 /// A handler is a shell snippet stored as `<command>.sh` (or
@@ -200,7 +200,7 @@ pub async fn global_docker_lock() -> tokio::sync::MutexGuard<'static, ()> {
 pub fn config(panel_url: &str) -> DaemonConfig {
     DaemonConfig {
         daemon: DaemonSection {
-            name: "skyportd".to_string(),
+            name: "gravity".to_string(),
             uuid: DAEMON_UUID.to_string(),
             tick_interval: Duration::from_secs(5),
             shutdown_timeout: Duration::from_secs(5),
@@ -232,7 +232,7 @@ pub fn config(panel_url: &str) -> DaemonConfig {
 /// An initialised registry in a temporary directory.
 pub fn registry() -> (tempfile::TempDir, ServerRegistry) {
     let directory = tempfile::tempdir().unwrap();
-    let registry = ServerRegistry::new(directory.path().join("skyportd.db"));
+    let registry = ServerRegistry::new(directory.path().join("gravity.db"));
     registry.initialize().unwrap();
     (directory, registry)
 }
@@ -292,7 +292,7 @@ pub fn server(id: u64) -> ManagedServerRecord {
                 "Default".to_string(),
                 // Named after the server so the fake docker CLI files
                 // `pull`/`image inspect` calls under the server's key.
-                format!("skyport-image-{id}"),
+                format!("gravity-image-{id}"),
             )]),
             file_denylist: vec![],
             file_hidden_list: vec![],

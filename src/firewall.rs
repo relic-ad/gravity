@@ -17,13 +17,13 @@ use crate::docker::{DockerOutput, docker_command};
 use crate::server_registry::{ManagedServerFirewallRule, ManagedServerRecord};
 
 pub const DOCKER_USER_CHAIN: &str = "DOCKER-USER";
-pub const INBOUND_CHAIN_PREFIX: &str = "SKYPORT-SRV-";
-pub const OUTBOUND_CHAIN_PREFIX: &str = "SKYPORT-OUT-";
+pub const INBOUND_CHAIN_PREFIX: &str = "GRAVITY-SRV-";
+pub const OUTBOUND_CHAIN_PREFIX: &str = "GRAVITY-OUT-";
 
 const IPTABLES_BIN: &str = "iptables";
 const IP6TABLES_BIN: &str = "ip6tables";
-/// Linux netfilter chain names are capped at `XT_EXTENSION_MAXNAMELEN - 1` (29 bytes).
-const IPTABLES_MAX_CHAIN_LEN: usize = 29;
+/// Linux netfilter chain names are capped at `XT_EXTENSION_MAXNAMELEN - 1` (28 bytes; iptables rejects longer names).
+const IPTABLES_MAX_CHAIN_LEN: usize = 28;
 const IPTABLES_LOCK_WAIT_SECS: &str = "5";
 const FIREWALL_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -150,12 +150,12 @@ pub struct ContainerIps {
     pub ipv6: Vec<Ipv6Addr>,
 }
 
-/// Deterministic per-server inbound chain name (`SKYPORT-SRV-<id>`, <= 29 chars).
+/// Deterministic per-server inbound chain name (`GRAVITY-SRV-<id>`, <= 28 chars).
 pub fn inbound_chain_name(server_id: u64) -> String {
     bounded_chain_name(INBOUND_CHAIN_PREFIX, server_id)
 }
 
-/// Deterministic per-server outbound chain name (`SKYPORT-OUT-<id>`, <= 29 chars).
+/// Deterministic per-server outbound chain name (`GRAVITY-OUT-<id>`, <= 28 chars).
 pub fn outbound_chain_name(server_id: u64) -> String {
     bounded_chain_name(OUTBOUND_CHAIN_PREFIX, server_id)
 }
@@ -653,7 +653,7 @@ async fn teardown_family(server_id: u64, family: IpFamily, warn_if_unavailable: 
 }
 
 async fn inspect_container_ips(server_id: u64) -> Result<ContainerIps> {
-    let container_name = format!("skyport-server-{server_id}");
+    let container_name = format!("gravity-server-{server_id}");
     let output = docker_command()
         .args([
             "inspect",
@@ -874,10 +874,10 @@ mod tests {
         ))
         .expect("valid v4 allow rule");
         assert_eq!(
-            build_rule_append_args("SKYPORT-SRV-42", &allow_v4),
+            build_rule_append_args("GRAVITY-SRV-42", &allow_v4),
             vec![
                 "-A",
-                "SKYPORT-SRV-42",
+                "GRAVITY-SRV-42",
                 "-s",
                 "10.0.0.0/8",
                 "-p",
@@ -899,10 +899,10 @@ mod tests {
         ))
         .expect("valid v4 range deny rule");
         assert_eq!(
-            build_rule_append_args("SKYPORT-SRV-42", &deny_v4_range),
+            build_rule_append_args("GRAVITY-SRV-42", &deny_v4_range),
             vec![
                 "-A",
-                "SKYPORT-SRV-42",
+                "GRAVITY-SRV-42",
                 "-s",
                 "192.0.2.55",
                 "-p",
@@ -925,10 +925,10 @@ mod tests {
         .expect("valid v6 outbound deny rule");
         assert_eq!(deny_v6.source.family(), IpFamily::V6);
         assert_eq!(
-            build_rule_append_args("SKYPORT-OUT-42", &deny_v6),
+            build_rule_append_args("GRAVITY-OUT-42", &deny_v6),
             vec![
                 "-A",
-                "SKYPORT-OUT-42",
+                "GRAVITY-OUT-42",
                 "-d",
                 "2001:db8::/32",
                 "-p",
@@ -944,8 +944,8 @@ mod tests {
             validate_firewall_rule(&sample_rule("ingress", "allow", "udp", "::1", None, None))
                 .expect("valid v6 any-port allow rule");
         assert_eq!(
-            build_rule_append_args("SKYPORT-SRV-42", &any_port_v6),
-            vec!["-A", "SKYPORT-SRV-42", "-s", "::1", "-p", "udp", "-j", "RETURN"]
+            build_rule_append_args("GRAVITY-SRV-42", &any_port_v6),
+            vec!["-A", "GRAVITY-SRV-42", "-s", "::1", "-p", "udp", "-j", "RETURN"]
         );
 
         let icmp_v4 = validate_firewall_rule(&sample_rule(
@@ -953,8 +953,8 @@ mod tests {
         ))
         .expect("valid v4 icmp deny rule");
         assert_eq!(
-            build_rule_append_args("SKYPORT-SRV-42", &icmp_v4),
-            vec!["-A", "SKYPORT-SRV-42", "-s", "1.2.3.4", "-p", "icmp", "-j", "DROP"]
+            build_rule_append_args("GRAVITY-SRV-42", &icmp_v4),
+            vec!["-A", "GRAVITY-SRV-42", "-s", "1.2.3.4", "-p", "icmp", "-j", "DROP"]
         );
 
         let icmp_v6 = validate_firewall_rule(&sample_rule(
@@ -967,10 +967,10 @@ mod tests {
         ))
         .expect("valid v6 icmp allow rule");
         assert_eq!(
-            build_rule_append_args("SKYPORT-OUT-42", &icmp_v6),
+            build_rule_append_args("GRAVITY-OUT-42", &icmp_v6),
             vec![
                 "-A",
-                "SKYPORT-OUT-42",
+                "GRAVITY-OUT-42",
                 "-d",
                 "2001:db8::/32",
                 "-p",
@@ -1076,13 +1076,13 @@ mod tests {
 
         let existing_listing = "\
 -N DOCKER-USER
--A DOCKER-USER -d 172.17.0.99/32 -j SKYPORT-SRV-7
--A DOCKER-USER -d 172.17.0.10/32 -j SKYPORT-SRV-70
+-A DOCKER-USER -d 172.17.0.99/32 -j GRAVITY-SRV-7
+-A DOCKER-USER -d 172.17.0.10/32 -j GRAVITY-SRV-70
 -A DOCKER-USER -j RETURN
 ";
 
         let ops = plan_chain_reconcile(
-            "SKYPORT-SRV-7",
+            "GRAVITY-SRV-7",
             RuleDirection::Inbound,
             &[&v4_rule],
             &[IpAddr::V4(Ipv4Addr::new(172, 17, 0, 2))],
@@ -1098,13 +1098,13 @@ mod tests {
                     "-d".into(),
                     "172.17.0.99/32".into(),
                     "-j".into(),
-                    "SKYPORT-SRV-7".into(),
+                    "GRAVITY-SRV-7".into(),
                 ]),
-                FirewallOp::CreateChain(vec!["-N".into(), "SKYPORT-SRV-7".into()]),
-                FirewallOp::Apply(vec!["-F".into(), "SKYPORT-SRV-7".into()]),
+                FirewallOp::CreateChain(vec!["-N".into(), "GRAVITY-SRV-7".into()]),
+                FirewallOp::Apply(vec!["-F".into(), "GRAVITY-SRV-7".into()]),
                 FirewallOp::Apply(vec![
                     "-A".into(),
-                    "SKYPORT-SRV-7".into(),
+                    "GRAVITY-SRV-7".into(),
                     "-s".into(),
                     "203.0.113.0/24".into(),
                     "-p".into(),
@@ -1116,7 +1116,7 @@ mod tests {
                 ]),
                 FirewallOp::Apply(vec![
                     "-A".into(),
-                    "SKYPORT-SRV-7".into(),
+                    "GRAVITY-SRV-7".into(),
                     "-j".into(),
                     "RETURN".into(),
                 ]),
@@ -1127,7 +1127,7 @@ mod tests {
                     "-d".into(),
                     "172.17.0.2".into(),
                     "-j".into(),
-                    "SKYPORT-SRV-7".into(),
+                    "GRAVITY-SRV-7".into(),
                 ]),
             ]
         );
@@ -1136,7 +1136,7 @@ mod tests {
         assert_eq!(IpFamily::V4.binary(), "iptables");
         assert_eq!(IpFamily::V6.binary(), "ip6tables");
         let v6_ops = plan_chain_reconcile(
-            "SKYPORT-SRV-7",
+            "GRAVITY-SRV-7",
             RuleDirection::Inbound,
             &[&v6_rule],
             &[IpAddr::V6("fd00::2".parse().unwrap())],
@@ -1151,18 +1151,18 @@ mod tests {
                 "-d".into(),
                 "fd00::2".into(),
                 "-j".into(),
-                "SKYPORT-SRV-7".into(),
+                "GRAVITY-SRV-7".into(),
             ])
         );
 
-        // Full teardown removes only matching server jumps (never SKYPORT-SRV-70) and flushes+deletes both chains.
+        // Full teardown removes only matching server jumps (never GRAVITY-SRV-70) and flushes+deletes both chains.
         let teardown = plan_server_teardown(
             7,
             "\
 -N DOCKER-USER
--A DOCKER-USER -d 172.17.0.2/32 -j SKYPORT-SRV-7
--A DOCKER-USER -s 172.17.0.2/32 -j SKYPORT-OUT-7
--A DOCKER-USER -d 172.17.0.10/32 -j SKYPORT-SRV-70
+-A DOCKER-USER -d 172.17.0.2/32 -j GRAVITY-SRV-7
+-A DOCKER-USER -s 172.17.0.2/32 -j GRAVITY-OUT-7
+-A DOCKER-USER -d 172.17.0.10/32 -j GRAVITY-SRV-70
 -A DOCKER-USER -j RETURN
 ",
         );
@@ -1175,20 +1175,20 @@ mod tests {
                     "-d".into(),
                     "172.17.0.2/32".into(),
                     "-j".into(),
-                    "SKYPORT-SRV-7".into(),
+                    "GRAVITY-SRV-7".into(),
                 ]),
-                FirewallOp::TeardownStep(vec!["-F".into(), "SKYPORT-SRV-7".into()]),
-                FirewallOp::TeardownStep(vec!["-X".into(), "SKYPORT-SRV-7".into()]),
+                FirewallOp::TeardownStep(vec!["-F".into(), "GRAVITY-SRV-7".into()]),
+                FirewallOp::TeardownStep(vec!["-X".into(), "GRAVITY-SRV-7".into()]),
                 FirewallOp::TeardownStep(vec![
                     "-D".into(),
                     "DOCKER-USER".into(),
                     "-s".into(),
                     "172.17.0.2/32".into(),
                     "-j".into(),
-                    "SKYPORT-OUT-7".into(),
+                    "GRAVITY-OUT-7".into(),
                 ]),
-                FirewallOp::TeardownStep(vec!["-F".into(), "SKYPORT-OUT-7".into()]),
-                FirewallOp::TeardownStep(vec!["-X".into(), "SKYPORT-OUT-7".into()]),
+                FirewallOp::TeardownStep(vec!["-F".into(), "GRAVITY-OUT-7".into()]),
+                FirewallOp::TeardownStep(vec!["-X".into(), "GRAVITY-OUT-7".into()]),
             ]
         );
     }
@@ -1196,11 +1196,11 @@ mod tests {
     #[test]
     fn empty_ruleset_plans_teardown() {
         let ops = plan_chain_reconcile(
-            "SKYPORT-SRV-9",
+            "GRAVITY-SRV-9",
             RuleDirection::Inbound,
             &[],
             &[IpAddr::V4(Ipv4Addr::new(172, 17, 0, 5))],
-            "-A DOCKER-USER -d 172.17.0.5/32 -j SKYPORT-SRV-9\n",
+            "-A DOCKER-USER -d 172.17.0.5/32 -j GRAVITY-SRV-9\n",
         );
         assert_eq!(
             ops,
@@ -1211,10 +1211,10 @@ mod tests {
                     "-d".into(),
                     "172.17.0.5/32".into(),
                     "-j".into(),
-                    "SKYPORT-SRV-9".into(),
+                    "GRAVITY-SRV-9".into(),
                 ]),
-                FirewallOp::TeardownStep(vec!["-F".into(), "SKYPORT-SRV-9".into()]),
-                FirewallOp::TeardownStep(vec!["-X".into(), "SKYPORT-SRV-9".into()]),
+                FirewallOp::TeardownStep(vec!["-F".into(), "GRAVITY-SRV-9".into()]),
+                FirewallOp::TeardownStep(vec!["-X".into(), "GRAVITY-SRV-9".into()]),
             ]
         );
     }
@@ -1223,7 +1223,7 @@ mod tests {
     fn parses_container_ips_from_docker_inspect_networks_json() {
         let json = r#"{
             "bridge": {"IPAddress": "172.17.0.4", "GlobalIPv6Address": ""},
-            "skyport-ic-12": {"IPAddress": "172.19.0.2", "GlobalIPv6Address": "fd00:12::2"}
+            "gravity-ic-12": {"IPAddress": "172.19.0.2", "GlobalIPv6Address": "fd00:12::2"}
         }"#;
         let ips = parse_container_ips_from_networks_json(json).unwrap();
         assert_eq!(
@@ -1245,8 +1245,8 @@ mod tests {
 
     #[test]
     fn chain_names_never_exceed_iptables_limit() {
-        assert_eq!(inbound_chain_name(42), "SKYPORT-SRV-42");
-        assert_eq!(outbound_chain_name(42), "SKYPORT-OUT-42");
+        assert_eq!(inbound_chain_name(42), "GRAVITY-SRV-42");
+        assert_eq!(outbound_chain_name(42), "GRAVITY-OUT-42");
         assert!(inbound_chain_name(u64::MAX).len() <= IPTABLES_MAX_CHAIN_LEN);
         assert!(outbound_chain_name(u64::MAX).len() <= IPTABLES_MAX_CHAIN_LEN);
     }
@@ -1264,7 +1264,7 @@ mod tests {
         .unwrap();
 
         let ops = plan_chain_reconcile(
-            "SKYPORT-OUT-5",
+            "GRAVITY-OUT-5",
             RuleDirection::Outbound,
             &[&out_rule],
             &[IpAddr::V4(Ipv4Addr::new(172, 17, 0, 8))],
@@ -1274,11 +1274,11 @@ mod tests {
         assert_eq!(
             ops,
             vec![
-                FirewallOp::CreateChain(vec!["-N".into(), "SKYPORT-OUT-5".into()]),
-                FirewallOp::Apply(vec!["-F".into(), "SKYPORT-OUT-5".into()]),
+                FirewallOp::CreateChain(vec!["-N".into(), "GRAVITY-OUT-5".into()]),
+                FirewallOp::Apply(vec!["-F".into(), "GRAVITY-OUT-5".into()]),
                 FirewallOp::Apply(vec![
                     "-A".into(),
-                    "SKYPORT-OUT-5".into(),
+                    "GRAVITY-OUT-5".into(),
                     "-d".into(),
                     "198.51.100.0/24".into(),
                     "-p".into(),
@@ -1290,7 +1290,7 @@ mod tests {
                 ]),
                 FirewallOp::Apply(vec![
                     "-A".into(),
-                    "SKYPORT-OUT-5".into(),
+                    "GRAVITY-OUT-5".into(),
                     "-j".into(),
                     "RETURN".into(),
                 ]),
@@ -1301,7 +1301,7 @@ mod tests {
                     "-s".into(),
                     "172.17.0.8".into(),
                     "-j".into(),
-                    "SKYPORT-OUT-5".into(),
+                    "GRAVITY-OUT-5".into(),
                 ]),
             ]
         );

@@ -786,8 +786,8 @@ mod tests {
     #[tokio::test]
     async fn resolution_failures_fail_closed() {
         // `.invalid` never resolves (RFC 6761).
-        assert!(refused("http://skyport-webhook-test.invalid/").await);
-        assert!(vet_webhook_url("http://skyport-webhook-test.invalid/", true).await.is_err());
+        assert!(refused("http://gravity-webhook-test.invalid/").await);
+        assert!(vet_webhook_url("http://gravity-webhook-test.invalid/", true).await.is_err());
     }
 
     #[tokio::test]
@@ -847,8 +847,8 @@ mod tests {
         // The domain does not resolve at all: the request can only succeed if
         // the client connects to the pinned (vetted) address.
         let target = WebhookTarget {
-            url: Url::parse(&format!("http://rebind.skyport-test.invalid:{}/", address.port())).unwrap(),
-            pinned: Some(("rebind.skyport-test.invalid".to_string(), vec![address])),
+            url: Url::parse(&format!("http://rebind.gravity-test.invalid:{}/", address.port())).unwrap(),
+            pinned: Some(("rebind.gravity-test.invalid".to_string(), vec![address])),
         };
         let response = webhook_client(&target).unwrap().get(target.url.clone()).send().await.unwrap();
 

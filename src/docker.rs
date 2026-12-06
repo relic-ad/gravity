@@ -13,7 +13,7 @@ use tokio::process::Command;
 pub const DOCKER_COMMAND_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Name prefix shared by every runtime container managed by the daemon.
-pub const RUNTIME_CONTAINER_PREFIX: &str = "skyport-server-";
+pub const RUNTIME_CONTAINER_PREFIX: &str = "gravity-server-";
 
 /// Login for one private registry (`[docker.registries."ghcr.io"]`).
 #[derive(Clone, Default, serde::Deserialize, PartialEq, Eq)]
@@ -81,7 +81,7 @@ pub fn apply_registry_auth(
     let auth = base64::engine::general_purpose::STANDARD
         .encode(format!("{}:{}", credentials.username, credentials.password));
     let directory = tempfile::Builder::new()
-        .prefix("skyportd-registry-")
+        .prefix("gravity-registry-")
         .tempdir()
         .context("failed to create a registry login directory")?;
     let config = serde_json::json!({ "auths": { key: { "auth": auth } } });
@@ -175,7 +175,7 @@ mod tests {
 
         let started = tokio::time::Instant::now();
         let error = docker_command()
-            .args(["inspect", "skyport-server-700001"])
+            .args(["inspect", "gravity-server-700001"])
             .docker_output()
             .await
             .unwrap_err();
@@ -191,7 +191,7 @@ mod tests {
         docker.on("inspect", "echo out; echo err >&2; exit 4");
 
         let output = docker_command()
-            .args(["inspect", "skyport-server-700002"])
+            .args(["inspect", "gravity-server-700002"])
             .docker_output()
             .await
             .unwrap();
@@ -199,12 +199,12 @@ mod tests {
         assert_eq!(output.status.code(), Some(4));
         assert_eq!(output.stdout, b"out\n");
         assert_eq!(output.stderr, b"err\n");
-        assert_eq!(docker.calls(), vec!["inspect skyport-server-700002"]);
+        assert_eq!(docker.calls(), vec!["inspect gravity-server-700002"]);
     }
 
     #[test]
     fn images_are_matched_to_their_registry() {
-        assert_eq!(image_registry("ghcr.io/skyport/java:21"), "ghcr.io");
+        assert_eq!(image_registry("ghcr.io/gravity/java:21"), "ghcr.io");
         assert_eq!(image_registry("registry.local:5000/app"), "registry.local:5000");
         assert_eq!(image_registry("localhost/app"), "localhost");
         assert_eq!(image_registry("eclipse-temurin:21"), "docker.io");
@@ -229,7 +229,7 @@ mod tests {
         assert!(apply_registry_auth(&mut command, &registries, "quay.io/x/y").unwrap().is_none());
         assert!(command.as_std().get_envs().next().is_none());
 
-        let guard = apply_registry_auth(&mut command, &registries, "ghcr.io/skyport/java:21")
+        let guard = apply_registry_auth(&mut command, &registries, "ghcr.io/gravity/java:21")
             .unwrap()
             .unwrap();
         let directory = command

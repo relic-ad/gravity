@@ -371,7 +371,7 @@ async fn depot_image_scenario(
 /// `depot/tests/run.sh --keep`.
 #[tokio::test]
 #[ignore = "requires docker, internet and depot images"]
-async fn depot_minecraft_paper_installs_boots_and_stops_under_skyportd() {
+async fn depot_minecraft_paper_installs_boots_and_stops_under_gravity() {
     crate::test_support::use_real_docker();
     use crate::server_lifecycle::ServerLifecycleService;
     use crate::server_registry::ManagedServerVariable;
@@ -501,42 +501,42 @@ async fn depot_minecraft_paper_installs_boots_and_stops_under_skyportd() {
 
 #[tokio::test]
 #[ignore = "requires docker and depot images"]
-async fn depot_os_alpine_runs_under_skyportd() {
+async fn depot_os_alpine_runs_under_gravity() {
     crate::test_support::use_real_docker();
     depot_image_scenario("os-alpine", 0, "run.sh", SH_PROGRAM, "sh run.sh {{SERVER_PORT}}", None).await;
 }
 
 #[tokio::test]
 #[ignore = "requires docker and depot images"]
-async fn depot_os_debian_runs_under_skyportd() {
+async fn depot_os_debian_runs_under_gravity() {
     crate::test_support::use_real_docker();
     depot_image_scenario("os-debian", 1, "run.sh", SH_PROGRAM, "bash run.sh {{SERVER_PORT}}", None).await;
 }
 
 #[tokio::test]
 #[ignore = "requires docker and depot images"]
-async fn depot_nodejs_runs_under_skyportd() {
+async fn depot_nodejs_runs_under_gravity() {
     crate::test_support::use_real_docker();
     depot_image_scenario("nodejs-22", 2, "run.js", NODE_PROGRAM, "node run.js {{SERVER_PORT}}", None).await;
 }
 
 #[tokio::test]
 #[ignore = "requires docker and depot images"]
-async fn depot_python_runs_under_skyportd() {
+async fn depot_python_runs_under_gravity() {
     crate::test_support::use_real_docker();
     depot_image_scenario("python-3.12", 3, "run.py", PYTHON_PROGRAM, "python run.py {{SERVER_PORT}}", None).await;
 }
 
 #[tokio::test]
 #[ignore = "requires docker and depot images"]
-async fn depot_go_runs_under_skyportd() {
+async fn depot_go_runs_under_gravity() {
     crate::test_support::use_real_docker();
     depot_image_scenario("go-1.24", 4, "run.go", GO_PROGRAM, "go run run.go {{SERVER_PORT}}", None).await;
 }
 
 #[tokio::test]
 #[ignore = "requires docker and depot images"]
-async fn depot_java_runs_under_skyportd() {
+async fn depot_java_runs_under_gravity() {
     crate::test_support::use_real_docker();
     depot_image_scenario(
         "java-21-jre",

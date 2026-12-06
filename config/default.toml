@@ -1,5 +1,5 @@
 [daemon]
-name = "skyportd"
+name = "gravity"
 uuid = "00000000-0000-0000-0000-000000000000"
 tick_interval = "5s"
 shutdown_timeout = "30s"
@@ -42,7 +42,7 @@ container_tmpfs_mib = 100
 container_pids_limit = 4096
 # TZ inside server containers; empty uses the node's timezone.
 container_timezone = ""
-# Host directories the panel may mount into servers, e.g. ["/srv/skyport/shared"].
+# Host directories the panel may mount into servers, e.g. ["/srv/gravity/shared"].
 allowed_mounts = []
 # Private registry logins, used when pulling server and install images:
 # [docker.registries."ghcr.io"]

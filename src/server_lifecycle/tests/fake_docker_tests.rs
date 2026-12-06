@@ -106,7 +106,7 @@ async fn a_server_without_an_install_script_boots_until_the_startup_marker() {
     );
     for line in [
         "No install container configured. Skipping installation.",
-        "Pulling runtime image skyport-image-200001...",
+        "Pulling runtime image gravity-image-200001...",
         "pulled",
         "Skipping unsupported config parser 'toml' for x.cfg.",
         "All systems ready! Starting server...",
@@ -118,9 +118,9 @@ async fn a_server_without_an_install_script_boots_until_the_startup_marker() {
     }
     assert_eq!(f.reported_statuses(server.id), vec!["installing", "offline", "starting", "running"]);
     let run = docker.calls_starting("run -d").pop().unwrap();
-    assert!(run.contains("--name skyport-server-200001"), "{run}");
-    assert!(run.ends_with("skyport-image-200001"), "{run}");
-    assert!(docker.calls().contains(&"rm -f skyport-server-200001".to_string()));
+    assert!(run.contains("--name gravity-server-200001"), "{run}");
+    assert!(run.ends_with("gravity-image-200001"), "{run}");
+    assert!(docker.calls().contains(&"rm -f gravity-server-200001".to_string()));
 
     // The log follower attaches after startup.
     assert!(
@@ -177,7 +177,7 @@ async fn install_output_is_logged_and_failures_mark_the_install_failed() {
     assert!(log.contains("[system] Installation failed with exit code 3."), "{log}");
     let install = docker.calls_starting("run --rm").pop().unwrap();
     for part in [
-        "--name skyport-install-200011",
+        "--name gravity-install-200011",
         "--privileged",
         "--entrypoint bash",
         "-e VERSION=1.21",
@@ -213,7 +213,7 @@ async fn image_pull_failures_fall_back_to_a_local_copy() {
     let mut server = with_startup_marker(support::server(200_021));
     server.status = "starting".to_string();
     server.cargo.docker_images =
-        BTreeMap::from([("Default".to_string(), "skyport-image-200021".to_string())]);
+        BTreeMap::from([("Default".to_string(), "gravity-image-200021".to_string())]);
     f.add(&server);
     let docker = healthy_runtime(server.id, "Done (1s)\\n");
     docker.on("pull", "echo 'registry down' >&2; exit 1");
@@ -595,7 +595,7 @@ async fn interconnect_failures_are_not_fatal() {
     let docker = fake_docker(server.id);
     docker.on(
         "network-connect",
-        r#"case "$*" in *skyport-ic-1*) echo 'endpoint already exists' >&2; exit 1;; *) echo 'network not found' >&2; exit 1;; esac"#,
+        r#"case "$*" in *gravity-ic-1*) echo 'endpoint already exists' >&2; exit 1;; *) echo 'network not found' >&2; exit 1;; esac"#,
     );
 
     connect_interconnect_networks(&registry, &server, "abc").await;
@@ -603,13 +603,13 @@ async fn interconnect_failures_are_not_fatal() {
     assert_eq!(
         docker.calls_starting("network connect"),
         vec![
-            "network connect --alias my--server skyport-ic-1 skyport-server-200101",
-            "network connect --alias my--server skyport-ic-2 skyport-server-200101",
+            "network connect --alias my--server gravity-ic-1 gravity-server-200101",
+            "network connect --alias my--server gravity-ic-2 gravity-server-200101",
         ]
     );
     assert!(!console_contains(&registry, server.id, "Connected"));
     assert_eq!(slugify_server_name("!!!"), "server");
-    assert_eq!(interconnect_network_name(3), "skyport-ic-3");
+    assert_eq!(interconnect_network_name(3), "gravity-ic-3");
 }
 
 #[tokio::test]
@@ -621,7 +621,7 @@ async fn streaming_commands_report_both_streams_and_stop_on_cancel() {
     docker.on("run", "echo out; echo err >&2; printf '\\377\\n'; exit 4");
 
     let mut command = docker_command();
-    command.args(["run", "skyport-server-200111"]);
+    command.args(["run", "gravity-server-200111"]);
     let status = run_streaming_command(command, &registry, 200_111, "install", &CancellationToken::new(), Some(&volume))
         .await
         .unwrap();
@@ -634,7 +634,7 @@ async fn streaming_commands_report_both_streams_and_stop_on_cancel() {
     docker.on("run", "sleep 30");
     let cancellation = CancellationToken::new();
     let mut command = docker_command();
-    command.args(["run", "skyport-server-200111"]);
+    command.args(["run", "gravity-server-200111"]);
     let canceller = {
         let cancellation = cancellation.clone();
         tokio::spawn(async move {
@@ -665,7 +665,7 @@ async fn the_lifecycle_service_reconciles_servers_on_each_tick() {
     );
     docker.on("run", r#"touch "$dir/started"; echo container-abc"#);
     let global = fake_docker("global");
-    global.on("ps", "echo skyport-server-200121");
+    global.on("ps", "echo gravity-server-200121");
 
     let (config_tx, config_rx) = watch::channel(f.config.clone());
     let cancellation = CancellationToken::new();
@@ -695,7 +695,7 @@ async fn the_boot_sweep_removes_containers_of_unknown_servers_and_stale_installs
     let global = fake_docker("global");
 
     // An empty registry never sweeps: it may simply not be synced yet.
-    global.on("ps", "printf 'skyport-server-200141\\t200141\\n'");
+    global.on("ps", "printf 'gravity-server-200141\\t200141\\n'");
     assert_eq!(sweep_orphan_containers(&registry, support::NODE_ID).await.unwrap(), 0);
     assert!(global.calls().is_empty());
 
@@ -703,8 +703,8 @@ async fn the_boot_sweep_removes_containers_of_unknown_servers_and_stale_installs
     global.on(
         "ps",
         r#"case "$*" in
-  *label=*) printf 'skyport-server-200140\t200140\nskyport-server-200141\t200141\nunrelated\t200142\n';;
-  *) printf 'skyport-install-200143\t\n';;
+  *label=*) printf 'gravity-server-200140\t200140\ngravity-server-200141\t200141\nunrelated\t200142\n';;
+  *) printf 'gravity-install-200143\t\n';;
 esac"#,
     );
     let orphan = fake_docker(200_141);
@@ -715,8 +715,8 @@ esac"#,
     install.on("rm", "echo 'busy' >&2; exit 1");
 
     assert_eq!(sweep_orphan_containers(&registry, support::NODE_ID).await.unwrap(), 1);
-    assert_eq!(orphan.calls(), vec!["rm -f skyport-server-200141"]);
-    assert_eq!(install.calls(), vec!["rm -f skyport-install-200143"]);
+    assert_eq!(orphan.calls(), vec!["rm -f gravity-server-200141"]);
+    assert_eq!(install.calls(), vec!["rm -f gravity-install-200143"]);
     assert!(kept.calls().is_empty());
     assert_eq!(global.calls_starting("ps -a --filter").len(), 2);
 
@@ -729,13 +729,13 @@ esac"#,
 async fn running_container_listing_uses_one_docker_ps() {
     let _global = support::global_docker_lock().await;
     let global = fake_docker("global");
-    global.on("ps", "echo skyport-server-1; echo; echo ' skyport-server-2 '");
+    global.on("ps", "echo gravity-server-1; echo; echo ' gravity-server-2 '");
     let running = crate::docker::running_runtime_containers().await.unwrap();
     assert_eq!(running.len(), 2);
-    assert!(running.contains("skyport-server-2"));
+    assert!(running.contains("gravity-server-2"));
     assert_eq!(
         global.calls(),
-        vec!["ps --filter name=^skyport-server- --format {{.Names}}"]
+        vec!["ps --filter name=^gravity-server- --format {{.Names}}"]
     );
 
     global.on("ps", "echo 'daemon down' >&2; exit 1");
@@ -758,7 +758,7 @@ async fn stderr_written_after_stdout_closes_is_still_logged() {
     );
 
     let mut command = docker_command();
-    command.args(["run", "skyport-install-200131"]);
+    command.args(["run", "gravity-install-200131"]);
     let status = run_streaming_command(command, &registry, 200_131, "install", &CancellationToken::new(), Some(&volume))
         .await
         .unwrap();

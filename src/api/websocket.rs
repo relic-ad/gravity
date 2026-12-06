@@ -889,7 +889,7 @@ mod tests {
     fn test_ws_config(node_id: u64) -> DaemonConfig {
         DaemonConfig {
             daemon: crate::config::DaemonSection {
-                name: "skyportd".to_string(),
+                name: "gravity".to_string(),
                 uuid: "550e8400-e29b-41d4-a716-446655440000".to_string(),
                 tick_interval: Duration::from_secs(30),
                 shutdown_timeout: Duration::from_secs(30),

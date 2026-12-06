@@ -1644,7 +1644,7 @@ async fn pull_server_file(
         .map_err(internal_error)?;
         let response = client
             .get(target.url.clone())
-            .header(header::USER_AGENT, "skyportd")
+            .header(header::USER_AGENT, "gravity")
             .send()
             .await
             .map_err(|error| refuse(format!("The download failed: {}", without_url(&error))))?;
@@ -2783,7 +2783,7 @@ pub(super) fn ensure_compatible_request(
         return Err(error_response(
             StatusCode::UNPROCESSABLE_ENTITY,
             format!(
-                "This version of skyportd isn't compatible with Skyport panel protocol v{panel_protocol_version}."
+                "This version of Gravity isn't compatible with panel protocol v{panel_protocol_version}."
             ),
         ));
     }
@@ -2939,11 +2939,11 @@ async fn remove_container(name: &str) -> Result<()> {
 }
 
 pub fn runtime_container_name(server_id: u64) -> String {
-    format!("skyport-server-{server_id}")
+    format!("gravity-server-{server_id}")
 }
 
 fn install_container_name(server_id: u64) -> String {
-    format!("skyport-install-{server_id}")
+    format!("gravity-install-{server_id}")
 }
 
 pub(super) fn resolve_volume_path(server: &ManagedServerRecord) -> Result<PathBuf> {
@@ -2998,7 +2998,7 @@ mod tests {
     fn ws_test_config(node_id: u64) -> DaemonConfig {
         DaemonConfig {
             daemon: crate::config::DaemonSection {
-                name: "skyportd".to_string(),
+                name: "gravity".to_string(),
                 uuid: "550e8400-e29b-41d4-a716-446655440000".to_string(),
                 tick_interval: Duration::from_secs(30),
                 shutdown_timeout: Duration::from_secs(30),
@@ -3461,7 +3461,7 @@ mod tests {
     #[test]
     fn directory_size_returns_zero_for_missing_paths() {
         let missing =
-            std::env::temp_dir().join(format!("skyportd-api-missing-{}", current_unix_timestamp()));
+            std::env::temp_dir().join(format!("gravity-api-missing-{}", current_unix_timestamp()));
 
         assert_eq!(directory_size(&missing).expect("directory size"), 0);
     }
@@ -3584,7 +3584,7 @@ mod tests {
         let mut legacy_primary_only = sample_managed_server();
         legacy_primary_only.allocations = vec![legacy_primary_only.allocation.clone()];
         let mut updated_docker_image = sample_managed_server();
-        updated_docker_image.docker_image = Some("ghcr.io/skyportsh/yolks:java_21".to_string());
+        updated_docker_image.docker_image = Some("ghcr.io/example/yolks:java_21".to_string());
 
         assert!(server_requires_recreate(&existing, &updated_limits));
         assert!(server_requires_recreate(&existing, &updated_allocation));
@@ -3755,7 +3755,7 @@ mod tests {
         assert_eq!(
             body.0.message,
             format!(
-                "This version of skyportd isn't compatible with Skyport panel protocol v{}.",
+                "This version of Gravity isn't compatible with panel protocol v{}.",
                 PROTOCOL_VERSION + 1
             )
         );

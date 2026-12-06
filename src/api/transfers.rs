@@ -65,7 +65,7 @@ const ASYNC_EXTRACT_HEADER: &str = "X-Skyport-Transfer-Async-Extract";
 /// Some proxies and WAFs (e.g. Cloudflare bot protection) reject requests
 /// without a user agent. Kept version-free: wire compatibility is carried by
 /// `PROTOCOL_VERSION`, never by the crate version.
-const TRANSFER_USER_AGENT: &str = "skyportd";
+const TRANSFER_USER_AGENT: &str = "gravity";
 const MAX_CONSECUTIVE_CHUNK_FAILURES: u32 = 12;
 const CHUNK_RETRY_BACKOFF_CAP: Duration = Duration::from_secs(30);
 /// Chunks slower than this shrink so each request stays well under the
@@ -3450,7 +3450,7 @@ mod tests {
         let volume = root.path().join("volumes/1");
         let transfers = root.path().join("transfers");
         std::fs::create_dir_all(volume.join("world")).unwrap();
-        std::fs::write(volume.join("server.properties"), "motd=Skyport\n").unwrap();
+        std::fs::write(volume.join("server.properties"), "motd=Gravity\n").unwrap();
         std::fs::write(volume.join("world/level.dat"), b"level-bytes").unwrap();
         symlink(&secret, volume.join("secret-link")).unwrap();
         symlink(outside.path().join("etc_dir"), volume.join("dir-link")).unwrap();
@@ -3499,7 +3499,7 @@ mod tests {
         assert!(seen.iter().any(|(p, k, _)| p == "dir-link" && k == "symlink"));
         assert!(seen.iter().any(|(p, k, t)| p == "rel-link" && k == "symlink" && t == "../../etc/passwd"));
         assert!(seen.iter().any(|(p, k, t)| p == "dangling-link" && k == "symlink" && t == "../nonexistent-target"));
-        assert!(seen.iter().any(|(p, k, c)| p == "server.properties" && k == "file" && c == "motd=Skyport\n"));
+        assert!(seen.iter().any(|(p, k, c)| p == "server.properties" && k == "file" && c == "motd=Gravity\n"));
         assert!(!seen.iter().any(|(p, _, _)| p.contains("dir-link/shadow")));
     }
 
@@ -5338,10 +5338,10 @@ mod tests {
     #[test]
     fn container_removal_counts_a_missing_container_as_removed() {
         let result = super::super::container_removal_result;
-        assert!(result("skyport-server-1", true, "").is_ok());
-        assert!(result("skyport-server-1", false, "Error: No such container: skyport-server-1").is_ok());
+        assert!(result("gravity-server-1", true, "").is_ok());
+        assert!(result("gravity-server-1", false, "Error: No such container: gravity-server-1").is_ok());
         let error = result(
-            "skyport-server-1",
+            "gravity-server-1",
             false,
             "Cannot connect to the Docker daemon at unix:///var/run/docker.sock.",
         )

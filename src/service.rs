@@ -552,7 +552,7 @@ mod tests {
         });
 
         let dir = tempdir().unwrap();
-        let registry = ServerRegistry::new(dir.path().join("skyportd.sqlite"));
+        let registry = ServerRegistry::new(dir.path().join("gravity.sqlite"));
         let mut config = DaemonConfig::load().unwrap();
         config.panel.url = format!("http://{addr}");
         config.panel.daemon_secret = Some("secret-token".to_string());

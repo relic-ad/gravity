@@ -935,11 +935,11 @@ impl Drop for StagingDir {
 }
 
 /// Name of the staging directory created next to the server volumes.
-pub const STAGING_DIR_NAME: &str = ".skyport-staging";
+pub const STAGING_DIR_NAME: &str = ".gravity-staging";
 
 /// Name of the directory next to the server volumes holding volumes that
 /// were detached from their server and are being deleted in the background.
-pub const TRASH_DIR_NAME: &str = ".skyport-trash";
+pub const TRASH_DIR_NAME: &str = ".gravity-trash";
 
 /// Creates (or reuses) a daemon-private directory `name` inside `volumes`,
 /// refusing symlinks and directories the daemon does not own.
@@ -1051,7 +1051,7 @@ pub fn trash_volume(volume_path: &Path) -> io::Result<Option<TrashedVolume>> {
 /// servers that were replaced by a different server with the same id (after
 /// the node was enrolled with a new panel). Nothing deletes them: an admin
 /// can recover or remove them by hand.
-pub const RETIRED_DIR_NAME: &str = ".skyport-retired";
+pub const RETIRED_DIR_NAME: &str = ".gravity-retired";
 
 /// Moves the volume at `volume_path` into [`RETIRED_DIR_NAME`] and returns
 /// the name it was given there, or `None` when there is no volume. Like

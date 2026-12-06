@@ -1669,7 +1669,7 @@ mod tests {
         // Nothing is staged inside the tenant-writable volume ...
         for entry in fs::read_dir(&volume).unwrap() {
             let name = entry.unwrap().file_name();
-            assert!(!name.to_string_lossy().starts_with(".skyport"), "{name:?}");
+            assert!(!name.to_string_lossy().starts_with(".gravity"), "{name:?}");
         }
         // ... and the private staging area is cleaned up.
         let staging = temp.path().join(volume_fs::STAGING_DIR_NAME);

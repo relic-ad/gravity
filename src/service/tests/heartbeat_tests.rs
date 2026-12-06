@@ -67,7 +67,7 @@ fn fast_config(panel: &Panel) -> DaemonConfig {
 fn node(name: &str) -> Value {
     json!({
         "name": name,
-        "fqdn": "node.skyport.test",
+        "fqdn": "node.gravity.test",
         "daemon_port": 2800,
         "sftp_port": 2022,
         "use_ssl": false,
@@ -207,7 +207,7 @@ async fn node_configuration_that_cannot_be_applied_is_skipped() {
     let panel = Panel::spawn().await;
     let mut ssl_node = node("TLS node");
     ssl_node["use_ssl"] = json!(true);
-    ssl_node["fqdn"] = json!("tls.skyport.test");
+    ssl_node["fqdn"] = json!("tls.gravity.test");
     panel.respond(HEARTBEAT, 200, json!({"configuration": ssl_node}));
     let (_dir, registry) = support::registry();
 
@@ -248,7 +248,7 @@ async fn the_server_list_is_reconciled_with_the_panel() {
     // has is kept, the missing one is fetched and stored, and a server of
     // another node is not this node's business.
     assert!(registry.get_server(600_001).unwrap().is_none());
-    assert!(docker.calls().contains(&"rm -f skyport-server-600001".to_string()), "{:?}", docker.calls());
+    assert!(docker.calls().contains(&"rm -f gravity-server-600001".to_string()), "{:?}", docker.calls());
     let fetched = registry.get_server(600_003).unwrap().unwrap();
     assert_eq!(fetched.name, "Synced");
     assert_eq!(fetched.status, "offline");

@@ -566,7 +566,7 @@ async fn synced_servers_are_stored_and_offline_changes_recreate_the_container() 
     api.call(Method::POST, "/api/daemon/servers/sync", json!({"server": changed})).await;
     assert_eq!(
         docker.calls_starting("rm"),
-        vec!["rm -f skyport-server-100051", "rm -f skyport-install-100051"]
+        vec!["rm -f gravity-server-100051", "rm -f gravity-install-100051"]
     );
     assert!(console_contains(&api.registry, 100_051, "updated while offline"));
 
@@ -656,7 +656,7 @@ async fn a_different_server_with_a_known_id_does_not_inherit_the_old_files() {
         .unwrap();
     let newer = || created("2026-06-01T09:00:00+00:00", "2026-06-01T09:00:00+00:00");
     // The files only move once Docker confirms the old container is gone.
-    let container = "skyport-server-100079".to_string();
+    let container = "gravity-server-100079".to_string();
     test_docker::FAILING_CONTAINERS.lock().unwrap().insert(container.clone());
     let refused = sync(newer()).await;
     test_docker::FAILING_CONTAINERS.lock().unwrap().remove(&container);
@@ -722,7 +722,7 @@ async fn deleting_a_server_removes_its_state_and_containers() {
     assert!(api.registry.get_server(100_061).unwrap().is_none());
     assert_eq!(
         docker.calls(),
-        vec!["rm -f skyport-server-100061", "rm -f skyport-install-100061"]
+        vec!["rm -f gravity-server-100061", "rm -f gravity-install-100061"]
     );
 
     // Deleting again is not an error.
@@ -796,7 +796,7 @@ async fn power_signals_drive_the_container() {
     power(&api, server.id, "kill").await;
     assert_eq!(api.registry.get_server_status(server.id).unwrap().as_deref(), Some("offline"));
     assert!(console_contains(&api.registry, server.id, "Server killed successfully."));
-    assert!(docker.calls().contains(&"kill skyport-server-100071".to_string()));
+    assert!(docker.calls().contains(&"kill gravity-server-100071".to_string()));
 
     // Reinstall clears the volume in the background, then hands the server to
     // the lifecycle worker.
@@ -845,7 +845,7 @@ async fn restart_stops_the_running_container_and_leaves_it_to_the_lifecycle_work
         .await
     );
     assert_eq!(api.registry.get_server_status(100_081).unwrap().as_deref(), Some("restarting"));
-    assert!(docker.calls().contains(&"stop -t 10 skyport-server-100081".to_string()));
+    assert!(docker.calls().contains(&"stop -t 10 gravity-server-100081".to_string()));
 }
 
 #[tokio::test]
@@ -911,7 +911,7 @@ async fn console_commands_are_written_to_the_container_stdin() {
     assert_eq!(docker.read("stdin"), "say hi\n");
     assert!(docker
         .calls()
-        .contains(&"exec -i skyport-server-100101 sh -c cat > /proc/1/fd/0".to_string()));
+        .contains(&"exec -i gravity-server-100101 sh -c cat > /proc/1/fd/0".to_string()));
 
     docker.on("exec", "cat > /dev/null; exit 3");
     let error = send_command_to_server(&registry, &server, "x").await.unwrap_err();

@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::test_support::DAEMON_UUID;
 
-const CHILD: &str = "SKYPORT_TEST_DAEMON_CHILD";
-const CHILD_ARGS: &str = "SKYPORT_TEST_DAEMON_ARGS";
+const CHILD: &str = "GRAVITY_TEST_DAEMON_CHILD";
+const CHILD_ARGS: &str = "GRAVITY_TEST_DAEMON_ARGS";
 
 /// Runs the daemon when started by [`Daemon::spawn`]; does nothing in a
 /// normal test run.
@@ -57,11 +57,11 @@ impl Daemon {
             .env(CHILD, "1")
             .env(CHILD_ARGS, args)
             .env_remove("RUST_LOG")
-            .env("SKYPORT_DAEMON__PANEL__URL", unreachable_panel)
-            .env("SKYPORT_DAEMON__PANEL__DAEMON_SECRET", "secret")
-            .env("SKYPORT_DAEMON__PANEL__NODE_ID", "1")
-            .env("SKYPORT_DAEMON__DAEMON__UUID", DAEMON_UUID)
-            .env("SKYPORT_DAEMON__DAEMON__SHUTDOWN_TIMEOUT", "5s")
+            .env("GRAVITY_DAEMON__PANEL__URL", unreachable_panel)
+            .env("GRAVITY_DAEMON__PANEL__DAEMON_SECRET", "secret")
+            .env("GRAVITY_DAEMON__PANEL__NODE_ID", "1")
+            .env("GRAVITY_DAEMON__DAEMON__UUID", DAEMON_UUID)
+            .env("GRAVITY_DAEMON__DAEMON__SHUTDOWN_TIMEOUT", "5s")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -140,7 +140,7 @@ fn stops_on(signal: libc::c_int) {
     let (status, output) = daemon.finish();
 
     assert!(status.success(), "{status:?}\n{output}");
-    assert!(output.contains("Copyright © 2026 Skyport"), "{output}");
+    assert!(output.contains("Copyright © 2026 Relic"), "{output}");
     assert!(output.contains("daemon starting"), "{output}");
     assert!(output.contains("shutdown signal received"), "{output}");
     assert!(output.contains("daemon shutdown completed"), "{output}");

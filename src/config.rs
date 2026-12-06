@@ -202,7 +202,7 @@ pub struct LoggingSection {
     /// Size at which the log file is rotated, in MiB.
     #[serde(default = "default_log_file_max_mib")]
     pub file_max_mib: u64,
-    /// Rotated files kept next to the log file (`skyportd.log.1`, ...).
+    /// Rotated files kept next to the log file (`gravity.log.1`, ...).
     #[serde(default = "default_log_file_keep")]
     pub file_keep: u32,
 }
@@ -252,7 +252,7 @@ impl DaemonConfig {
         let builder = Config::builder()
             .add_source(File::from(default_path.clone()))
             .add_source(File::from(local_path).required(false))
-            .add_source(Environment::with_prefix("SKYPORT_DAEMON").separator("__"));
+            .add_source(Environment::with_prefix("GRAVITY_DAEMON").separator("__"));
 
         let config = builder
             .build()
@@ -713,7 +713,7 @@ mod tests {
         let with_config = temp.path().join("install");
         std::fs::create_dir_all(with_config.join("config")).unwrap();
         std::fs::write(with_config.join("config/default.toml"), "").unwrap();
-        let exe = with_config.join("target/release/skyportd");
+        let exe = with_config.join("target/release/gravity");
         let elsewhere = temp.path().join("elsewhere");
 
         // The working directory wins when it has the default config.
@@ -722,14 +722,14 @@ mod tests {
         assert_eq!(locate_project_root(&elsewhere, &exe), with_config);
         // Otherwise the working directory, without a trailing `src`.
         assert_eq!(
-            locate_project_root(&elsewhere.join("src"), &elsewhere.join("bin/skyportd")),
+            locate_project_root(&elsewhere.join("src"), &elsewhere.join("bin/gravity")),
             elsewhere
         );
         assert_eq!(
-            locate_project_root(&elsewhere, &elsewhere.join("bin/skyportd")),
+            locate_project_root(&elsewhere, &elsewhere.join("bin/gravity")),
             elsewhere
         );
-        assert_eq!(normalize_root(Path::new("/srv/skyportd/src")), Path::new("/srv/skyportd"));
+        assert_eq!(normalize_root(Path::new("/srv/gravity/src")), Path::new("/srv/gravity"));
         assert_eq!(normalize_root(Path::new("/")), Path::new("/"));
     }
 
@@ -890,7 +890,7 @@ mod tests {
 
     #[test]
     fn safe_join_relative_rejects_empty_paths_and_skips_dots() {
-        let base = Path::new("/tmp/skyportd-test");
+        let base = Path::new("/tmp/gravity-test");
         assert!(safe_join_relative(base, "  ").is_err());
         assert_eq!(safe_join_relative(base, "./a/./b").unwrap(), base.join("a/b"));
     }
@@ -950,7 +950,7 @@ mod tests {
 
     #[test]
     fn safe_join_relative_rejects_path_traversal_and_absolute_paths() {
-        let base = Path::new("/tmp/skyportd-test");
+        let base = Path::new("/tmp/gravity-test");
 
         let traversal = safe_join_relative(base, "../../etc/passwd")
             .expect_err("path traversal should be rejected")
@@ -965,7 +965,7 @@ mod tests {
 
     #[test]
     fn safe_join_relative_allows_nested_relative_paths() {
-        let base = Path::new("/tmp/skyportd-test");
+        let base = Path::new("/tmp/gravity-test");
         let path = safe_join_relative(base, "configs/server.properties")
             .expect("nested relative path should resolve");
 
@@ -983,7 +983,7 @@ mod tests {
             .try_deserialize::<DaemonConfig>()
             .expect("default config should deserialize");
 
-        assert_eq!(config.daemon.name, "skyportd");
+        assert_eq!(config.daemon.name, "gravity");
         assert_eq!(config.daemon.uuid, "00000000-0000-0000-0000-000000000000");
         assert_eq!(config.daemon.tick_interval, Duration::from_secs(5));
         assert_eq!(config.daemon.shutdown_timeout, Duration::from_secs(30));

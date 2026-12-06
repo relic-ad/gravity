@@ -19,12 +19,12 @@ const ORANGE: &str = "\x1b[38;2;240;90;36m";
 const GRAY: &str = "\x1b[38;2;120;120;120m";
 const WHITE: &str = "\x1b[38;2;255;255;255m";
 const RESET: &str = "\x1b[0m";
-const ASCII_ART: &str = r#"         __                          __      __
-   _____/ /____  ______  ____  _____/ /_____/ /
-  / ___/ //_/ / / / __ \/ __ \/ ___/ __/ __  / 
- (__  ) ,< / /_/ / /_/ / /_/ / /  / /_/ /_/ /  
-/____/_/|_|\__, / .___/\____/_/   \__/\__,_/   
-          /____/_/"#;
+const ASCII_ART: &str = r#"                          _ __
+   ____ __________ __   __(_) /___  __
+  / __ `/ ___/ __ `/ | / / / __/ / / /
+ / /_/ / /  / /_/ /| |/ / / /_/ /_/ /
+ \__, /_/   \__,_/ |___/_/\__/\__, /
+/____/                       /____/"#;
 
 pub struct DaemonApp {
     config: DaemonConfig,
@@ -165,14 +165,14 @@ fn print_startup_banner() {
     }
 
     println!(
-        "{gray}              skyportd {orange}{version}{reset}",
+        "{gray}              Gravity {orange}{version}{reset}",
         gray = GRAY,
         orange = ORANGE,
         version = env!("CARGO_PKG_VERSION"),
         reset = RESET,
     );
     println!(
-        "{gray}              Copyright © 2026 Skyport{reset}",
+        "{gray}              Copyright © 2026 Relic{reset}",
         gray = GRAY,
         reset = RESET,
     );
@@ -187,16 +187,16 @@ mod tests {
     fn startup_banner_includes_version_and_copyright() {
         let banner = startup_banner_text();
 
-        assert!(banner.contains("skyportd"));
+        assert!(banner.contains("Gravity"));
         assert!(banner.contains(env!("CARGO_PKG_VERSION")));
-        assert!(banner.contains("Copyright © 2026 Skyport"));
+        assert!(banner.contains("Copyright © 2026 Relic"));
     }
 }
 
 #[cfg(test)]
 fn startup_banner_text() -> String {
     format!(
-        "{ascii}\nskyportd {version}\nCopyright © 2026 Skyport",
+        "{ascii}\nGravity {version}\nCopyright © 2026 Relic",
         ascii = ASCII_ART,
         version = env!("CARGO_PKG_VERSION"),
     )

@@ -97,9 +97,9 @@ impl CliOptions {
 }
 
 fn print_help() {
-    println!("skyportd {}", env!("CARGO_PKG_VERSION"));
+    println!("gravity {}", env!("CARGO_PKG_VERSION"));
     println!();
-    println!("Usage: skyportd [OPTIONS]");
+    println!("Usage: gravity [OPTIONS]");
     println!();
     println!("Options:");
     println!("      --configure  Re-run the configuration prompt");

@@ -140,7 +140,7 @@ async fn daemon_restart_does_not_restart_running_servers() {
 
     let config = DaemonConfig {
         daemon: DaemonSection {
-            name: "skyportd".to_string(),
+            name: "gravity".to_string(),
             uuid: "00000000-0000-0000-0000-000000000000".to_string(),
             tick_interval: Duration::from_secs(5),
             shutdown_timeout: Duration::from_secs(30),
@@ -209,7 +209,7 @@ async fn pending_servers_boot_and_crashed_containers_are_restarted() {
 
     // A local-only image: the pull fails and the local copy is used.
     let mut build = std::process::Command::new("docker")
-        .args(["build", "-q", "-t", "skyport-test-boot:local", "-"])
+        .args(["build", "-q", "-t", "gravity-test-boot:local", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()
@@ -239,13 +239,13 @@ async fn pending_servers_boot_and_crashed_containers_are_restarted() {
         server.cargo.install_container = None;
         server.cargo.config_startup = "ready-marker".to_string();
         server.cargo.docker_images =
-            BTreeMap::from([("test".to_string(), "skyport-test-boot:local".to_string())]);
+            BTreeMap::from([("test".to_string(), "gravity-test-boot:local".to_string())]);
         registry.upsert_server(&server).unwrap();
     }
 
     let config = DaemonConfig {
         daemon: DaemonSection {
-            name: "skyportd".to_string(),
+            name: "gravity".to_string(),
             uuid: "00000000-0000-0000-0000-000000000000".to_string(),
             tick_interval: Duration::from_secs(5),
             shutdown_timeout: Duration::from_secs(30),

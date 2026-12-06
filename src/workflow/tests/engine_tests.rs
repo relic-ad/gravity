@@ -392,7 +392,7 @@ async fn command_actions_reach_the_server_console() {
         docker
             .calls_starting("exec")
             .iter()
-            .all(|call| call.contains("-i skyport-server-300010 sh -c cat > /proc/1/fd/0")),
+            .all(|call| call.contains("-i gravity-server-300010 sh -c cat > /proc/1/fd/0")),
         "{:?}",
         docker.calls()
     );
@@ -454,7 +454,7 @@ async fn power_actions_change_the_runtime_state() {
         .await
         .unwrap();
     assert_eq!(status(), "offline");
-    assert_eq!(docker.calls_starting("kill"), vec!["kill skyport-server-300013"]);
+    assert_eq!(docker.calls_starting("kill"), vec!["kill gravity-server-300013"]);
 }
 
 #[tokio::test]

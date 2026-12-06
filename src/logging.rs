@@ -31,7 +31,7 @@ pub fn init(config: &LoggingSection, level_override: Option<&str>) -> Result<()>
     let filter = build_env_filter(config, level_override)?;
     layers.push(match config.format {
         LogFormat::Pretty => stdout
-            .event_format(SkyportPrettyFormatter)
+            .event_format(GravityPrettyFormatter)
             .with_filter(filter)
             .boxed(),
         LogFormat::Json => stdout.json().with_filter(filter).boxed(),
@@ -172,9 +172,9 @@ impl<'writer> tracing_subscriber::fmt::MakeWriter<'writer> for RotatingFile {
 }
 
 #[derive(Default)]
-struct SkyportPrettyFormatter;
+struct GravityPrettyFormatter;
 
-impl<S, N> FormatEvent<S, N> for SkyportPrettyFormatter
+impl<S, N> FormatEvent<S, N> for GravityPrettyFormatter
 where
     S: Subscriber + for<'span> LookupSpan<'span>,
     N: for<'writer> FormatFields<'writer> + 'static,
@@ -364,7 +364,7 @@ mod tests {
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(Level::TRACE)
             .with_writer(captured.clone())
-            .event_format(SkyportPrettyFormatter)
+            .event_format(GravityPrettyFormatter)
             .finish();
         tracing::subscriber::with_default(subscriber, log);
         let output = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
@@ -390,7 +390,7 @@ mod tests {
         assert_eq!(
             rest,
             format!(
-                " {ORANGE}WARN {RESET} {GRAY}skyportd::logging::tests{RESET} {ORANGE}server stalled{RESET} {GRAY}server_id=5 name=lobby{RESET} {GRAY}span=reconcile{RESET}"
+                " {ORANGE}WARN {RESET} {GRAY}gravity::logging::tests{RESET} {ORANGE}server stalled{RESET} {GRAY}server_id=5 name=lobby{RESET} {GRAY}span=reconcile{RESET}"
             )
         );
     }
@@ -416,7 +416,7 @@ mod tests {
         for (line, (level_color, label, message_color, message)) in lines.iter().zip(expected) {
             assert!(
                 line.contains(&format!(
-                    "{level_color}{label}{RESET} {GRAY}skyportd::logging::tests{RESET} {message_color}{message}{RESET}"
+                    "{level_color}{label}{RESET} {GRAY}gravity::logging::tests{RESET} {message_color}{message}{RESET}"
                 )),
                 "{line:?}"
             );
@@ -432,7 +432,7 @@ mod tests {
 
         assert!(
             lines[0].ends_with(&format!(
-                "{GRAY}skyportd::logging::tests{RESET} {GRAY}flag=true label=\"quoted\"{RESET}"
+                "{GRAY}gravity::logging::tests{RESET} {GRAY}flag=true label=\"quoted\"{RESET}"
             )),
             "{:?}",
             lines[0]
@@ -464,8 +464,8 @@ mod tests {
         if std::env::var_os("RUST_LOG").is_none() {
             assert_eq!(build_env_filter(&config("warn"), None).unwrap().to_string(), "warn");
             assert_eq!(
-                build_env_filter(&config("skyportd=debug"), None).unwrap().to_string(),
-                "skyportd=debug"
+                build_env_filter(&config("gravity=debug"), None).unwrap().to_string(),
+                "gravity=debug"
             );
             assert!(build_env_filter(&config("[[["), None).is_err());
         }
@@ -475,7 +475,7 @@ mod tests {
     fn log_files_rotate_by_size_and_keep_a_bounded_history() {
         use std::io::Write;
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("logs/skyportd.log");
+        let path = directory.path().join("logs/gravity.log");
         let mut writer = RotatingFile::create(path.clone(), 10, 2).unwrap();
         for line in ["aaaaaaa\n", "bbbbbbb\n", "ccccccc\n", "ddddddd\n"] {
             writer.write_all(line.as_bytes()).unwrap();

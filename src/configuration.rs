@@ -288,11 +288,11 @@ fn ensure_compatible_panel_protocol(panel_protocol_version: u32) -> Result<()> {
 }
 
 fn incompatible_panel_message(panel_protocol_version: u32) -> String {
-    format!("This version of skyportd isn't compatible with Skyport panel protocol v{panel_protocol_version}.")
+    format!("This version of Gravity isn't compatible with panel protocol v{panel_protocol_version}.")
 }
 
 fn is_compatibility_error_message(message: &str) -> bool {
-    message.contains("isn't compatible with Skyport panel")
+    message.contains("isn't compatible with panel protocol")
 }
 
 fn prompt_for_bootstrap_config(config: &mut DaemonConfig) -> Result<()> {
@@ -366,7 +366,7 @@ fn ensure_interactive_terminal() -> Result<()> {
     }
 
     bail!(
-        "daemon requires interactive setup but no terminal is attached; set panel.url and panel.configuration_token in config/local.toml or with SKYPORT_DAEMON__PANEL__* environment variables"
+        "daemon requires interactive setup but no terminal is attached; set panel.url and panel.configuration_token in config/local.toml or with GRAVITY_DAEMON__PANEL__* environment variables"
     )
 }
 
@@ -380,7 +380,7 @@ fn render_setup_banner(current_url: &str) {
         reset = RESET,
     );
     println!(
-        "{gray_dark}│{reset} {orange}Skyport daemon setup{reset}                                         {gray_dark}│{reset}",
+        "{gray_dark}│{reset} {orange}Gravity daemon setup{reset}                                         {gray_dark}│{reset}",
         gray_dark = GRAY_DARK,
         orange = ORANGE,
         reset = RESET,
@@ -424,7 +424,7 @@ fn render_tls_banner(fqdn: &str, cert_path: &str, key_path: &str) {
         reset = RESET,
     );
     println!(
-        "{gray_dark}│{reset} SSL is enabled for {orange_dark}{fqdn}{reset}{gray_dark}. skyportd expects Let’s Encrypt. {gray_dark}│{reset}",
+        "{gray_dark}│{reset} SSL is enabled for {orange_dark}{fqdn}{reset}{gray_dark}. Gravity expects Let’s Encrypt.  {gray_dark}│{reset}",
         gray_dark = GRAY_DARK,
         orange_dark = ORANGE_DARK,
         fqdn = fqdn,
@@ -436,7 +436,7 @@ fn render_tls_banner(fqdn: &str, cert_path: &str, key_path: &str) {
         reset = RESET,
     );
     println!(
-        "{gray_dark}│{reset} paths you want skyportd to use for its API listener.       {gray_dark}│{reset}",
+        "{gray_dark}│{reset} paths you want Gravity to use for its API listener.        {gray_dark}│{reset}",
         gray_dark = GRAY_DARK,
         reset = RESET,
     );
@@ -642,7 +642,7 @@ mod tests {
     fn sample_config(url: &str, token: Option<&str>) -> DaemonConfig {
         DaemonConfig {
             daemon: DaemonSection {
-                name: "skyportd".to_string(),
+                name: "gravity".to_string(),
                 uuid: "00000000-0000-0000-0000-000000000000".to_string(),
                 tick_interval: Duration::from_secs(5),
                 shutdown_timeout: Duration::from_secs(30),
@@ -712,7 +712,7 @@ mod tests {
         assert_eq!(
             error,
             format!(
-                "This version of skyportd isn't compatible with Skyport panel protocol v{}.",
+                "This version of Gravity isn't compatible with panel protocol v{}.",
                 PROTOCOL_VERSION + 1
             )
         );
@@ -721,7 +721,7 @@ mod tests {
     #[test]
     fn detects_compatibility_messages() {
         assert!(is_compatibility_error_message(&format!(
-            "This version of skyportd isn't compatible with Skyport panel protocol v{PROTOCOL_VERSION}."
+            "This version of Gravity isn't compatible with panel protocol v{PROTOCOL_VERSION}."
         )));
         assert!(!is_compatibility_error_message(
             "The enrollment token is invalid."

@@ -394,7 +394,7 @@ impl ServerRegistry {
     }
 
     pub fn new_default() -> Result<Self> {
-        Ok(Self::new(project_root()?.join("skyportd.db")))
+        Ok(Self::new(project_root()?.join("gravity.db")))
     }
 
     pub fn db_path(&self) -> &Path {
@@ -1356,7 +1356,7 @@ mod tests {
     #[test]
     fn registry_can_upsert_and_delete_servers() {
         let tempdir = tempdir().unwrap();
-        let registry = ServerRegistry::new(tempdir.path().join("skyportd.db"));
+        let registry = ServerRegistry::new(tempdir.path().join("gravity.db"));
         registry.initialize().unwrap();
 
         let server = ManagedServerRecord {
@@ -1395,12 +1395,12 @@ mod tests {
                 config_logs: "{}".to_string(),
                 config_stop: "stop".to_string(),
                 install_script: Some("echo install".to_string()),
-                install_container: Some("ghcr.io/skyport/installers:latest".to_string()),
+                install_container: Some("ghcr.io/gravity/installers:latest".to_string()),
                 install_entrypoint: Some("bash".to_string()),
                 features: vec!["eula".to_string()],
                 docker_images: BTreeMap::from([(
                     "Default".to_string(),
-                    "ghcr.io/skyportsh/yolks:latest".to_string(),
+                    "ghcr.io/example/yolks:latest".to_string(),
                 )]),
                 file_denylist: vec!["server.properties".to_string()],
                 file_hidden_list: vec![".env".to_string()],

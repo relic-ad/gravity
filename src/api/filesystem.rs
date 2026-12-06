@@ -1045,9 +1045,10 @@ fn plan_archive_members<R: Read + std::io::Seek>(
         }
 
         let mode = entry.unix_mode();
-        if entry.is_symlink()
-            || mode.is_some_and(|mode| mode & libc::S_IFMT as u32 == libc::S_IFLNK as u32)
-        {
+        // `mode_t` is u32 on Linux but u16 on macOS, so the casts are only needed on some targets.
+        #[allow(clippy::unnecessary_cast)]
+        let (file_type_mask, symlink_type) = (libc::S_IFMT as u32, libc::S_IFLNK as u32);
+        if entry.is_symlink() || mode.is_some_and(|mode| mode & file_type_mask == symlink_type) {
             bail!("Archives containing symlinks are not supported.");
         }
 

@@ -1,10 +1,12 @@
-![Skyport Daemon Logo](https://i.ibb.co/pvWSzcQz/sklyportd.png)
+# Gravity
 
-# skyportd
+Gravity is the node daemon of [Relic Cloud](https://cloud.relic.ad), maintained by
+[Relic](https://relic.ad). It runs on every machine that hosts game or application servers, and it
+is the only component that talks to Docker. The panel decides *what* should run; the daemon makes
+it happen and reports back.
 
-`skyportd` is the node daemon of [Skyport](https://github.com/skyportsh). It runs on every
-machine that hosts game or application servers, and it is the only component that talks to
-Docker. The Skyport panel decides *what* should run; the daemon makes it happen and reports back.
+Gravity is a fork of [skyportsh/skyportd](https://github.com/skyportsh/skyportd) (MIT). Credit for
+the original daemon goes to the Skyport authors.
 
 It is a single static-friendly Rust binary built on [tokio](https://tokio.rs) and
 [axum](https://github.com/tokio-rs/axum).
@@ -17,7 +19,7 @@ It is a single static-friendly Rust binary built on [tokio](https://tokio.rs) an
 - **Runs servers**: one Docker container per server, with memory and CPU limits, a port
   allocation, a volume mounted at `/home/container`, and the Pterodactyl-style environment
   (`STARTUP`, `SERVER_MEMORY`, `SERVER_PORT`, ...). It is designed to run the images from the
-  Skyport [depot](https://github.com/skyportsh/depot).
+  upstream [depot](https://github.com/skyportsh/depot).
 - **Controls power**: start, stop (graceful, using the cargo's stop command), restart, kill and
   reinstall.
 - **Streams the console** and live resource stats to the browser over a WebSocket, and accepts
@@ -31,7 +33,7 @@ It is a single static-friendly Rust binary built on [tokio](https://tokio.rs) an
 ## Architecture
 
 ```
-                    ┌────────────────────────────── skyportd ──────────────────────────────┐
+                    ┌─────────────────────────────── gravity ──────────────────────────────┐
   Panel  ──HTTPS──► │  api (axum)            ┐                                              │
   Browser ──WSS───► │   REST + WebSocket     │      ┌───────────────────────┐               │
   SFTP client ────► │  sftp (russh)          ├────► │   ServerRegistry      │               │
@@ -147,18 +149,12 @@ Be honest about what is and is not proven:
 
 ## Installation & updates
 
-Use the official [skyportsh/installer](https://github.com/skyportsh/installer) repository to install
-or update `skyportd` on Linux (Ubuntu 24.04 / Debian 13):
+Release binaries (`gravity-linux-x86_64`, `gravity-linux-aarch64`, `gravity-linux-riscv64`) are
+published at [relic-ad/gravity/releases](https://github.com/relic-ad/gravity/releases). To update,
+replace the binary with a newer release and restart the daemon. You can also build from source
+(see below).
 
-**Install:**
-```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/skyportsh/installer/main/install-daemon.sh)
-```
-
-**Update:**
-```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/skyportsh/installer/main/update-daemon.sh)
-```
+This repository intentionally ships no install, update or systemd scripts.
 
 ## Building and running
 
@@ -166,11 +162,11 @@ Requirements: Rust (see `rust-toolchain.toml`) and Docker.
 
 ```bash
 cargo build --release
-./target/release/skyportd --help
+./target/release/gravity --help
 ```
 
 ```text
-Usage: skyportd [OPTIONS]
+Usage: gravity [OPTIONS]
 
 Options:
       --configure  Re-run the configuration prompt
@@ -183,7 +179,7 @@ and stores the result in `config/local.toml`. Defaults live in `config/default.t
 
 ```toml
 [daemon]
-name = "skyportd"
+name = "gravity"
 tick_interval = "5s"
 shutdown_timeout = "30s"
 allow_private_webhooks = false
@@ -216,7 +212,7 @@ stopped (their files are kept) when they exceed it.
 The node section (API port, SFTP port, TLS certificate and key) is provided by the panel during
 enrollment. The SFTP server defaults to port 2022.
 
-Server volumes are stored under `volumes/<server id>` and the registry in `skyportd.db`, both
+Server volumes are stored under `volumes/<server id>` and the registry in `gravity.db`, both
 relative to the daemon's root directory.
 
 ## Tests
@@ -234,7 +230,7 @@ locally first:
 cd ../depot
 tests/run.sh --keep os-alpine os-debian nodejs-22 python-3.12 go-1.24 java-21 java-21-jre \
     java-25-jre installer-debian
-cd ../skyportd
+cd ../gravity
 cargo test depot_ -- --ignored
 ```
 
@@ -278,6 +274,15 @@ without root, each with its reason. Results go to `mutants.out/`, which git igno
 run early, stop the whole process group (Ctrl-C does), or test binaries from its scratch copy can
 keep running.
 
+## Protocol compatibility
+
+The transfer and protocol HTTP headers (`X-Skyport-Protocol-Version`, `X-Skyport-Transfer-Id`,
+`X-Skyport-Transfer-Offset`, `X-Skyport-Transfer-Total-Size`, `X-Skyport-Transfer-Async-Extract`)
+deliberately keep the Skyport name: they are wire-protocol identifiers, and renaming them would
+break server transfers between Gravity and other Skyport-protocol daemons. Panel JSON fields and
+API paths are likewise unchanged.
+
 ## License
 
-See the repository license.
+See the repository license. Gravity is a fork of
+[skyportsh/skyportd](https://github.com/skyportsh/skyportd) (MIT).

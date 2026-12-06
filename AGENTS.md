@@ -1,6 +1,6 @@
-# skyportd
+# Gravity
 
-Rust node daemon for Skyport. Manages Docker containers, console/stats WebSockets, SFTP, backups, and workflows on game server nodes.
+Rust node daemon for Relic Cloud (fork of skyportsh/skyportd). Manages Docker containers, console/stats WebSockets, SFTP, backups, and workflows on game server nodes.
 
 ## Tech Stack
 
@@ -19,10 +19,11 @@ The detailed rules live in `.agents/rules/`. Read the relevant file before actin
 
 - **Heartbeat & System Telemetry** - [.agents/rules/heartbeat-telemetry.md](.agents/rules/heartbeat-telemetry.md) - Cached non-PII host/Docker metrics on `HeartbeatRequest` and short Docker probe timeouts
 - **Protocol Versioning** - [.agents/rules/protocol-versioning.md](.agents/rules/protocol-versioning.md) - Integer `PROTOCOL_VERSION` contract, decoupled `Cargo.toml` releases, and wire compatibility checks
-- **Repo Boundaries** - [.agents/rules/repo-boundaries.md](.agents/rules/repo-boundaries.md) - Strict separation between `skyportd` and `skyportsh/installer`
+- **Repo Boundaries** - [.agents/rules/repo-boundaries.md](.agents/rules/repo-boundaries.md) - No install/update/systemd scripts in this repository
 - **Volume Filesystem Security** - [.agents/rules/volume-filesystem-security.md](.agents/rules/volume-filesystem-security.md) - Symlink-safe fd-relative volume I/O and containment rules
 
 ## Universal Rules
 
-- **CRITICAL**: NEVER add installation, update, migration, or systemd management shell scripts to this repository. All install/update/ops scripts belong exclusively in `skyportsh/installer` (`install-daemon.sh`, `update-daemon.sh`).
-- **ALWAYS** keep `README.md` installation/update sections pointing to `https://github.com/skyportsh/installer` instead of duplicating scripts or instructions here.
+- **CRITICAL**: NEVER add installation, update, migration, or systemd management shell scripts to this repository.
+- **ALWAYS** keep `README.md` installation/update sections pointing to the release binaries at `https://github.com/relic-ad/gravity/releases` and building from source.
+- **NEVER** rename the `X-Skyport-*` HTTP headers: they are wire-protocol identifiers shared with other daemons.

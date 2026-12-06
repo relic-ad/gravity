@@ -1,6 +1,6 @@
 # Repo Boundaries
 
-Strict separation between the `skyportd` daemon codebase and the `skyportsh/installer` repository.
+Keeps operational scripts out of the `gravity` daemon codebase.
 
 ## When this applies
 
@@ -10,8 +10,6 @@ Strict separation between the `skyportd` daemon codebase and the `skyportsh/inst
 
 ## Rules
 
-- **CRITICAL**: NEVER add installation, update, backup, uninstall, or server management shell scripts (e.g., `scripts/skyport.sh`) to `skyportd`.
-- **CRITICAL**: All production installation, update, and lifecycle scripts live exclusively in `https://github.com/skyportsh/installer` (`install-daemon.sh`, `update-daemon.sh`).
-- **NEVER** hardcode alternative install paths (e.g., `/var/lib/skyportd`) that conflict with the official `installer` layout (`/etc/skyportd`).
-- **ALWAYS** route installation or update improvements to `skyportsh/installer` instead of creating parallel scripts in `skyportd`.
-- **ALWAYS** link to `https://github.com/skyportsh/installer` in `README.md` for Linux installation and updates.
+- **CRITICAL**: NEVER add installation, update, backup, uninstall, or server management shell scripts (e.g., `scripts/gravity.sh`) to `gravity`.
+- **NEVER** hardcode install paths (e.g., `/var/lib/gravity`, `/etc/gravity`); the daemon resolves its root directory at runtime.
+- **ALWAYS** point `README.md` installation and update sections at the release binaries on `https://github.com/relic-ad/gravity/releases` and at building from source.

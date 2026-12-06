@@ -1,6 +1,6 @@
 # Heartbeat & System Telemetry
 
-Governs non-blocking host/Docker metadata collection in `HeartbeatService` without breaking Panel <-> `skyportd` protocol compatibility.
+Governs non-blocking host/Docker metadata collection in `HeartbeatService` without breaking Panel <-> `gravity` protocol compatibility.
 
 ## When this applies
 

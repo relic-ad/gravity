@@ -58,13 +58,13 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
-            artifact: skyportd-linux-x86_64
+            artifact: gravity-linux-x86_64
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04
-            artifact: skyportd-linux-aarch64
+            artifact: gravity-linux-aarch64
           - target: riscv64gc-unknown-linux-gnu
             os: ubuntu-24.04
-            artifact: skyportd-linux-riscv64
+            artifact: gravity-linux-riscv64
 
     runs-on: ${{ matrix.os }}
 
@@ -96,7 +96,7 @@ jobs:
 
       - name: Prepare artifact
         run: |
-          cp target/${{ matrix.target }}/release/skyportd ${{ matrix.artifact }}
+          cp target/${{ matrix.target }}/release/gravity ${{ matrix.artifact }}
           chmod +x ${{ matrix.artifact }}
 
       - name: Upload artifact
@@ -120,10 +120,10 @@ jobs:
       - name: Create release
         run: |
           gh release create "${{ needs.check.outputs.tag }}" \
-            --title "skyportd ${{ needs.check.outputs.tag }}" \
+            --title "Gravity ${{ needs.check.outputs.tag }}" \
             --generate-notes \
-            artifacts/skyportd-linux-x86_64/skyportd-linux-x86_64 \
-            artifacts/skyportd-linux-aarch64/skyportd-linux-aarch64 \
-            artifacts/skyportd-linux-riscv64/skyportd-linux-riscv64
+            artifacts/gravity-linux-x86_64/gravity-linux-x86_64 \
+            artifacts/gravity-linux-aarch64/gravity-linux-aarch64 \
+            artifacts/gravity-linux-riscv64/gravity-linux-riscv64
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

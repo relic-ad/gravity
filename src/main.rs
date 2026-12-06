@@ -39,7 +39,11 @@ async fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
         return Ok(());
     }
 
-    rustls::crypto::ring::default_provider()
+    // Newer rustls releases deprecate the ring provider (no post-quantum key exchange). It stays
+    // until the aws-lc-rs provider builds for every release target, riscv64 included.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    provider
         .install_default()
         .map_err(|_| anyhow::anyhow!("failed to install rustls crypto provider"))?;
 
